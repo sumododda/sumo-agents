@@ -20,8 +20,14 @@ const TIDY_EVERY_MS = 7 * 86_400_000;
 /** Pairs put to the local model in one call, and calls in one tidy. */
 const PAIRS_PER_CALL = 10;
 const TIDY_JUDGE_CALLS = 3;
-/** Memories given search terms in one tidy: what the local model answers well in one call. */
-const KEYS_PER_TIDY = 20;
+/** Memories given search terms in one call: what the local model answers well at once. */
+const KEYS_PER_CALL = 20;
+/**
+ * Calls a tidy makes for search terms, and for rules said twice, before it leaves the rest to next week. One call each
+ * could not keep up: the owner said eight rules and twenty memories a week, and after ten weeks 51 of 67 rules had
+ * never been checked and 104 of 127 memories had no search terms.
+ */
+const CATCH_UP_CALLS = 5;
 const LABELS = ['same', 'replaces', 'conflict', 'unrelated'];
 /** A topic as the scribe gives one: a lowercase word. */
 const TOPIC = /^[a-z][a-z0-9-]{1,23}$/;
@@ -286,7 +292,7 @@ const REPEATS_SCHEMA = {
  * says; nothing is retired here.
  */
 async function checkRepeats(db, { now }) {
-  const out = { applied: [], dropped: [], usage: NO_USAGE, calls: 0, error: null };
+  const out = { applied: [], dropped: [], usage: NO_USAGE, calls: 0, error: null, stop: false };
   const rules = tidyable(db).filter((m) => m.type === 'preference' || m.type === 'decision');
   const from = Number(getMeta(db, REPEATS_CURSOR) ?? 0);
   const batch = rules.filter((m) => m.id > from).slice(0, REPEATS_PER_CALL);
@@ -321,7 +327,7 @@ async function checkRepeats(db, { now }) {
   if (!answers) {
     out.dropped.push('repeats: the answer had no list');
     log('the answer had no list of repeats');
-    return out;
+    return { ...out, stop: true };
   }
   const checked = new Set(batch.map((m) => m.id));
   tx(db, () => {
@@ -347,15 +353,18 @@ async function checkRepeats(db, { now }) {
 
 /**
  * Search terms and a topic for memories that have none, so a search in other words finds them: the next batch from
- * where the last tidy stopped. Each term passes the same check as the scribe's (`storedKeys`); a bad one is dropped,
- * never stored, and a topic is a lowercase word or nothing. What a memory already has is never replaced.
+ * where the last call stopped, leaving out those this tidy has asked about already (`asked`, a Set of ids it adds
+ * to): a memory the model gave nothing for is not asked again until next week. Each term passes the same check as the
+ * scribe's (`storedKeys`); a bad one is dropped, never stored, and a topic is a lowercase word or nothing. What a
+ * memory already has is never replaced.
  */
-async function fillKeys(db, { now }) {
-  const out = { applied: [], dropped: [], usage: NO_USAGE, calls: 0, error: null };
-  const lacking = tidyable(db).filter((m) => m.keys === null || m.topic === null);
+async function fillKeys(db, { now, asked: before }) {
+  const out = { applied: [], dropped: [], usage: NO_USAGE, calls: 0, error: null, stop: false };
+  const lacking = tidyable(db).filter((m) => (m.keys === null || m.topic === null) && !before.has(m.id));
   const from = Number(getMeta(db, KEYS_CURSOR) ?? 0);
-  const batch = [...lacking.filter((m) => m.id > from), ...lacking.filter((m) => m.id <= from)].slice(0, KEYS_PER_TIDY);
+  const batch = [...lacking.filter((m) => m.id > from), ...lacking.filter((m) => m.id <= from)].slice(0, KEYS_PER_CALL);
   if (batch.length === 0) return out;
+  for (const m of batch) before.add(m.id);
   const prompt = ['Search terms — a topic and keys for each memory:', ...batch.map((m) => `[m${m.id}] ${clip(m.body, 300)}`)].join('\n');
   const { result, log } = await askLocal(db, { prompt, schema: KEYS_SCHEMA, kind: 'dream-keys', now });
   out.calls = 1;
@@ -370,7 +379,7 @@ async function fillKeys(db, { now }) {
     out.dropped.push('search terms: the answer had no list of memories');
     log('the answer had no list of memories');
     setMeta(db, KEYS_CURSOR, batch.at(-1).id);
-    return out;
+    return { ...out, stop: true };
   }
   const asked = new Map(batch.map((m) => [m.id, m]));
   const given = [];
@@ -396,6 +405,26 @@ async function fillKeys(db, { now }) {
 }
 
 /**
+ * One step of the tidy made again until it has nothing left to ask, `calls` times at most. It stops at the first call
+ * the model could not answer, or answered in no shape: the tidy is then owed (keeper.mjs rests it six hours), and a
+ * model that is down is asked once, not five times.
+ */
+async function untilCaughtUp(step, calls = CATCH_UP_CALLS) {
+  const total = { applied: [], dropped: [], usage: NO_USAGE, calls: 0, error: null };
+  while (total.calls < calls) {
+    const out = await step();
+    if (out.calls === 0) break;
+    total.applied.push(...out.applied);
+    total.dropped.push(...out.dropped);
+    total.usage = added(total.usage, out.usage);
+    total.calls += out.calls;
+    total.error = out.error;
+    if (out.error || out.stop) break;
+  }
+  return total;
+}
+
+/**
  * Whether the weekly tidy is due: a week since the last one, with something to tidy. Never tidied, the week runs from
  * the oldest memory — memory a day old has nothing to tidy yet. Pure: it reads, never runs.
  */
@@ -406,8 +435,8 @@ export function tidyDue(db, now = new Date().toISOString()) {
 }
 
 /**
- * The tidy: search terms filled in; rules checked for being said twice; and pairs judged — those the check named
- * first. Run when the week is up, or now when asked (`sumo memory run --tidy`); the caller decides which, and holds
+ * The tidy: search terms filled in and rules checked for being said twice — each a few calls, until it has caught up
+ * with what was said since (`untilCaughtUp`); and pairs judged — those the check named first. Run when the week is up, or now when asked (`sumo memory run --tidy`); the caller decides which, and holds
  * the lock. It calls the local model only, never one that is paid for: set to another model, there is nothing it does.
  * A tidy the local model could not answer stays due.
  */
@@ -416,7 +445,8 @@ export async function runDream(db, { now = new Date().toISOString() } = {}) {
     setMeta(db, LAST_TIDY, now);
     return { skipped: 'memory is tidied by the local model only, and memory.model is not local' };
   }
-  const steps = [await fillKeys(db, { now }), await checkRepeats(db, { now }), await judgePairs(db, { calls: TIDY_JUDGE_CALLS, now })];
+  const asked = new Set();
+  const steps = [await untilCaughtUp(() => fillKeys(db, { now, asked })), await untilCaughtUp(() => checkRepeats(db, { now })), await judgePairs(db, { calls: TIDY_JUDGE_CALLS, now })];
   const tidy = {
     applied: steps.flatMap((s) => s.applied),
     dropped: steps.flatMap((s) => s.dropped),

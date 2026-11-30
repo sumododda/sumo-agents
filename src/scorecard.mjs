@@ -112,6 +112,8 @@ export function readWritten(input, models) {
       else if (e.effort !== ANY && !EFFORTS.includes(e.effort)) problems.push(`${row}: effort ${JSON.stringify(e.effort)} is none of ${[...EFFORTS, ANY].join(', ')}`);
       else if (!Number.isFinite(e.score)) problems.push(`${row}: the score is not a number`);
       else if (e.cost !== undefined && e.cost !== null && !(Number.isFinite(e.cost) && e.cost >= 0)) problems.push(`${row}: a cost is dollars per task, or left out`);
+      else if (e.effort !== ANY && !effortsOf(e.model)) problems.push(`${row}: ${e.model} takes no effort — write it at ${ANY}`);
+      else if (e.effort !== ANY && !effortsOf(e.model).includes(e.effort)) problems.push(`${row}: ${e.model} takes no ${e.effort} effort — one of ${effortsOf(e.model).join(', ')}, or ${ANY} for a row of the model itself`);
       else if (seen.has(`${e.model}/${e.effort}`)) problems.push(`${row}: ${e.model} at ${e.effort} is given twice in ${name}`);
       else {
         seen.add(`${e.model}/${e.effort}`);
@@ -230,18 +232,34 @@ export function scorecardSummary(result) {
   return `scorecard written by ${result.by} from ${Object.values(result.card.sources).map((s) => s.name).join('; ')}${spent}`;
 }
 
+/** The file as it is — `{ card }`; `{ fault }`, why a file that is there cannot be read; or neither while there is none. */
+function readCard() {
+  let text;
+  try {
+    text = readFileSync(paths().scorecard, 'utf8');
+  } catch {
+    return {};
+  }
+  let card;
+  try {
+    card = JSON.parse(text);
+  } catch {
+    return { fault: 'it is not JSON' };
+  }
+  if (!card || typeof card !== 'object' || typeof card.at !== 'string' || !card.sources || typeof card.sources !== 'object') return { fault: 'it has no "at" or no "sources"' };
+  return { card };
+}
+
+/** Why a scorecard file that is there cannot be read, or null: read or not there. Routing then goes by the rule, and says which it is. */
+export const scorecardFault = () => readCard().fault ?? null;
+
 /**
  * The scorecard as saved, each source's entries placed on the ruler (`placed`) — a source that places nothing is left out —
  * or null while none was written. The file is read as it is, a hand's edit too: an entry code cannot use is passed over.
  */
 export function savedScorecard() {
-  let card;
-  try {
-    card = JSON.parse(readFileSync(paths().scorecard, 'utf8'));
-  } catch {
-    return null;
-  }
-  if (!card || typeof card !== 'object' || typeof card.at !== 'string' || !card.sources || typeof card.sources !== 'object') return null;
+  const { card } = readCard();
+  if (!card) return null;
   const sources = {};
   for (const [id, source] of Object.entries(card.sources)) {
     const entries = (Array.isArray(source?.entries) ? source.entries : [])
@@ -292,39 +310,85 @@ function entryFor(source, model, effort, efforts) {
 
 /**
  * One route on the saved scorecard: its score (the mean of its places, 0–1), the sources behind it, and what one task costs
- * on it where a source says. `efforts` is route.mjs's list, lowest first. Null when no source lists the model.
+ * on it by each source that says (`costs`, by the source's key). `efforts` is route.mjs's list, lowest first. Null when no
+ * source lists the model.
  */
 export function routeScore(card, model, effort, efforts) {
-  const found = Object.values(card?.sources ?? {}).map((s) => entryFor(s, model, effort, efforts)).filter(Boolean);
+  // In the order of the sources' keys: a mean summed in the order they were written is another float for the same card.
+  const found = Object.entries(card?.sources ?? {}).map(([id, s]) => [id, entryFor(s, model, effort, efforts)]).filter(([, e]) => e).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (found.length === 0) return null;
-  // A cost is a cost at this effort: one borrowed from another effort would price the route at the wrong level.
-  const cost = found.find((e) => e.cost !== null && (e.effort === effort || e.effort === ANY))?.cost ?? null;
-  return { score: found.reduce((sum, e) => sum + e.place, 0) / found.length, sources: found.length, cost };
+  // A cost is a cost at this effort: one borrowed from another effort would price the route at the wrong level. One not above zero is none.
+  const costs = Object.fromEntries(found.filter(([, e]) => e.cost > 0 && (e.effort === effort || e.effort === ANY)).map(([id, e]) => [id, e.cost]));
+  return { score: found.reduce((sum, [, e]) => sum + e.place, 0) / found.length, sources: found.length, costs };
 }
 
-/** One route's cell: its score, and what a task costs on it where a source says. Null when no source lists the model. */
-function cellOf(card, model, effort, efforts) {
-  const r = routeScore(card, model, effort, efforts);
-  return r && `${r.score.toFixed(2)}${r.cost === null ? '' : ` $${r.cost.toFixed(2)}`}`;
+/**
+ * The one source whose costs are read for `scored` routes (each a `routeScore`): the one that prices the most of them, the
+ * first by its key among equals — so the order the sources were written in decides nothing. A task on one benchmark is not a
+ * task on another: costs from two of them are never compared. Null when none prices any.
+ */
+export function costSource(scored) {
+  const priced = new Map();
+  for (const r of scored) for (const id of Object.keys(r?.costs ?? {})) priced.set(id, (priced.get(id) ?? 0) + 1);
+  return [...priced].sort(([a, n], [b, m]) => m - n || (a < b ? -1 : 1))[0]?.[0] ?? null;
 }
 
-/** Where the saved scorecard came from: the day it was written, by whom, and each source that places a model. */
-function fromLine(card) {
+/** The efforts a model is shown at: the ones it takes, or one cell (`ANY`) for a model that takes none. */
+const shownAt = (model, efforts) => {
+  const takes = effortsOf(model);
+  return takes ? efforts.filter((e) => takes.includes(e)) : [ANY];
+};
+
+/**
+ * Each model's cells, `[model, [[effort, text]]]`, and the key of the source their costs are read from (`costSource`, over the
+ * cells shown). A model is shown only at the efforts it takes — Grok's max is its xhigh said again — and one that takes none
+ * (Composer) once. A cell is null where no source lists the model.
+ */
+function cellsOf(card, models, efforts) {
+  const scored = models.map((model) => [model, shownAt(model, efforts).map((effort) => [effort, routeScore(card, model, effort === ANY ? efforts[0] : effort, efforts)])]);
+  const source = costSource(scored.flatMap(([, cells]) => cells.map(([, r]) => r)));
+  const text = (r) => r && `${r.score.toFixed(2)}${r.costs[source] ? ` $${r.costs[source].toFixed(2)}` : ''}`;
+  return { source, rows: scored.map(([model, cells]) => [model, cells.map(([effort, r]) => [effort, text(r)])]) };
+}
+
+/** How long ago the scorecard was written, in days: benchmarks move, and a card is only as good as the day it was read. */
+function ageOf(card, now) {
+  const days = Math.floor((Date.parse(now) - Date.parse(card.at)) / 86_400_000);
+  return !Number.isFinite(days) || days < 0 ? '' : days === 0 ? ' (today)' : ` (${days} day${days === 1 ? '' : 's'} ago)`;
+}
+
+/** Where the saved scorecard came from: the day it was written and how long ago, by whom, and each source that places a model. */
+function fromLine(card, now) {
   const names = Object.values(card.sources).map((s) => s.name);
-  return `written ${card.at.slice(0, 10)}${card.by ? ` by ${card.by}` : ''} from ${names.join('; ') || 'no source that places a model'}`;
+  return `written ${card.at.slice(0, 10)}${now ? ageOf(card, now) : ''}${card.by ? ` by ${card.by}` : ''} from ${names.join('; ') || 'no source that places a model'}`;
 }
-const READING = `a score is where a model falls among ${NAMED.join(', ')}, 0 to 1, averaged over the sources; a cost is one task's`;
-const NONE_YET = 'scorecard: none written — /scorecard, in a chat, has the strongest Claude model on read the benchmarks and write it';
+const reading = (card, source) => `a score is where a model falls among ${NAMED.join(', ')}, 0 to 1, averaged over the sources; a cost is one task's${source ? ` on ${card.sources[source].name}` : ''}`;
+const UNREADABLE = (fault) => `scorecard: the file is there and cannot be read (${fault}) — jobs and auto are routed by the router's rule, over Claude's models alone; /scorecard, in a chat, writes it again`;
+const NONE_YET = "scorecard: none written — jobs and auto are routed by the router's rule, over Claude's models alone; /scorecard, in a chat, has the strongest Claude model on read the benchmarks and write one";
 
-/** What `sumo models` adds: when the scorecard was written and from what, then each model's score and cost per task at each effort. */
-export function scorecardLines(db, efforts, models = switchedOn(db)) {
+/** Why routing goes by the rule in spite of the scorecard, and for whom: jobs (`aside`), auto (`auto`), or both. */
+function setAside(aside, auto) {
+  if (aside && auto) return [`  set aside: ${aside === auto ? aside : `${aside}; ${auto}`} — jobs and auto are routed by the router's rule until /scorecard, in a chat, writes it again`];
+  if (aside) return [`  set aside for jobs: ${aside} — jobs are routed by the router's rule, auto by the scorecard`];
+  return auto ? [`  set aside for auto: ${auto} — auto is routed by the router's rule, jobs by the scorecard`] : [];
+}
+
+/**
+ * What `sumo models` adds: when the scorecard was written and from what, then each model's score and cost per task at each
+ * effort it takes. `aside` is why routing goes by the router's rule in spite of a scorecard saved (route.mjs's `routingBy`),
+ * said first, and `auto` the same for a turn on auto (unsaid: as for jobs); `none` why no model can run here at all; `legacy` whether a scorecard fetched before 0.8.2 is still kept in the database, where nothing reads it.
+ */
+export function scorecardLines(db, efforts, { models = switchedOn(db), now = new Date().toISOString(), aside = null, auto = aside, none = null, legacy = false } = {}) {
+  const cannot = none ? [`  no model can run here: ${none}`] : [];
   const saved = savedScorecard();
-  if (!saved) return [NONE_YET];
+  if (!saved && scorecardFault()) return [UNREADABLE(scorecardFault()), ...cannot];
+  if (!saved) return [`${NONE_YET}${legacy ? ' (the one fetched before 0.8.2 is not read)' : ''}`, ...cannot];
   const card = activeScorecard(db);
-  const lines = [`scorecard: ${fromLine(saved)}`, `  ${READING}`];
-  for (const model of models) {
-    const cells = efforts.map((effort) => [effort, cellOf(card, model, effort, efforts)]).filter(([, cell]) => cell).map(([effort, cell]) => `${effort} ${cell}`);
-    lines.push(`  ${model.padEnd(nameWidth(models))} ${cells.length > 0 ? cells.join(' · ') : 'not listed by any source'}`);
+  const { source, rows } = cellsOf(card, models, efforts);
+  const lines = [`scorecard: ${fromLine(saved, now)}`, ...cannot, ...setAside(aside, auto), `  ${reading(card, source)}`];
+  for (const [model, cells] of rows) {
+    const shown = cells.filter(([, cell]) => cell).map(([effort, cell]) => (effort === ANY ? `any effort ${cell}` : `${effort} ${cell}`));
+    lines.push(`  ${model.padEnd(nameWidth(models))} ${shown.length > 0 ? shown.join(' · ') : 'not listed by any source'}`);
   }
   return lines;
 }
@@ -335,7 +399,11 @@ export function scorecardReport(db, result, efforts, models = switchedOn(db)) {
   const saved = savedScorecard();
   if (!saved) return [scorecardSummary(result), ...said].join('\n');
   const card = activeScorecard(db);
-  const rows = models.map((m) => `| ${m} | ${efforts.map((e) => cellOf(card, m, e, efforts) ?? '—').join(' | ')} |`);
+  const { source, rows: cells } = cellsOf(card, models, efforts);
+  // A table has every column: an effort a model does not take is a dash, and a model that takes none stands under each.
+  const cell = (shown, effort) => (shown.find(([e]) => e === effort || e === ANY)?.[1] ?? '—');
+  const rows = cells.map(([m, shown]) => `| ${m} | ${efforts.map((e) => cell(shown, e)).join(' | ')} |`);
   const table = [`| | ${efforts.join(' | ')} |`, `|---|${efforts.map(() => '---').join('|')}|`, ...rows];
-  return [scorecardSummary(result), ...said, '', `Saved: ${fromLine(saved)}.`, '', ...table, '', `${READING[0].toUpperCase()}${READING.slice(1)}.`].join('\n');
+  const read = reading(card, source);
+  return [scorecardSummary(result), ...said, '', `Saved: ${fromLine(saved)}.`, '', ...table, '', `${read[0].toUpperCase()}${read.slice(1)}.`].join('\n');
 }

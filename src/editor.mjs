@@ -1,3 +1,5 @@
+import { untab, visible } from './tty.mjs';
+
 /**
  * The input box of the chat, as plain state: the text, where the cursor is,
  * what was sent before, and which command the menu has picked. Every key is a
@@ -89,7 +91,15 @@ export function menuOf(state, commands, files = null) {
   const menu = menuFor(state.text, commands);
   const at = menu.length === 0 && files ? mentionAt(state) : null;
   if (!at) return menu;
-  return files(at.query, at.from).map((path) => ({ name: path, label: path, hint: '', file: true, complete: `${state.text.slice(0, at.from)}${path} ${state.text.slice(state.cursor)}`, cursor: at.from + path.length + 1 }));
+  // A name is put in as a name: one that would begin the box with `!` or `/` goes in as `./name`, so picking a file never
+  // makes a command; one with a line end or a control character in it is not offered — it could not be shown as it is.
+  const head = state.text.slice(0, at.from);
+  return files(at.query, at.from)
+    .filter((path) => !/[\x00-\x1f\x7f]/.test(path))
+    .map((path) => {
+      const put = head.trim() === '' && /^[!/]/.test(path) ? `./${path}` : path;
+      return { name: path, label: path, hint: '', file: true, complete: `${head}${put} ${state.text.slice(state.cursor)}`, cursor: at.from + put.length + 1 };
+    });
 }
 
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -121,9 +131,11 @@ export const paste = (state, text) => remember(state, insert(state, text.replace
 
 /**
  * Characters nobody sees that change what text says: direction overrides, zero-width spaces, the invisible tag letters that
- * can carry a hidden instruction. The joiner and the selectors an emoji is built from are not among them.
+ * can carry a hidden instruction. The joiner and the selectors an emoji is built from are not among them — nor is the
+ * non-joiner, which changes how a word of Persian, Telugu or Hindi is written, nor the tag letters of a flag: the ones
+ * that follow a black flag and end in the cancel tag (England's, Scotland's). Any other tag letter is.
  */
-const INVISIBLE = /[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+const INVISIBLE = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|(?<!\u{1f3f4}[\u{e0020}-\u{e007e}]*)[\u{e0000}-\u{e007f}]|[\u{e0020}-\u{e007e}](?![\u{e0020}-\u{e007e}]*\u{e007f})/gu;
 
 /** Text from the clipboard as the box takes it: without the characters nobody sees, and how many were taken out. */
 export function cleanPaste(text) {
@@ -188,28 +200,97 @@ function recall(state, at) {
   return { ...state, at, draft, text, cursor: text.length, pick: 0 };
 }
 
-/** Up or down: through the menu when it is open, between the lines of the text, and past its first or last line into history. */
-function vertical(state, step, menu) {
-  if (menu.length > 0) return { ...state, pick: (state.pick + step + menu.length) % menu.length };
-  const start = lineStart(state);
-  let column = 0;
-  for (const _ of GRAPHEMES.segment(state.text.slice(start, state.cursor))) column++;
-  if (step < 0) {
-    if (start === 0) return state.at > 0 ? recall(state, state.at - 1) : state;
-    const above = lineStart({ text: state.text, cursor: start - 1 });
-    return { ...state, cursor: cursorOnLine(state.text, above, start - 1, column) };
+/**
+ * The rows a text takes in a box `width` columns wide, each as where it starts and ends in the text: a line of the text,
+ * or as much of a long one as fits — broken before the word that does not fit, a word wider than the box cut at the
+ * edge, a wide character counted as the two columns it takes. It is the way Ink folds the text it draws (wrap-ansi,
+ * nothing trimmed), so a row here is a row on the screen. With no width a row is a line.
+ */
+export function boxRows(text, width = Infinity) {
+  // A tab is drawn as the columns `untab` gives it, and folded as those spaces are: the rows are counted on the text as it
+  // is drawn, and given back as places in the text as it is — a tab is never half on one row for whoever reads them.
+  if (text.includes('\t')) {
+    const back = [];
+    for (let i = 0; i < text.length; i++) for (let n = text[i] === '\t' ? untab('\t').length : 1; n > 0; n--) back.push(i);
+    back.push(text.length);
+    return boxRows(untab(text), width).map(([from, to]) => [back[from], back[to]]);
   }
-  const end = lineEnd(state);
-  if (end === state.text.length) return state.at < state.history.length ? recall(state, state.at + 1) : state;
-  const below = lineEnd({ text: state.text, cursor: end + 1 });
-  return { ...state, cursor: cursorOnLine(state.text, end + 1, below, column) };
+  const rows = [];
+  let base = 0;
+  for (const line of text.split('\n')) {
+    let from = 0;
+    let at = 0;
+    let used = 0;
+    const next = () => {
+      rows.push([base + from, base + at]);
+      from = at;
+      used = 0;
+    };
+    // A line that fits is one row, whatever is in it: most are, and a long paste is not walked a word at a time.
+    const words = line.length <= width && visible(line) <= width ? [] : line.split(' ');
+    for (const [i, word] of words.entries()) {
+      if (i > 0) {
+        // The space stays on the row it follows, unless that row is full.
+        if (used >= width) next();
+        at++;
+        used++;
+      }
+      const wide = visible(word);
+      if (wide <= width) {
+        if (used > 0 && wide > 0 && used + wide > width) next();
+        at += word.length;
+        used += wide;
+        continue;
+      }
+      // A word wider than the box starts on this row only when that costs no row more than starting on the next.
+      if (Math.floor((wide - 1) / width) < 1 + Math.floor((wide - (width - used) - 1) / width)) next();
+      const letters = [...GRAPHEMES.segment(word)];
+      for (const [n, { segment }] of letters.entries()) {
+        const columns = visible(segment);
+        if (columns > 0 && used > 0 && used + columns > width) next();
+        at += segment.length;
+        used += columns;
+        if (used === width && n < letters.length - 1) next();
+      }
+    }
+    rows.push([base + from, base + line.length]);
+    base += line.length + 1;
+  }
+  return rows;
 }
 
-function cursorOnLine(text, start, end, column) {
+/**
+ * A command typed whole with nothing after it — `/copy ` — and no choice of its menu stepped onto (`stepped` is the text
+ * an arrow last moved the pick in): Enter sends it as it stands.
+ */
+export const bare = (state) => /^\/\w+\s+$/.test(state.text) && state.stepped !== state.text;
+
+/**
+ * Up or down: through the menu when it is open, between the rows of the text as the box draws them (`width` columns:
+ * a long line is several), and past its first or last row into history.
+ */
+function vertical(state, step, menu, width) {
+  // The first step onto the choices of a command typed whole lands on the first of them, or the last.
+  if (menu.length > 0) return { ...state, pick: bare(state) ? (step > 0 ? 0 : menu.length - 1) : (state.pick + step + menu.length) % menu.length, stepped: state.text };
+  const rows = boxRows(state.text, width);
+  const on = Math.max(0, rows.findLastIndex(([from]) => from <= state.cursor));
+  const column = visible(state.text.slice(rows[on][0], state.cursor));
+  const to = on + step;
+  if (to < 0) return state.at > 0 ? recall(state, state.at - 1) : state;
+  if (to >= rows.length) return state.at < state.history.length ? recall(state, state.at + 1) : state;
+  // A row a long line goes on from ends where the next begins: the cursor stops on its last character, not past it.
+  const folded = to + 1 < rows.length && rows[to + 1][0] === rows[to][1];
+  return { ...state, cursor: cursorOnRow(state.text, rows[to][0], rows[to][1], column, folded) };
+}
+
+/** Where the cursor lands on a row: as many columns in as it was, or the row's end when the row is shorter. */
+function cursorOnRow(text, start, end, column, folded) {
   let cursor = start;
+  let used = 0;
   for (const { segment } of GRAPHEMES.segment(text.slice(start, end))) {
-    if (column-- === 0) break;
+    if (used >= column || (folded && cursor + segment.length >= end)) break;
     cursor += segment.length;
+    used += visible(segment);
   }
   return cursor;
 }
@@ -223,10 +304,10 @@ function send(state) {
 
 /**
  * One key. `input` and `key` are what Ink's useInput hands over; `commands`
- * is the slash menu's list. Returns the next state, and `submit` when the key
- * sent the text.
+ * is the slash menu's list; `width`, the columns the box draws the text in. Returns the next
+ * state, and `submit` when the key sent the text.
  */
-export function press(state, input, key, commands = [], files = null) {
+export function press(state, input, key, commands = [], files = null, width = Infinity) {
   if (state.search) return { state: searching(state, input, key) };
   if (key.ctrl && input === 'r') return { state: find({ ...state, search: { query: '', at: null, failed: false, draft: { text: state.text, cursor: state.cursor } } }, '', state.history.length) };
   // Ctrl-_ (Ctrl-/ on most keyboards): the text as it was before the last change.
@@ -234,7 +315,7 @@ export function press(state, input, key, commands = [], files = null) {
     const last = state.undo.at(-1);
     return { state: last ? { ...state, text: last.text, cursor: last.cursor, undo: state.undo.slice(0, -1), typing: false, pick: 0 } : state };
   }
-  const pressed = keyed(state, input, key, commands, files);
+  const pressed = keyed(state, input, key, commands, files, width);
   const typing = !key.ctrl && !key.meta && input.length === 1 && /\S/.test(input) && !key.return && !key.tab;
   // Sent, the box starts afresh: there is nothing to take back into it. A key that changed nothing hands back the same state:
   // the screen reads that as Down having left the box.
@@ -242,7 +323,7 @@ export function press(state, input, key, commands = [], files = null) {
   return { ...pressed, state: { ...remember(state, pressed.state, typing), typing } };
 }
 
-function keyed(state, input, key, commands, files) {
+function keyed(state, input, key, commands, files, width) {
   const menu = menuOf(state, commands, files);
   const { text, cursor } = state;
   const word = key.meta || key.ctrl;
@@ -250,7 +331,9 @@ function keyed(state, input, key, commands, files) {
   if (key.return) {
     if (text[cursor - 1] === '\\') return { state: insert(cut(state, cursor - 1, cursor), '\n') };
     if (key.shift || key.meta) return { state: insert(state, '\n') };
-    const chosen = menu[state.pick];
+    // A command typed whole is sent as it stands — `/copy` copies the reply, `/model` says the route — and takes one of
+    // its choices only once Tab or an arrow has picked one: Enter after Tab finished the name must not pick for the user.
+    const chosen = bare(state) ? null : menu[state.pick];
     if (chosen && text !== chosen.complete.trimEnd()) return { state: edit(state, chosen.complete, chosen.cursor ?? chosen.complete.length) };
     return send(state);
   }
@@ -258,8 +341,8 @@ function keyed(state, input, key, commands, files) {
     const chosen = menu[state.pick];
     return { state: chosen ? edit(state, chosen.complete, chosen.cursor ?? chosen.complete.length) : state };
   }
-  if (key.upArrow) return { state: vertical(state, -1, menu) };
-  if (key.downArrow) return { state: vertical(state, 1, menu) };
+  if (key.upArrow) return { state: vertical(state, -1, menu, width) };
+  if (key.downArrow) return { state: vertical(state, 1, menu, width) };
   if (key.leftArrow) return { state: { ...state, cursor: word ? wordLeft(state) : cursor - before(state).length } };
   if (key.rightArrow) return { state: { ...state, cursor: word ? wordRight(state) : cursor + under(state).length } };
   if (key.home) return { state: { ...state, cursor: lineStart(state) } };

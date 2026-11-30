@@ -50,8 +50,11 @@ test('a line that shares one word of several is shown, called loose, and kept as
   const s = sandbox();
   s.sumo(['add', 'preference', 'never push to main; always open a pull request']);
   const out = s.sumo(['search', 'how should I be pushing changes']).out;
-  assert.match(out, /^m1 \[pref·global·stated\] never push to main/);
-  assert.match(out, /^a loose match: no line holds two of these words — not an answer to rely on$/m);
+  const lines = out.trim().split('\n');
+  assert.equal(lines[0], 'a loose match: no line holds two of these words — not an answer to rely on', 'said before what it shows, not after');
+  assert.match(lines[1], /^m1 \[pref·global·stated\] never push to main/);
+  assert.equal(lines[2], 'lines here holding each word: should 0 · pushing 1 · changes 0', 'and what the next search can be made of');
+  assert.equal(s.sql((db) => db.prepare('SELECT hits FROM memories WHERE id = 1').get().hits), 0, 'a loose match is no use of the memory');
   assert.deepEqual(missed(s), ['how should I be pushing changes']);
 });
 
@@ -74,7 +77,8 @@ test('what another project said is counted with its memories, and shown when the
   s.sumo(['add', 'fact', 'simba staging certificate is a wildcard', '--project', 'simba']);
   talk(s, 'one', [['you', 'the staging certificate for simba expires in march', 'simba']]);
   const plain = s.sumo(['search', 'staging certificate']).out;
-  assert.equal(plain, 'nothing in memory for: staging certificate — nor in the conversations\nmatches in other projects, not shown: simba (2) — add --project <name> or --everywhere\n');
+  assert.equal(plain, 'nothing in memory for: staging certificate — nor in the conversations\nall the words: simba (2) — search there with --project simba\n', 'both words together are in simba: said, with the project to add');
+  assert.equal(s.sumo(['search', 'staging kubernetes']).out, 'nothing in memory for: staging kubernetes — nor in the conversations\nmatches in other projects, not shown: simba (2) — add --project <name> or --everywhere\n', 'one of the words there is only a count');
   const named = s.sumo(['search', 'staging certificate', '--project', 'simba']).out;
   assert.match(named, /^m1 \[fact·simba·stated\]/);
   assert.match(named, /^t1 \[you said·simba\] the staging certificate for simba expires in march/m);
@@ -134,4 +138,99 @@ test('a purge erases sumo\'s replies that said the purged words back — in its 
     const path = join(s.home, file);
     if (existsSync(path)) for (const word of ['xylophonequark', secret]) assert.equal(readFileSync(path).includes(word), false, `${file} still holds a word of an erased reply`);
   }
+});
+
+test('a loose match shows three lines at most, the same words said over and over once, and how many more there were', () => {
+  const s = sandbox();
+  talk(s, 'one', [
+    ['you', 'lets rock'], ['sumo', 'The deploy is ready.'], ['you', 'lets rock'], ['sumo', 'The gateway restarted cleanly.'],
+    ['you', 'lets rock'], ['sumo', 'A deploy went out at noon.'], ['you', 'rock the gateway config'], ['sumo', 'Nothing about a deploy today.'],
+  ]);
+  const lines = s.sumo(['search', 'rock deploy kubernetes']).out.trim().split('\n');
+  assert.equal(lines[0], 'a loose match: no line holds two of these words — not an answer to rely on');
+  assert.equal(lines.filter((l) => /^[tr]\d+ /.test(l)).length, 3);
+  assert.equal(lines.filter((l) => / lets rock /.test(l)).length, 1, lines.join('\n'));
+  assert.match(lines.find((l) => / lets rock /.test(l)), /lets rock · 2026-11-10 \(said 3 times\)$/);
+  assert.match(lines[4], /^… \d+ more, as loose$/);
+  assert.equal(lines.at(-1), 'lines here holding each word: rock 4 · deploy 3 · kubernetes 0');
+});
+
+test('a word in no line as typed is tried as the start of longer words and said so; a word one letter off is offered, never searched for', () => {
+  const s = sandbox();
+  talk(s, 'one', [['you', 'we use Qwen3-4B for the scribe'], ['sumo', 'The color theme of the ledger is set in tty.mjs.']]);
+  const byStart = s.sumo(['search', 'qwen']).out.trim().split('\n');
+  assert.equal(byStart[0], 'no line holds "qwen" as typed — these hold words that start with it:');
+  assert.match(byStart.at(-1), /^t1 \[you said\] we use Qwen3-4B for the scribe/);
+  assert.deepEqual(missed(s), [], 'found: not a miss');
+
+  assert.equal(s.sumo(['search', 'colour']).out, 'nothing in memory for: colour — nor in the conversations\ndid you mean: color (for "colour")? Nothing was searched for in its place\n');
+  assert.deepEqual(missed(s), ['colour'], 'a guess offered is still a miss');
+  const json = JSON.parse(s.sumo(['search', 'colour', '--json']).out);
+  assert.deepEqual(json.didYouMean, [{ word: 'colour', meant: 'color' }]);
+  assert.equal(JSON.parse(s.sumo(['search', 'qwen', '--json']).out).prefix, true);
+});
+
+test('a day is the user\'s day: a memory said in the evening is dated that evening, and --since and --before cut at their midnight, not at UTC\'s', () => {
+  const s = sandbox();
+  const there = { extraEnv: { TZ: 'America/New_York' } };
+  s.sumo(['add', 'fact', 'the zebra crossing is repainted in spring']);
+  // 01:30 UTC on the 29th is 8:30 in the evening of the 28th in New York.
+  s.sql((db) => db.prepare(`UPDATE memories SET created_at = '2026-11-29T01:30:00.000Z', valid_from = '2026-11-29T01:30:00.000Z'`).run());
+  talk(s, 'late', [['you', 'the zebra crossing again']]);
+  s.sql((db) => db.prepare(`UPDATE user_turns SET ts = '2026-11-29T01:31:00.000Z'`).run());
+  const found = s.sumo(['search', 'zebra crossing'], there).out;
+  assert.match(found, /^m1 \[fact·global·stated\] the zebra crossing is repainted in spring · 2026-11-28$/m);
+  assert.match(found, /^t1 \[you said\] the zebra crossing again · 2026-11-28$/m);
+  assert.match(s.sumo(['show', 'm1'], there).out, /^since: 2026-11-28$/m);
+  assert.match(s.sumo(['history', 'm1'], there).out, /^m1 {2}2026-11-28 → /);
+  assert.match(s.sumo(['search', 'zebra', '--since', '2026-11-28'], there).out, /^m1 /);
+  assert.match(s.sumo(['search', 'zebra', '--before', '2026-11-29'], there).out, /^m1 /, 'said on the 28th, as they lived it');
+  assert.match(s.sumo(['search', 'zebra', '--since', '2026-11-29'], there).out, /^nothing in memory for: zebra/);
+  // Where the clock is UTC's, the day is UTC's.
+  assert.match(s.sumo(['search', 'zebra crossing'], { extraEnv: { TZ: 'UTC' } }).out, /repainted in spring · 2026-11-29$/m);
+  const bad = s.sumo(['search', 'zebra', '--since', '2026-02-30'], there);
+  assert.equal(bad.code, 2);
+  assert.match(bad.err, /--since takes a day \(YYYY-MM-DD\)/);
+  assert.match(s.sumo(['help', 'search']).out, /your own days/);
+});
+
+test('a number written with dots is looked for whole: one address does not find another on the part they share', () => {
+  const s = sandbox();
+  s.sumo(['add', 'fact', 'The deploy server is blekbox at 10.0.0.5']);
+  s.sumo(['add', 'fact', 'the api targets python 3.12']);
+  assert.match(s.sumo(['search', '10.0.0.5']).out, /^m1 /);
+  assert.equal(s.sumo(['search', '10.0.0.7']).out, 'nothing in memory for: 10.0.0.7 — nor in the conversations\n');
+  assert.match(s.sumo(['search', 'python 3.12']).out, /^m2 /);
+  assert.doesNotMatch(s.sumo(['search', 'python 3.11']).out, /^m2 \[fact·global·stated\] the api targets python 3\.12 · \d{4}-\d\d-\d\d\n$/, 'not an answer for another version');
+});
+
+test('a version and a date are looked for whole, with or without the v: 0.8.21 finds v0.8.21, v0.8.2 is not v0.8.21, and one day is not another of its month', () => {
+  const s = sandbox();
+  s.sumo(['add', 'fact', 'released v0.8.2 on 2026-11-19 with the scorecard']);
+  s.sumo(['add', 'fact', 'released v0.8.21 hotfix later']);
+  s.sumo(['add', 'fact', 'the sandbox landed in 0.3.0']);
+  const found = (query) => s.sumo(['search', query]).out.trim().split('\n').map((l) => l.split(' ')[0]);
+  assert.deepEqual(found('0.8.21'), ['m2']);
+  assert.deepEqual(found('v0.8.21'), ['m2']);
+  assert.deepEqual(found('v0.8.2'), ['m1'], 'not the hotfix, which only starts as it does');
+  assert.deepEqual(found('0.8.2'), ['m1']);
+  assert.deepEqual(found('v0.3.0'), ['m3'], 'written without the v, asked for with it');
+  assert.deepEqual(found('released v0.8.2'), ['m1']);
+  assert.deepEqual(found('2026-11-19'), ['m1']);
+  assert.equal(s.sumo(['search', '2026-11-29']).out, 'nothing in memory for: 2026-11-29 — nor in the conversations\n', 'the year and the month alone are not the day');
+  assert.deepEqual(found('2026-11'), ['m1'], 'a month is asked for as a month');
+});
+
+test('sumo show of a turn says when it was said on the user\'s own clock, as the line that led there does', () => {
+  const s = sandbox();
+  talk(s, 'late', [['you', 'the zebra crossing again'], ['sumo', 'Noted.']]);
+  s.sql((db) => {
+    db.prepare(`UPDATE user_turns SET ts = '2026-11-29T01:31:00.000Z'`).run();
+    db.prepare(`UPDATE replies SET ts = '2026-11-29T01:32:00.000Z'`).run();
+  });
+  const there = s.sumo(['show', 't1'], { extraEnv: { TZ: 'America/New_York' } }).out;
+  assert.match(there, /^t1 \[you said\] 2026-11-28 20:31 · conversation late$/m);
+  assert.match(there, /^ {2}r1 \[sumo said\] 2026-11-28 20:32 Noted\.$/m);
+  assert.match(s.sumo(['show', 't1'], { extraEnv: { TZ: 'Asia/Kolkata' } }).out, /^t1 \[you said\] 2026-11-29 07:01 · /m);
+  assert.match(s.sumo(['show', 't1'], { extraEnv: { TZ: 'UTC' } }).out, /^t1 \[you said\] 2026-11-29 01:31 · /m);
 });

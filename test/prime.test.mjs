@@ -187,3 +187,44 @@ test('a session started inside a project is told it works there; one started els
     }
   });
 });
+
+test('what is no longer asked is said, in one line: a memory held past two weeks and a notice past its askings wait on the memory page, and the block says how many', async () => {
+  const { raiseNotice } = await import('../src/apply.mjs');
+  await withDb(async (db) => {
+    const days = (n) => new Date(Date.parse(NOW) - n * 86_400_000).toISOString();
+    assert.doesNotMatch(prime(db, { now: NOW }), /wait on the memory page/, 'nothing waits: nothing is said');
+    add(db, { type: 'preference', body: 'the vendor sandbox resets nightly', heldFor: 'outside', writtenBy: 'scribe', now: days(20) });
+    add(db, { type: 'preference', body: 'the vendor api allows ten requests a minute', heldFor: 'outside', writtenBy: 'scribe', now: days(2) });
+    const a = add(db, { type: 'preference', body: 'use eslint for linting', now: days(30) }).memory.id;
+    const b = add(db, { type: 'preference', body: 'use biome for linting', now: days(30) }).memory.id;
+    raiseNotice(db, { kind: 'lookalike', a, b, note: 'they look alike', now: days(30) });
+    const block = prime(db, { now: NOW });
+    assert.match(block, /^No longer asked, waiting on the memory page \(sumo memory\): 1 held memory, 1 notice$/m);
+    assert.match(block, /is this right\? "the vendor api allows ten requests a minute"/, 'the one still in its two weeks is asked as before');
+    // Settled, they stop being counted.
+    db.prepare(`UPDATE memories SET state = 'rejected' WHERE body = 'the vendor sandbox resets nightly'`).run();
+    db.prepare(`UPDATE memories SET state = 'invalid' WHERE id = ?`).run(a);
+    assert.doesNotMatch(prime(db, { now: NOW }), /No longer asked/);
+  });
+});
+
+test('the user\'s own rules are sized before what the model\'s shell holds for them: guesses that wait take one line of room at most from the rules, are still asked, and one too long for a line is named, not shown by half', async () => {
+  await withDb(async (db) => {
+    for (let i = 0; i < 60; i++) add(db, { type: 'preference', body: `rule number ${i}: keep the widget module number ${i} free of side effects in every release build`, now: NOW });
+    const rules = (block) => block.split('\n').filter((l) => /^- m\d+ rule number/.test(l)).length;
+    const before = rules(prime(db, { now: NOW }));
+    assert.ok(before > 5 && before < 60, String(before));
+    const long = add(db, { type: 'preference', body: 'the deploy pipeline for the billing service should always go through the staging cluster before production, with a second reviewer present', heldFor: 'shell', now: NOW }).memory.id;
+    add(db, { type: 'preference', body: 'another long guess about how the team likes its pull requests to be described and reviewed', heldFor: 'shell', now: NOW });
+    const short = add(db, { type: 'preference', body: 'Uses fish shell', heldFor: 'shell', now: NOW }).memory.id;
+    const block = prime(db, { now: NOW });
+    assert.ok(rules(block) >= before - 1, `${rules(block)} of ${before} rules left`);
+    assert.ok(estimateTokens(block) <= 800);
+    assert.match(block, new RegExp(`^Ask the user \\(then sumo confirm\\|reject m${long}\\): they never typed this — keep it\\? m${long}, a preference too long for this line: sumo show m${long}$`, 'm'), 'still asked, and named');
+    assert.doesNotMatch(block, /the deploy pipeline for the billing service should/);
+    // With room, each is asked; a short one whole.
+    db.prepare(`UPDATE memories SET state = 'invalid' WHERE state = 'active'`).run();
+    assert.match(prime(db, { now: NOW }), new RegExp(`^Ask the user \\(then sumo confirm\\|reject m${short}\\): they never typed this — keep it\\? "Uses fish shell"$`, 'm'));
+    assert.equal(prime(db, { now: NOW }).match(/^Ask the user/gm).length, 3);
+  });
+});

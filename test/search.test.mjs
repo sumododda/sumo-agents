@@ -208,3 +208,108 @@ test('a turn or a reply is opened whole by the id a search printed, with what wa
     assert.throws(() => journalEntry(db, 'r999'), /no reply r999/);
   });
 });
+
+test('the words a line holds are counted as the index holds them: "policies" is "policy", so a line holding two of three words asked is an answer, not a loose match', async () => {
+  await withDb((db) => {
+    const [, reply] = talk(db, 's1', [['you', 'how are lookups kept'], ['sumo', 'We cache the lookup and the policy is strict.']]);
+    const asked = searchAll(db, 'caching policies kubernetes', { now: NOW });
+    assert.deepEqual(asked.conversations.map((h) => [h.ref, h.held]), [[reply, 2]]);
+    assert.equal(asked.loose, false);
+    assert.deepEqual(misses(db), []);
+
+    // The same count holds a question back from the user: memory says "policies", the question "policy".
+    const { id } = add(db, { type: 'fact', body: 'Retention policies for the backups are thirty days', now: NOW }).memory;
+    assert.deepEqual(search(db, 'what is the retention policy here?', { minShared: 2, now: NOW, record: false }).results.map((m) => m.id), [id]);
+  });
+});
+
+test('among any-word matches the line holding the most of the words comes first, however many short lines hold one', async () => {
+  await withDb((db) => {
+    talk(db, 's1', [...Array.from({ length: 40 }, (_, i) => ['you', `${i % 2 ? 'box' : 'data'} ${i}`]), ...Array.from({ length: 9 }, (_, i) => ['you', `tunnel ${i}`])]);
+    const [reply] = talk(db, 's2', [['sumo', `${'The move took all weekend and most of it was waiting on rsync to finish. '.repeat(40)}The old box had its data copied to the seagate drive before it was wiped.`]], { from: 60 });
+    const asked = searchAll(db, 'box data tunnel kubernetes', { now: NOW });
+    assert.equal(asked.conversations[0].ref, reply, 'two of the four words: before the short lines that say one, and rank above it word for word');
+    assert.equal(asked.loose, false);
+    assert.deepEqual(misses(db), []);
+  });
+});
+
+test('a loose match is not a use of the memory it shows: a trap filed by an agent and only ever matched loosely still expires', async () => {
+  const { expireUnusedGotchas } = await import('../src/memory.mjs');
+  await withDb((db) => {
+    const { id } = add(db, { type: 'gotcha', body: 'The widget cache must be warmed before the benchmark', provenance: 'observed', writtenBy: 'worker', now: at(0) }).memory;
+    assert.equal(searchAll(db, 'benchmark kubernetes ingress', { now: at(5) }).loose, true);
+    assert.equal(search(db, 'benchmark kubernetes ingress', { now: at(6) }).loose, true);
+    assert.equal(hitsOf(db, id), 0);
+    assert.equal(expireUnusedGotchas(db, new Date(Date.parse(at(0)) + 60 * 86_400_000).toISOString()), 1);
+  });
+});
+
+test('the excerpt shows the word that matched: never a longer word it sits inside, and a word the index matched by its stem', async () => {
+  await withDb((db) => {
+    const filler = 'Lorem ipsum dolor sit amet consectetur adipiscing. '.repeat(12);
+    const [inside, stemmed] = talk(db, 's1', [
+      ['sumo', `We start with a restart of the cart service. ${filler}The art of it is the museum loan.`],
+      ['sumo', `${filler}The backup policy keeps thirty days of snapshots. ${filler}`],
+    ]);
+    const art = searchJournal(db, 'art').hits.find((h) => h.ref === inside);
+    assert.match(art.excerpt, /The art of it is the museum loan/, '"art" is not found in "start"');
+    const policy = searchJournal(db, 'policies').hits.find((h) => h.ref === stemmed);
+    assert.match(policy.excerpt, /backup policy keeps thirty days/, 'not the first 200 characters of the reply');
+  });
+});
+
+test('all the words together in another project is said apart from a count of any-word matches there', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const db = openDb();
+    try {
+      const root = mkdtempSync(join(tmpdir(), 'sumo-search-'));
+      addProject(db, root, { slug: 'slate', now: NOW });
+      add(db, { type: 'fact', project: 'slate', body: 'The old box data was copied to the backup location on the seagate drive', now: NOW });
+      for (let i = 0; i < 3; i++) add(db, { type: 'fact', project: 'slate', body: `Fixture ${i} has its location under tests`, now: NOW });
+      add(db, { type: 'fact', body: 'My location is Toronto', now: NOW });
+      const asked = searchAll(db, 'old box data location', { now: NOW });
+      assert.deepEqual(asked.allElsewhere, { 'project:slate': 1 }, 'the one memory holding every word');
+      assert.deepEqual(asked.elsewhere, { 'project:slate': 4 }, 'beside everything there holding any');
+      assert.equal(asked.loose, true, 'what is in scope holds one word: still a miss');
+      assert.deepEqual(searchAll(db, 'location', { now: NOW }).allElsewhere, {}, 'answered in scope: nothing to point at');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('a word no line holds as typed is tried as the start of longer words — only then, and only a word of four letters or more', async () => {
+  await withDb((db) => {
+    const [turn] = talk(db, 's1', [['you', 'we use Qwen3-4B for the scribe and an artisan theme']]);
+    const byStart = searchAll(db, 'qwen', { now: NOW });
+    assert.deepEqual([refs(byStart), byStart.prefix, byStart.loose], [[turn], true, false]);
+    assert.match(byStart.conversations[0].excerpt, /Qwen3-4B/);
+    assert.deepEqual(refs(searchAll(db, 'art', { now: NOW })), [], '"art" is not every word that starts with it');
+    assert.equal(searchAll(db, 'scribe', { now: NOW }).prefix, false, 'a word found as typed is not widened');
+    assert.deepEqual(misses(db), [{ query: 'art', scope: 'global' }]);
+  });
+});
+
+test('a search that answered nothing offers a word one letter away that the indexes hold, and how many lines hold each word of a loose one', async () => {
+  await withDb((db) => {
+    talk(db, 's1', [['you', 'set the color theme of the header'], ['sumo', 'The header glyph is drawn in tty.mjs.'], ['you', 'check the logs for sleep calls']]);
+    const asked = searchAll(db, 'colour theme sleek', { now: NOW });
+    assert.equal(asked.loose, true);
+    assert.deepEqual(asked.byWord, [{ word: 'colour', lines: 0 }, { word: 'theme', lines: 1 }, { word: 'sleek', lines: 0 }]);
+    assert.deepEqual(asked.didYouMean.find((w) => w.word === 'colour'), { word: 'colour', meant: 'color' });
+    assert.deepEqual(searchAll(db, 'logo', { now: NOW }).didYouMean, [], 'a short word is one letter from too many to guess');
+    assert.deepEqual(searchAll(db, 'header', { now: NOW }).didYouMean, [], 'nothing is offered for a search that was answered');
+  });
+});
+
+test('a word one letter off is offered also when the index keeps the word it meant by another stem: polcy for policy, deploymnt for deployment', async () => {
+  await withDb((db) => {
+    talk(db, 's1', [['you', 'the deployment policy for kubernetes needs formatting rules'], ['sumo', 'Policies are kept in the wiki.']]);
+    for (const [typed, meant] of [['polcy', 'policy'], ['deploymnt', 'deployment'], ['formattin', 'formatting'], ['kubernetis', 'kubernetes']]) {
+      assert.deepEqual(searchAll(db, typed, { now: NOW }).didYouMean, [{ word: typed, meant }], typed);
+    }
+    assert.deepEqual(searchAll(db, 'polar', { now: NOW }).didYouMean, [], 'starting alike is not one letter off');
+    assert.deepEqual(searchAll(db, 'depot', { now: NOW }).didYouMean, []);
+  });
+});

@@ -66,10 +66,21 @@ export const colourEnabled = (stream = process.stdout, env = process.env) =>
 /** Lines no wider than this read comfortably whatever the window is. */
 export const widthOf = (stream = process.stdout, env = process.env) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, (stream.columns || Number(env.COLUMNS) || 80) - 1));
 
-/** East Asian wide and fullwidth characters, and emoji drawn as pictures: two columns each on a terminal. */
-const WIDE = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]|\p{Emoji_Presentation}|\uFE0F/u;
+/**
+ * East Asian wide and fullwidth characters, and emoji drawn as pictures: two columns each on a terminal. The second row
+ * of ranges is where Ink (string-width) draws two columns and the first row said one — hexagrams and trigrams, the
+ * small and vertical forms, Tangut, Khitan, Nüshu and kana supplements, the enclosed ideographs: a count a column short
+ * of the screen folds a row late, and the box shows fewer rows than it says. A test scans the code points against Ink.
+ */
+const WIDE =
+  /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]|[\u2329\u232A\u2630-\u2637\u268A-\u268F\u4DC0-\u4DFF\uA960-\uA97C\uFE10-\uFE19\uFE50-\uFE52\uFE54-\uFE66\uFE68-\uFE6B\u{16FE0}-\u{16FE3}\u{16FF0}-\u{16FF6}\u{17000}-\u{18CDA}\u{18CFF}-\u{18D20}\u{18D80}-\u{18DF2}\u{18E00}-\u{19191}\u{191A0}-\u{191D2}\u{1AFF0}-\u{1AFF3}\u{1AFF5}-\u{1AFFB}\u{1AFFD}\u{1AFFE}\u{1B000}-\u{1B128}\u{1B132}\u{1B150}-\u{1B152}\u{1B155}\u{1B164}-\u{1B168}\u{1B170}-\u{1B2FB}\u{1D300}-\u{1D356}\u{1D360}-\u{1D376}\u{1F1AE}\u{1F200}\u{1F202}\u{1F210}-\u{1F219}\u{1F21B}-\u{1F22E}\u{1F230}\u{1F231}\u{1F237}\u{1F23B}\u{1F240}-\u{1F248}\u{1F260}-\u{1F265}\u{1F6D9}\u{1F7DA}\u{1FA8B}-\u{1FA8D}\u{1FACC}\u{1FADD}\u{1FAEB}\u{1FAF9}\u{1FAFA}]|\p{Emoji_Presentation}|\uFE0F/u;
+/** Hangul lead consonants, and the wide tone and vowel marks: a run of them is one grapheme to the segmenter and two columns each on the screen. */
+const HANGUL_LEADS = /[\u1100-\u115F\uA960-\uA97C\u302E\u302F\u{16FF0}\u{16FF1}]/gu;
 /** The columns one character takes, an emoji joined from several included. */
-const columnsOf = (ch) => (WIDE.test(ch) ? 2 : 1);
+const columnsOf = (ch) => {
+  const leads = ch.length > 1 ? (ch.match(HANGUL_LEADS)?.length ?? 0) : 0;
+  return leads > 1 ? leads * 2 : WIDE.test(ch) ? 2 : 1;
+};
 
 /** The columns text takes on a terminal, colour codes not counted: a wide character is two, so a table around it lines up. */
 export const visible = (t) => {
@@ -383,7 +394,40 @@ function closedForNow(line) {
   return shown.slice(at + 2).trim() ? `${words}**${shown.slice(words.length)}` : shown.slice(0, at);
 }
 
-const FENCE = /^(\s*)```\s*(\S*)/;
+/** A line that opens or closes a code block: its indent, its mark — three or more backticks or tildes — and the language after it. */
+const FENCE = /^(\s*)(`{3,}|~{3,})\s*(\S*)/;
+/**
+ * What a line is to the block in hand (`open`, the mark that began it, or '' outside one): the fence that begins a block,
+ * or the one that ends this block — the same mark, at least as long, nothing after it. Null for any other line: inside a
+ * block of four backticks a fence of three is a line of it, as Markdown reads it.
+ */
+function fenceOf(raw, open) {
+  const marks = FENCE.exec(raw);
+  if (!marks || !open) return marks;
+  return marks[2][0] === open[0] && marks[2].length >= open.length && !marks[3] ? marks : null;
+}
+/** A code line without the indent its fence has, as Markdown reads it. */
+const outOf = (indent, raw) => (raw.startsWith(indent) ? raw.slice(indent.length) : raw.trimStart());
+
+/** The code blocks of a reply as they were written, each without its fences and without the indent they stand at: what /copy code takes. */
+export function codeBlocks(text) {
+  const blocks = [];
+  let open = '';
+  let indent = '';
+  let lines = [];
+  for (const raw of String(text).split('\n')) {
+    const marks = fenceOf(raw, open);
+    if (!marks) {
+      if (open) lines.push(outOf(indent, raw));
+      continue;
+    }
+    if (open) blocks.push(lines.join('\n'));
+    open = open ? '' : marks[2];
+    indent = marks[1];
+    lines = [];
+  }
+  return blocks;
+}
 
 /**
  * A reply rendered as it streams, each finished line handed to `write` with `{ code }`: whether it is a line of a code
@@ -393,6 +437,8 @@ const FENCE = /^(\s*)```\s*(\S*)/;
 export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = {}) {
   let tail = '';
   let fence = false;
+  /** The mark the block in hand was opened with: only its like closes it. */
+  let opened = '';
   let rows = [];
   /** The indent of the list item the lines are in, until a line comes out of it. */
   let hang = null;
@@ -401,18 +447,19 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
   let code = { comment: false };
   /** A code line loses the indent its fence has, as Markdown reads it: a block in a list item is not drawn, or copied, at the item's indent. */
   let indent = '';
-  const unindented = (raw) => (raw.startsWith(indent) ? raw.slice(indent.length) : raw.trimStart());
+  const unindented = (raw) => outOf(indent, raw);
   /** A line rendered, or null for a fence: outside plain mode it draws no row of its own. */
   const line = (raw) => {
-    const marks = FENCE.exec(raw);
+    const marks = fenceOf(raw, opened);
     if (marks) {
       fence = !fence;
+      opened = fence ? marks[2] : '';
       hang = null;
-      lang = fence ? marks[2].toLowerCase() : '';
+      lang = fence ? marks[3].toLowerCase() : '';
       indent = fence ? marks[1] : '';
       code = { comment: false };
       // Plain mode names the block in words, for a reader.
-      if (s.plain) return s.dim(fence ? `code${marks[2] ? ` (${marks[2]})` : ''}:` : 'end of code');
+      if (s.plain) return s.dim(fence ? `code${marks[3] ? ` (${marks[3]})` : ''}:` : 'end of code');
       return null;
     }
     if (fence) return renderLine(unindented(raw), s, { fence, width, lang, code, whole });
@@ -420,7 +467,7 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
     return renderLine(raw, s, { width, hang: hangOf(raw) === null ? hang : null });
   };
   const put = (raw, end) => {
-    const isCode = fence && !FENCE.test(raw);
+    const isCode = fence && !fenceOf(raw, opened);
     const shown = line(raw);
     if (shown !== null) write(`${shown}${end}`, { code: isCode });
   };
@@ -452,6 +499,7 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
       tail = '';
       rows = [];
       fence = false;
+      opened = '';
       hang = null;
       lang = '';
       indent = '';
@@ -464,7 +512,7 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
     /** What has not been written yet, rendered as far as it has got: the rows of a table, and the line still arriving. */
     get tail() {
       const going = /^\s+\S/.test(tail) && hangOf(tail) === null ? hang : null;
-      return [rows.length > 0 ? held() : '', tail && !FENCE.test(tail) ? renderLine(fence ? unindented(tail) : closedForNow(tail), s, { fence, width, hang: going, lang, code: { ...code } }) : ''].filter(Boolean).join('\n');
+      return [rows.length > 0 ? held() : '', tail && !fenceOf(tail, opened) ? renderLine(fence ? unindented(tail) : closedForNow(tail), s, { fence, width, hang: going, lang, code: { ...code } }) : ''].filter(Boolean).join('\n');
     },
   };
 }
@@ -617,13 +665,15 @@ function changedSpan(a, b) {
  * marked (`span`); what is left over on either side follows. Folding is the screen's: by the rows the lines take
  * there (`rows`), so a narrow window does not show a long edit whole.
  */
-function diffView(old, now, line, full) {
-  const was = old === '' ? [] : old.replace(/\r\n/g, '\n').split('\n');
-  const is = now === '' ? [] : now.replace(/\r\n/g, '\n').split('\n');
-  let head = 0;
-  while (head < was.length && head < is.length && was[head] === is[head]) head++;
-  let tail = 0;
-  while (tail < was.length - head && tail < is.length - head && was.at(-1 - tail) === is.at(-1 - tail)) tail++;
+function diffView(old, now, line, full, stayed = null) {
+  // Lines given as lines are taken as they are, with how many of them stayed at either end (`stayed`): a region of a
+  // file, where a blank line at its edge is a line — joined into text and split again it would be none, or one too many.
+  const was = Array.isArray(old) ? old : old === '' ? [] : old.replace(/\r\n/g, '\n').split('\n');
+  const is = Array.isArray(now) ? now : now === '' ? [] : now.replace(/\r\n/g, '\n').split('\n');
+  let head = stayed?.lead ?? 0;
+  while (!stayed && head < was.length && head < is.length && was[head] === is[head]) head++;
+  let tail = stayed?.trail ?? 0;
+  while (!stayed && tail < was.length - head && tail < is.length - head && was.at(-1 - tail) === is.at(-1 - tail)) tail++;
   const went = was.slice(head, was.length - tail);
   const came = is.slice(head, is.length - tail);
   const wide = line === null ? 0 : String(line + Math.max(was.length, is.length)).length;
@@ -644,6 +694,86 @@ function diffView(old, now, line, full) {
     rows: full ? null : SHOWN_DIFF_ROWS,
     lines: [...(head > 0 ? [row(head - 1, ' ', was[head - 1], 'dim')] : []), ...lines, ...(tail > 0 ? [row(is.length - tail, ' ', is[is.length - tail], 'dim')] : [])],
   };
+}
+
+/** The most lines two versions of a file may differ by and still be drawn region by region; past it they are counted. */
+const DIFF_MOST = 1000;
+/** The lines of a file: the end of its last line is no line of its own. */
+const linesOf = (text) => (text === '' ? [] : text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n'));
+
+/**
+ * What changed between two versions of a file, as the regions that changed: each `{ line, old, new, lead, trail, added,
+ * removed }` — `line` where it starts in the file as it is now; `old` and `new` its lines, as arrays, so a blank line is a
+ * line and never mistaken for none; `lead` and `trail` how many of them at either end stayed (one, where there is one).
+ * `diffView` draws one as an edit. The shortest script of lines taken out and put in is found (Myers), so two changes
+ * ninety lines apart are two regions of a line each, never one of ninety. Its work is capped: versions more than `most`
+ * lines apart are not walked to the end — `regions` is null and `over` is the cap, the one number that is known.
+ */
+export function changedRegions(before, now, most = DIFF_MOST) {
+  const a = linesOf(before);
+  const b = linesOf(now);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a.at(-1 - tail) === b.at(-1 - tail)) tail++;
+  const n = a.length - head - tail;
+  const m = b.length - head - tail;
+  // Furthest reach on each diagonal, a round of it kept per edit so the way back can be walked.
+  const max = Math.min(n + m, most);
+  const reach = new Int32Array(2 * max + 3);
+  const rounds = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    rounds.push(reach.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && reach[max + k - 1] < reach[max + k + 1]) ? reach[max + k + 1] : reach[max + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[head + x] === b[head + y]) (x++, y++);
+      reach[max + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+  }
+  if (found < 0) return { regions: null, over: most };
+  // The way back: which lines of the old went, which of the new came.
+  const went = new Uint8Array(n);
+  const came = new Uint8Array(m);
+  for (let d = found, x = n, y = m; d > 0; d--) {
+    const was = rounds[d];
+    const k = x - y;
+    const from = k === -d || (k !== d && was[max + k - 1] < was[max + k + 1]) ? k + 1 : k - 1;
+    const px = was[max + from];
+    const py = px - from;
+    while (x > px && y > py) (x--, y--);
+    if (x === px) came[--y] = 1;
+    else went[--x] = 1;
+  }
+  const regions = [];
+  for (let x = 0, y = 0; x < n || y < m; ) {
+    if (!went[x] && !came[y]) {
+      x++;
+      y++;
+      continue;
+    }
+    const [fromX, fromY] = [x, y];
+    while (x < n && went[x]) x++;
+    while (y < m && came[y]) y++;
+    // A line of what stayed before it and after it, where there is one: the same line in both.
+    const lead = head + fromY > 0 ? 1 : 0;
+    const trail = head + y < b.length ? 1 : 0;
+    regions.push({
+      line: head + fromY - lead + 1,
+      old: a.slice(head + fromX - lead, head + x + trail),
+      new: b.slice(head + fromY - lead, head + y + trail),
+      lead,
+      trail,
+      added: y - fromY,
+      removed: x - fromX,
+    });
+  }
+  return { regions, added: regions.reduce((sum, r) => sum + r.added, 0), removed: regions.reduce((sum, r) => sum + r.removed, 0) };
 }
 
 /** A line with the part of it that changed in reverse video, which shows with colour off too where reverse video does. */
@@ -805,11 +935,14 @@ export function toolView(call, result = null, { full = false, cwd = null } = {})
     return { title: call.name, detail: given, lines: output() };
   }
   const range = Array.isArray(input.view_range) ? `:${input.view_range.join('-')}` : '';
-  const title = input.command === 'view' ? 'Read' : input.command === 'create' ? 'Write' : input.command === 'str_replace' || input.command === 'insert' ? 'Update' : call.name;
+  // A file that is gone is `/diff`'s to say (`deleted`): the editor has no command that removes one.
+  const title = result?.deleted ? 'Delete' : input.command === 'view' ? 'Read' : input.command === 'create' ? 'Write' : input.command === 'str_replace' || input.command === 'insert' ? 'Update' : call.name;
   const detail = `${pathFrom(input.path ?? '', cwd)}${range}`;
   if (!result) return { title, detail, lines: [] };
   // Folded, a failure names the file as the title does; in full, it is every word as the model read it.
   if (result.isError) return { title, detail, lines: output(full ? result.content : fromProject(result.content, cwd)) };
+  // What `/diff` counted and did not draw (`said`): the counts beside the name, the reason under it.
+  if (result.said) return { title, detail, stat: result.stat, lines: [{ text: result.said, tone: 'dim' }] };
   const added = (text) => toned(text, 'add').map((l) => ({ ...l, text: `+ ${l.text}` }));
   if (input.command === 'view') return { title, detail, lines: full ? toned(result.content, 'plain') : count(result.content) };
   // A new file is shown by its top, as what came: what was written is what is checked first.
@@ -821,8 +954,8 @@ export function toolView(call, result = null, { full = false, cwd = null } = {})
   // The editor says where the old text began and what the file had there; a result that does not is drawn from what the model sent.
   const came = input.command === 'insert' ? (input.insert_text ?? input.new_str ?? '').replace(/\n$/, '') : (input.new_str ?? '');
   const edit = result.edit ?? { line: null, old: input.command === 'str_replace' ? (input.old_str ?? '') : '', new: came };
-  const diff = diffView(edit.old, edit.new, edit.line ?? null, full);
-  return { title, detail: diff.at === null ? detail : `${detail}:${diff.at}`, stat: diff.stat, lines: diff.lines, rows: diff.rows };
+  const diff = diffView(edit.old, edit.new, edit.line ?? null, full, edit.lead === undefined ? null : { lead: edit.lead, trail: edit.trail });
+  return { title, detail: diff.at === null || result.deleted ? detail : `${detail}:${diff.at}`, stat: diff.stat, lines: diff.lines, rows: diff.rows };
 }
 
 /** The failures a request meets most, in the words a person acts on: what happened, and what to do about it. */

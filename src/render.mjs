@@ -3,7 +3,7 @@
  * a model's context. The readable view for people lives in export.mjs.
  */
 
-import { clip } from './text.mjs';
+import { clip, localDay, localMinute } from './text.mjs';
 
 const TYPE_TAG = { preference: 'pref', fact: 'fact', decision: 'dec', gotcha: 'gotcha', procedure: 'proc' };
 const LINE_BODY_MAX = 160;
@@ -33,31 +33,34 @@ export function detail(m) {
   if (m.gate) out.push(`gate: ${m.gate}   (shell commands matching this wait until these steps have been shown)`);
   if (m.topic) out.push(`topic: ${m.topic}`);
   if (m.keys) out.push(`keys: ${m.keys}   (search terms the writer added — not the user's words)`);
-  out.push(`since: ${m.valid_from.slice(0, 10)}${m.invalid_at ? ` · until: ${m.invalid_at.slice(0, 10)}` : ''}`);
+  out.push(`since: ${localDay(m.valid_from)}${m.invalid_at ? ` · until: ${localDay(m.invalid_at)}` : ''}`);
   if (m.superseded_by !== null) out.push(`superseded by: m${m.superseded_by}`);
+  // The turn it was drawn from, as it is opened: the words a memory rests on are one command away.
+  if (m.source_turn !== null && m.source_turn !== undefined) out.push(`from: t${m.source_turn} (sumo show t${m.source_turn})`);
   if (m.source_quote) out.push(`quote: "${m.source_quote}"`);
   out.push(`written by: ${m.written_by}`, '', m.body);
   return out.join('\n');
 }
 
 export function historyLine(m) {
-  const span = `${m.valid_from.slice(0, 10)} → ${m.invalid_at ? m.invalid_at.slice(0, 10) : '          '}`;
+  const span = `${localDay(m.valid_from)} → ${m.invalid_at ? localDay(m.invalid_at) : '          '}`;
   return `m${m.id}  ${span}  ${m.state.padEnd(11)} ${clip(m.type === 'procedure' ? m.title : m.body, LINE_BODY_MAX)}`;
 }
 
 /** A memory as a search prints it: its line, and the day it was said. */
-export const foundLine = (m) => `${line(m)} · ${m.valid_from.slice(0, 10)}`;
+export const foundLine = (m) => `${line(m)} · ${localDay(m.valid_from)}`;
 
 const SAID_BY = { turn: 'you said', reply: 'sumo said' };
 const AROUND_MAX = 110;
 const saidTags = (e) => `[${SAID_BY[e.kind]}${e.project ? `·${e.project}` : ''}]`;
 
 /** A turn or a reply as a search prints it: `t481 [you said·simba] …the part around the words… · 2026-11-02`. */
-export const saidLine = (hit) => `${hit.ref} ${saidTags(hit)} ${hit.excerpt} · ${hit.ts.slice(0, 10)}`;
+export const saidLine = (hit) => `${hit.ref} ${saidTags(hit)} ${hit.excerpt} · ${localDay(hit.ts)}`;
 
 /** One turn or reply whole, then what was said around it in its conversation, the one asked for marked. */
 export function saidDetail({ entry, around }) {
-  const when = (e) => `${e.ts.slice(0, 10)} ${e.ts.slice(11, 16)}`;
+  // On the user's own clock, as the day on the line that led here is.
+  const when = (e) => `${localDay(e.ts)} ${localMinute(e.ts)}`;
   const cut = entry.full_len > entry.text.length ? ` · the first ${entry.text.length} of ${entry.full_len} characters, the rest was not kept` : '';
   const out = [`${entry.ref} ${saidTags(entry)} ${when(entry)} · conversation ${entry.session_id.slice(0, 8)}${cut}`, '', entry.text];
   if (around.length > 1) {

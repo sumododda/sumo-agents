@@ -48,7 +48,7 @@ async function withRouter(answer, fn) {
 test('the router is asked every time, and its answer is the route', async () => {
   await withRouter({ model: 'opus', effort: 'high', reason: 'novel bug, needs judgment' }, async (db, project) => {
     const route = await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' });
-    assert.deepEqual(route, { model: 'opus', effort: 'high', reason: 'router: novel bug, needs judgment', risky: false });
+    assert.deepEqual(route, { model: 'opus', effort: 'high', reason: 'router: novel bug, needs judgment; no scorecard: by the rule', risky: false });
   });
 });
 
@@ -67,9 +67,9 @@ test('an answer outside the schema is a failure, not a default', async () => {
 test('nothing raises the router\'s answer: no reviewer floor, no security floor', async () => {
   await withRouter({ model: 'sonnet', effort: 'low', reason: 'small' }, async (db, project) => {
     const reviewer = await chooseRoute(db, { agent: 'reviewer', project, title: 'x', task: 'y' });
-    assert.deepEqual(reviewer, { model: 'sonnet', effort: 'low', reason: 'router: small', risky: false });
+    assert.deepEqual(reviewer, { model: 'sonnet', effort: 'low', reason: 'router: small; no scorecard: by the rule', risky: false });
     const security = await chooseRoute(db, { agent: 'worker', project, title: 'rotate the API key', task: 'handles the payment migration' });
-    assert.deepEqual(security, { model: 'sonnet', effort: 'low', reason: 'router: small', risky: false });
+    assert.deepEqual(security, { model: 'sonnet', effort: 'low', reason: 'router: small; no scorecard: by the rule', risky: false });
   });
 });
 
@@ -77,20 +77,20 @@ test('a project rule no longer decides — the router does', async () => {
   await withRouter({ model: 'sonnet', effort: 'medium', reason: 'routine' }, async (db, project) => {
     memory.add(db, { type: 'decision', project: project.slug, body: 'worker model opus effort xhigh' });
     const route = await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' });
-    assert.deepEqual(route, { model: 'sonnet', effort: 'medium', reason: 'router: routine', risky: false });
+    assert.deepEqual(route, { model: 'sonnet', effort: 'medium', reason: 'router: routine; no scorecard: by the rule', risky: false });
   });
 });
 
 test('a scout is routed like every job: what the router says is what it runs on', async () => {
   await withRouter({ model: 'opus', effort: 'high', reason: 'deep trace' }, async (db, project) => {
-    assert.deepEqual(await chooseRoute(db, { agent: 'scout', project, title: 'x', task: 'y' }), { model: 'opus', effort: 'high', reason: 'router: deep trace', risky: false });
+    assert.deepEqual(await chooseRoute(db, { agent: 'scout', project, title: 'x', task: 'y' }), { model: 'opus', effort: 'high', reason: 'router: deep trace; no scorecard: by the rule', risky: false });
   });
   await withRouter({ model: 'haiku', effort: 'low', reason: 'a quick look' }, async (db, project) => {
     // While sonnet is on, a scout's first attempt does not run on haiku: the policy says so after the router's reason.
     assert.deepEqual(await chooseRoute(db, { agent: 'scout', project, title: 'x', task: 'y' }), {
       model: 'sonnet',
       effort: 'low',
-      reason: "router: a quick look; policy: a scout's first attempt starts on sonnet at low effort, not haiku (the router said haiku/low)",
+      reason: "router: a quick look; no scorecard: by the rule; policy: a scout's first attempt starts on sonnet at low effort, not haiku (the router said haiku/low)",
       risky: false,
     });
   });
@@ -107,7 +107,7 @@ test('an effort that is not one is outside the schema, on every model: none woul
     await assert.rejects(chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), /the router failed: the router answered outside its schema/);
   });
   await withRouter({ model: 'haiku', effort: 'low', reason: 'mechanical' }, async (db, project) => {
-    assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), { model: 'haiku', effort: 'low', reason: 'router: mechanical', risky: false });
+    assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), { model: 'haiku', effort: 'low', reason: 'router: mechanical; no scorecard: by the rule', risky: false });
   });
 });
 
@@ -145,7 +145,7 @@ test('a reason is one line of text: missing is outside the schema, a newline is 
     await assert.rejects(chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), /outside its schema/);
   });
   await withRouter({ model: 'sonnet', effort: 'low', reason: 'small\n  and precise' }, async (db, project) => {
-    assert.equal((await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' })).reason, 'router: small and precise');
+    assert.equal((await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' })).reason, 'router: small and precise; no scorecard: by the rule');
   });
 });
 
@@ -292,5 +292,20 @@ test('a model that is off is never a job\'s route: the router is not offered it,
   await withRouter({ model: 'haiku', effort: 'low', reason: 'a quick look' }, async (db, project) => {
     setModel(db, 'haiku', false, NOW);
     await assert.rejects(chooseRoute(db, { agent: 'scout', project, title: 'x', task: 'y' }), /the router failed: the router answered outside its schema/);
+  });
+});
+
+test('sumo job stats prints a dash for what the ledger does not hold: a job whose requests carry no cost is not a crash', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sumo-agents-stats-'));
+  await withHome(freshHome(), {}, async () => {
+    const db = openDb();
+    try {
+      const { project } = addProject(db, dir, { slug: 'statsproj' });
+      const id = Number(db.prepare(`INSERT INTO jobs (project, title, agent, status, created_at, updated_at, model, effort) VALUES (?, 'x', 'worker', 'done', 'now', 'now', 'sonnet', 'low')`).run(project.slug).lastInsertRowid);
+      db.prepare(`INSERT INTO model_runs (ts, kind, model, input_tokens, output_tokens, cost_usd, ok, note, job_id) VALUES ('2026-10-01T00:00:00.000Z', 'worker', 'sonnet', NULL, NULL, NULL, 1, 'turn', ?)`).run(id);
+      assert.deepEqual(statsLines(db, { project: project.slug }), ['worker · sonnet/low: 1 job, 1 done, 0 failed, 0 reviewed, avg - important — a job: 1 request, 0s, $-']);
+    } finally {
+      db.close();
+    }
   });
 });

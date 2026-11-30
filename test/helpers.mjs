@@ -83,6 +83,8 @@ export function sandbox() {
   const env = {
     ...process.env,
     ...NO_KEY,
+    // sumo dates what it shows on the machine's own clock: a test that reads a day or an hour runs on UTC's unless it names another (extraEnv).
+    TZ: 'UTC',
     SUMO_AGENTS_HOME: home,
     SUMO_AGENTS_SPAWN_LOG: spawnLog,
     SUMO_AGENTS_MODEL_CMD: join(REPO_ROOT, 'test', 'fixtures', 'model-stub.mjs'),
@@ -91,6 +93,10 @@ export function sandbox() {
     STUB_ROUTER_ANSWER: routerAnswer,
     STUB_MODELS: modelsAnswer,
   };
+
+  // Run from inside Claude Code the suite carries its CLAUDECODE=1, and with no terminal every `sumo` spawned here would be
+  // the model's shell: its saves held, its forgets refused. A test about that shell sets the sign itself (extraEnv).
+  delete env.CLAUDECODE;
 
   /** Runs `sumo` exactly as a user would. Never throws: exit code and streams come back for asserting on. */
   const sumo = (args, { input, extraEnv } = {}) => {
@@ -166,4 +172,18 @@ export function sandbox() {
   const spawned = () => (existsSync(spawnLog) ? readFileSync(spawnLog, 'utf8').trim().split('\n').filter(Boolean) : []);
 
   return { root, home, sumo, page, typed, sql, addProject, hook, modelWillSay, routerWillSay, modelsFound, modelWasShown, spawned };
+}
+
+/**
+ * How long `run` takes at its quickest of a few tries, in ms. A bound on time is a bound on the work, and a loaded
+ * machine (the whole suite, in parallel) can make any one try slow; work that is truly too much is slow every time.
+ */
+export function quickest(run, tries = 5) {
+  let best = Infinity;
+  for (let i = 0; i < tries && best >= 1; i++) {
+    const began = performance.now();
+    run();
+    best = Math.min(best, performance.now() - began);
+  }
+  return best;
 }

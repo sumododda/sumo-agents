@@ -62,7 +62,7 @@ Nothing.
   assert.equal(s.sumo(['job', 'finish', '2', '--status', 'DONE'], { input: reviewReport }).code, 0);
 
   assert.match(s.sumo(['job', 'show', '1']).out, /^important: 3$/m);
-  assert.match(s.sumo(['job', 'show', '1']).out, /^route: sonnet\/low — router: stand-in route$/m);
+  assert.match(s.sumo(['job', 'show', '1']).out, /^route: sonnet\/low — router: stand-in route; no scorecard: by the rule$/m);
 });
 
 test('a review that finds nothing under "## Findings" stores important: 0', () => {
@@ -105,7 +105,7 @@ test('retry asks the router again — no ladder — and carries the old attempt 
   const retried = s.sumo(['job', 'retry', '1']);
   assert.equal(retried.code, 0, retried.err);
   assert.match(retried.out, /^created j2 \[worker·proj-route·not started\] return 2 \(retry of j1\)/);
-  assert.match(retried.out, /^route: opus\/medium — router: the first attempt failed on lint$/m);
+  assert.match(retried.out, /^route: opus\/medium — router: the first attempt failed on lint; no scorecard: by the rule$/m);
   assert.match(retried.out, /run it: sumo job run j\d+/);
   assert.match(retried.out, /run it: sumo job run j2/);
   assert.equal(s.sql((db) => db.prepare('SELECT retry_of FROM jobs WHERE id = 2').get().retry_of), 1);

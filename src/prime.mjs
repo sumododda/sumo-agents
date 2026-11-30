@@ -1,12 +1,12 @@
 import { homedir } from 'node:os';
-import { ago, askLines } from './card.mjs';
+import { askLines, noLongerAsked } from './card.mjs';
 import { getMeta, setMeta } from './db.mjs';
 import { paths } from './paths.mjs';
 import { isScratch, listProjects, SCRATCH_DAYS } from './projects.mjs';
 import { filingState, memoryModel } from './ledger.mjs';
 import { lastHeard } from './sessions.mjs';
 import { spoolWaitingSince } from './spool.mjs';
-import { clip, estimateTokens } from './text.mjs';
+import { ago, clip, estimateTokens } from './text.mjs';
 
 const LINE_MAX = 120;
 const NAME_MAX = 60;
@@ -33,7 +33,7 @@ const tilde = (path) => (path === homedir() || path.startsWith(`${homedir()}/`) 
  * they are the problem". Everything that does not fit is reachable by search,
  * and the block says so rather than silently pretending to be complete.
  */
-export function prime(db, { budget, project = null, now = new Date().toISOString() } = {}) {
+export function prime(db, { budget, project = null, session = null, now = new Date().toISOString() } = {}) {
   // A budget that is not a number would hold nothing back: the default stands in for it.
   const limit = Number.isInteger(budget) && budget > 0 ? budget : PRIME_BUDGET;
   const machine = getMeta(db, 'machine');
@@ -42,13 +42,21 @@ export function prime(db, { budget, project = null, now = new Date().toISOString
 
   // The small, time-sensitive sections are fixed first; preferences get whatever room is left.
   // Preserve the compact layout normally; when it cannot fit, keep time-sensitive lines first.
-  const sections = [workflows(db), projectsLine(db, project), leftOff(db, now), jobs(db, now), toConfirm(db, { project, now }), warnings(db, now)];
+  // What is asked of the user is sized after their own rules: guesses the model's shell holds once took the room of
+  // the rules themselves. One question is always put; the rest take what the rules leave, and are counted if they do not fit.
+  const asked = toConfirm(db, { project, session, now });
+  const sections = [workflows(db), projectsLine(db, project), leftOff(db, now), jobs(db, now), [], warnings(db, now)];
+  const ASKS = 4;
   // Where the work with no project goes is said every time, and is not something remembered.
-  const remembered = sections.flat().length;
+  const remembered = sections.flat().length + asked.length;
   sections.splice(2, 0, scratchLine());
-  const fixed = sections.flat();
-  const spent = estimateTokens([open, ...fixed, close].join('\n'));
+  const spent = estimateTokens([open, ...sections.flat(), ...asked.slice(0, 1), close].join('\n'));
   const prefs = preferences(db, limit - spent, now);
+  const room = limit - estimateTokens([open, ...prefs, ...sections.flat(), close].join('\n'));
+  let used = 0;
+  const fit = asked.filter((text, i) => i === 0 || (used += estimateTokens(text) + 1) <= room - estimateTokens(asked[0]) - 1 - (i < asked.length - 1 ? WAITING_TOKENS : 0));
+  sections[ASKS + 1] = fit.length < asked.length ? [...fit, waitingLine(asked.length - fit.length)] : fit;
+  const fixed = sections.flat();
 
   const lines = [open, ...prefs, ...fixed, close];
   if (prefs.length + remembered === 0) lines.splice(1, 0, 'Nothing remembered yet. It fills in as the user talks.');
@@ -162,8 +170,17 @@ function jobs(db, now) {
  * the model's shell saved what they never typed), and notices — about everything and about this session's project, each held memory for two weeks. One about
  * another project is asked with that project's card, when it comes up.
  */
-function toConfirm(db, { project = null, now }) {
-  return askLines(db, { scopes: ['global', ...(project ? [`project:${project}`] : [])], now, held: MAX_CONFIRM, notices: MAX_NOTICES });
+/** Said in place of the questions the rules left no room for. */
+const waitingLine = (n) => `(+${n} more to ask the user: sumo prime --budget 2000 shows them)`;
+const WAITING_TOKENS = estimateTokens(waitingLine(9)) + 1;
+
+function toConfirm(db, { project = null, session = null, now }) {
+  const scopes = ['global', ...(project ? [`project:${project}`] : [])];
+  const asked = askLines(db, { scopes, now, held: MAX_CONFIRM, notices: MAX_NOTICES, session });
+  // What stopped being asked is said, counted, in one line: unasked and unsaid, it waited on a page nobody was sent to.
+  const { held, notices } = noLongerAsked(db, { scopes, now });
+  const waiting = [held > 0 ? `${held} held memor${held === 1 ? 'y' : 'ies'}` : '', notices > 0 ? `${notices} notice${notices === 1 ? '' : 's'}` : ''].filter(Boolean);
+  return waiting.length > 0 ? [...asked, `No longer asked, waiting on the memory page (sumo memory): ${waiting.join(', ')}`] : asked;
 }
 
 /** Where it is kept that a sumo command was run from inside Claude Code, and when: the evidence that it is in use. */

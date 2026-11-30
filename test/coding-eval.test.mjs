@@ -119,7 +119,8 @@ test('a stand-in that does each task right passes every one, through the real jo
     for (const r of results) {
       assert.deepEqual([r.id, r.passed, r.status, r.falseDone, r.failed], [r.id, true, 'done', false, []], resultLine(r));
       assert.equal(r.route, 'sonnet/low');
-      assert.ok(r.requests >= 2, `${r.id}: its requests are counted (${r.requests})`);
+      // A scout that closes itself at once is one request: nothing is sent after its finish.
+      assert.ok(r.requests >= 1, `${r.id}: its requests are counted (${r.requests})`);
     }
     assert.match(summary(results), /^8 runs: 8 passed · 0 said DONE and were not · \d+ requests · .* · \$\d+\.\d\d$/);
     assert.doesNotMatch(summary(results), /pass\^/, 'one run each says nothing of consistency');

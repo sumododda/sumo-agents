@@ -324,6 +324,12 @@ export function hooksHelp() {
     "read for memory. Each takes the event's JSON on stdin and never fails the session: what goes wrong",
     'is in logs/hook.log, and what could not be written waits in the spool.',
     '',
+    "A sumo command Claude Code's model runs is taken for the model's, not yours: it saves as yours only",
+    'your whole latest message, and asks before it retires a memory of yours. Say yes in the',
+    'conversation — the hooks carry it — or run the command in a terminal of your own. This guards',
+    "against a model's mistakes: nothing under Claude Code keeps its shell from sumo's files",
+    '(SECURITY.md).',
+    '',
     'To see it work: say something in Claude Code, then sumo memory status — "last heard" is just now.',
   ];
 }

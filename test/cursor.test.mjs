@@ -11,7 +11,7 @@ import { createChat } from '../src/chat.mjs';
 import { converseCursor, cursorModel, loadCursorSdk, tryCursorModel } from '../src/cursor.mjs';
 import { openDb } from '../src/db.mjs';
 import { outsideReads, tell } from '../src/jobs.mjs';
-import { runJob } from '../src/loop.mjs';
+import { runJob, stopReason } from '../src/loop.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
 import { markInjected } from '../src/sessions.mjs';
@@ -778,6 +778,52 @@ test('a Cursor job is warned near its budget as on Claude, told when it repeats 
       assert.equal(budget.warned, true);
       assert.match(answers[2], /same call with the same answer, 3 times in a row/);
       assert.equal(outcome.stop, 'loop', 'stopped at the fifth');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('a Cursor job that waits is stopped at the count a wait is given, and the stop says that count; one that has closed itself is not run on', async () => {
+  await withHome(freshHome(), KEY, async () => {
+    const db = openDb();
+    try {
+      const beforeTool = async () => ({ content: 'still compiling', isError: false });
+      let made = 0;
+      const { sdk } = cursorStore([
+        async function* ({ tools }) {
+          for (let i = 0; i < 45; i++) {
+            const out = await tools.bash.execute({ command: 'sleep 30; tail -n 5 build.log' }, {});
+            if (/not run/.test(textOfResult(out))) break;
+            made++;
+          }
+          yield said('waited');
+        },
+      ]);
+      const params = { model: 'composer-2.5', system: [], messages: [{ role: 'user', content: 'go' }], tools: [BASH_TOOL] };
+      const outcome = await converseCursor(db, params, { ctx: { cwd: place() }, ledger: { kind: 'worker' }, beforeTool, now: () => NOW, sdk });
+      assert.equal(made, 40, 'a wait is not stopped at the fifth');
+      assert.equal(stopReason(outcome.stop, outcome.stopDetail), 'stopped: the same wait, with the same answer, was made 40 times in a row');
+
+      // The job closes itself with its first call: the run is cancelled there, and the calls after it are not run.
+      let open = true;
+      const ran = [];
+      const closing = cursorStore([
+        async function* ({ tools }) {
+          ran.push(textOfResult(await tools.bash.execute({ command: 'finish it' }, {})));
+          ran.push(textOfResult(await tools.bash.execute({ command: 'carry on working' }, {})));
+          yield said('on I go');
+        },
+      ]);
+      const closer = async (call) => {
+        if (call.input.command === 'finish it') open = false;
+        return { content: `ran: ${call.input.command}`, isError: false };
+      };
+      const after = { model: 'composer-2.5', system: [], messages: [{ role: 'user', content: 'go' }], tools: [BASH_TOOL] };
+      const ended = await converseCursor(db, after, { ctx: { cwd: place() }, ledger: { kind: 'worker' }, beforeTool: closer, closed: () => !open, now: () => NOW, sdk: closing.sdk });
+      assert.equal(ended.stop, 'closed');
+      assert.match(ran[0], /ran: finish it/);
+      assert.match(ran[1], /not run: the job was stopped/, 'nothing runs once the job is closed');
     } finally {
       db.close();
     }

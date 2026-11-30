@@ -55,12 +55,24 @@ function fit(line, w) {
 const padLine = (line, w) => (width(line) < w ? [...line, [' '.repeat(w - width(line)), '']] : fit(line, w));
 const pad = (s, n) => (len(s) >= n ? `${[...s].slice(0, n - 2).join('')}… ` : s + ' '.repeat(n - len(s)));
 const trimKeys = (keys, room) => {
-  let k = keys;
-  while (k && len(k) > room) {
-    const at = k.lastIndexOf(' · ');
-    k = at > 0 ? k.slice(0, at) : '';
+  // The last key is the way out — esc close, esc back — and is the last to go: the ones before it give way first.
+  const units = keys.split(' · ');
+  while (units.length > 1 && len(units.join(' · ')) > room) units.splice(-2, 1);
+  return len(units.join(' · ')) > room ? '' : units.join(' · ');
+};
+
+/** What is said under the frame, at its margin: on as many rows as it needs, broken at the spaces — none of it is cut. */
+const under = (text, cls, columns) => {
+  const room = Math.max(10, columns - 2);
+  const rows = [];
+  let left = text;
+  while (len(left) > room) {
+    const space = left.lastIndexOf(' ', room);
+    const cut = space > 0 ? space : room;
+    rows.push(left.slice(0, cut));
+    left = left.slice(cut).trimStart();
   }
-  return k;
+  return [...rows, left].map((row) => [[`  ${row}`, cls]]);
 };
 
 /** Words of a command line, quotes kept together: what a pasted `npx -y @scope/server --flag "a b"` runs. */
@@ -409,20 +421,26 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     if (plain) return [[[`Question: ${a.title}`, 'b y']], [[`  ${a.why}`, 'd']], [[`  ${a.what}`, '']], [[a.keys, 'b']]];
     return framed(null, [[[`⚠ ${a.title}`, 'b y']], [], [[`  ${a.why}`, 'd']], [[`  ${a.what}`, '']], [], [[a.keys, 'b']]], columns, 'y');
   };
-  const hintLine = (columns) => {
+  const hintLines = (columns) => {
     const m = S.msg;
     if (m) {
       const cls = m.err ? 'r' : m.ok ? 'g' : m.warn ? 'y' : 'd';
       const mark = m.err ? (plain ? 'x ' : '✗ ') : m.ok ? (plain ? 'ok ' : '✓ ') : m.warn ? '! ' : '';
-      return fit([[`  ${mark}${m.err ?? m.ok ?? m.warn ?? m.info}`, cls]], columns);
+      return under(`${mark}${m.err ?? m.ok ?? m.warn ?? m.info}`, cls, columns);
     }
     const r = focused();
-    if (!r) return [];
+    if (!r) return [[]];
     let hint = r.hint ?? '';
     if (S.view === 'page' && S.edit) hint = r.type === 'path' ? 'a folder that is there, absolute or under ~' : r.type === 'url' ? 'the whole address of a .gguf file, https://…' : `${r.type === 'money' ? 'dollars, like 5 or 2.50' : 'whole minutes'} — 0 for ${r.zero}`;
     // The default goes first: a long hint is cut at the window's edge, and this is what ⌫ would do.
     else if (r.id in CONFIG_DEFAULTS && S.v[r.id] !== CONFIG_DEFAULTS[r.id]) hint = `default ${show(r, CONFIG_DEFAULTS[r.id])} (⌫) · ${hint}`;
-    return fit([[`  ${hint}`, 'd']], columns);
+    // The row is what is saved; a chat that /model moved is on something else, and changing the row here moves it too.
+    if (!S.edit && live.current && (r.id === 'chat.model' || r.id === 'chat.effort')) {
+      const now = live.current();
+      const on = r.id === 'chat.model' ? now.model : now.model === 'auto' ? null : now.effort;
+      if (on && on !== S.v[r.id]) hint = `this chat is on ${on}, by /model · ${hint}`;
+    }
+    return under(hint, 'd', columns);
   };
   const keysFor = () => {
     if (S.view === 'ask') return '';
@@ -861,9 +879,11 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       return S.closed;
     },
     /** Pasted text goes into the field being typed in — and with nothing being typed, into a new server's address. */
-    paste(text) {
+    paste(text, note = null) {
       const t = String(text).replace(/\s*\n\s*/g, ' ').trim();
       if (S.closed || busy() || !t) return;
+      // What the chat took out of the paste before it came here, said where the page says what it has to say.
+      S.msg = note ? { info: note } : S.msg;
       if (S.view === 'page' && S.edit) {
         S.edit.text += t;
         return;
@@ -883,7 +903,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       const keys = keysFor();
       const leftShown = left && len(left) + 4 + len(trimKeys(keys, columns - 4)) <= columns ? left : '';
       const k = trimKeys(keys, columns - 2 - (leftShown ? len(leftShown) + 2 : 0));
-      const foot = [hintLine(columns), leftShown ? [[`  ${leftShown}`, 'd'], [' '.repeat(Math.max(2, columns - 2 - len(leftShown) - len(k))), ''], [k, 'd']] : [[`  ${k}`, 'd']]];
+      const foot = [...hintLines(columns), leftShown ? [[`  ${leftShown}`, 'd'], [' '.repeat(Math.max(2, columns - 2 - len(leftShown) - len(k))), ''], [k, 'd']] : [[`  ${k}`, 'd']]];
       const body = S.view === 'ask' ? askFrame(columns) : panel(columns, rows - foot.length);
       return [...body, ...foot].map((l) => fit(l, columns));
     },

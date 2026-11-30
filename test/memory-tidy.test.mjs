@@ -274,3 +274,41 @@ test('a rule said again in other words, sharing no word, is checked against the 
   s.sumo(['memory', 'run', '--tidy']);
   assert.equal(asked(s).filter((r) => r.kind === 'dream-repeats').length, before, 'no rule left to check: no call');
 });
+
+test('one tidy catches up: search terms and the repeat check are asked batch after batch until none is left, five calls each at most', () => {
+  const s = sandbox();
+  seed(s, Array.from({ length: 130 }, (_, i) => ({ type: i < 30 ? 'preference' : 'fact', body: `statement number ${i} about the widget called item${i}` })));
+  willAnswer(s, 'dream-pairs', { pairs: [] });
+  willAnswer(s, 'dream-repeats', { repeats: [] });
+  willAnswer(s, 'dream-keys', { memories: Array.from({ length: 130 }, (_, i) => ({ id: i + 1, topic: 'widgets', keys: ['gadget'] })) });
+  const calls = (kind) => asked(s).filter((r) => r.kind === kind).length;
+  const lacking = () => s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM memories WHERE keys IS NULL').get().n);
+
+  assert.equal(s.sumo(['memory', 'run', '--tidy']).code, 0);
+  assert.equal(calls('dream-keys'), 5, 'twenty a call, five calls: a hundred in one tidy, where one call left a backlog that only grew');
+  assert.equal(lacking(), 30);
+  assert.equal(calls('dream-repeats'), 4, 'thirty rules, eight a call: all checked in this tidy');
+  assert.equal(s.sql((db) => db.prepare(`SELECT value FROM meta WHERE key = 'dream.repeats_cursor'`).get().value), '30');
+
+  assert.equal(s.sumo(['memory', 'run', '--tidy']).code, 0);
+  assert.equal(calls('dream-keys'), 7, 'the thirty left take two calls, and no third is made for nothing');
+  assert.equal(lacking(), 0);
+  assert.equal(calls('dream-repeats'), 4, 'no rule left to check');
+});
+
+test('a tidy whose model gives nothing for some memories asks about each once, and one whose model is down stops at the first call', () => {
+  const s = sandbox();
+  seed(s, Array.from({ length: 50 }, (_, i) => ({ body: `statement number ${i} about the widget called item${i}` })));
+  willAnswer(s, 'dream-pairs', { pairs: [] });
+  willAnswer(s, 'dream-repeats', { repeats: [] });
+  willAnswer(s, 'dream-keys', { memories: [] });
+  const calls = (kind) => asked(s).filter((r) => r.kind === kind).length;
+  assert.equal(s.sumo(['memory', 'run', '--tidy']).code, 0);
+  assert.equal(calls('dream-keys'), 3, 'fifty memories, each asked about once: not the same twenty five times');
+
+  writeFileSync(join(s.root, 'model-answer.json.dream-keys'), JSON.stringify({ is_error: true, result: 'the local model is not running' }));
+  writeFileSync(join(s.root, 'model-answer.json.dream-repeats'), JSON.stringify({ is_error: true, result: 'the local model is not running' }));
+  const before = { keys: calls('dream-keys'), repeats: calls('dream-repeats') };
+  s.sumo(['memory', 'run', '--tidy']);
+  assert.deepEqual({ keys: calls('dream-keys') - before.keys, repeats: calls('dream-repeats') - before.repeats }, { keys: 1, repeats: 1 }, 'each step asked once, not five times');
+});

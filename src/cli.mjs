@@ -1,13 +1,13 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { createInterface } from 'node:readline';
-import { applyOps } from './apply.mjs';
+import { applyOps, legacyPick, turnOf } from './apply.mjs';
 import { card } from './card.mjs';
-import { allModels, cursorKeyIn, knownModel, laneOf, modelId, modelLines } from './catalog.mjs';
-import { openDb } from './db.mjs';
+import { allModels, cursorKeyIn, knownModel, laneOf, modelId, modelLines, usableJobModels } from './catalog.mjs';
+import { getMeta, openDb } from './db.mjs';
 import { backup, damaged, exportJson, exportMarkdown, liveDatabase, purgeFromBackups, purgeRowFromBackups, restoreCandidate, restoreHint, restoreLines, restoreQuestion } from './export.mjs';
 import { resolveAnthropicCredential } from './auth.mjs';
-import { costLines } from './cost.mjs';
+import { costLines, costReport } from './cost.mjs';
 import { runHook } from './hooks.mjs';
 import * as jobs from './jobs.mjs';
 import * as memory from './memory.mjs';
@@ -18,8 +18,8 @@ import { detail, foundLine, historyLine, line, saidDetail, saidLine, scopeLabel 
 import { passLines as memoryPassLines, runMemoryPass } from './keeper.mjs';
 import { buildBundle, outcomeLines } from './scribe.mjs';
 import { searchAll } from './search.mjs';
-import { findSaved, journalEntry, taskEndedNudge } from './sessions.mjs';
-import { clip, closest, saysAs } from './text.mjs';
+import { findSaved, journalEntry, markInjected, taskEndedNudge } from './sessions.mjs';
+import { asks, asTyped, clip, closest, LINE_ENDS, localDay, saysAs } from './text.mjs';
 import { heldBy } from './lock.mjs';
 import { VERSION } from './paths.mjs';
 import { CHAT_EFFORTS, config, doctor, makePrivate, positiveInteger, reportOf, setup, uninstall, uninstallPlan, uninstallQuestion } from './setup.mjs';
@@ -35,7 +35,7 @@ const HELP = `sumo — one chat across your projects, memory that lasts, and job
   sumo search <query> [--project S] [--type T] [-n N]  what is remembered, then what was said
   sumo add <type> "<text>" [--project S]               a preference · fact · decision · gotcha
   sumo learn "<title>" --cue "<action>"                a workflow, its steps on stdin · sumo gate
-  sumo show|history|confirm|reject|forget <id>         sumo supersede <old> <new>
+  sumo show|history|confirm|reject|forget|pin|unpin <id>   sumo supersede <old> <new>
   sumo memory [run|status|check|eval|rebuild|show]     the page · the pass that files and tidies
   sumo project add <path> [--slug S] [--alias A]...    show · list · rescan · alias · archive
   sumo job new --project S --title T [--agent A]       a job, its task on stdin
@@ -45,7 +45,8 @@ const HELP = `sumo — one chat across your projects, memory that lasts, and job
   sumo export [--json] · sumo backup [restore [file]] · sumo cost [--days N] [--project S]
   sumo config                                          every setting, on one page; /config in a chat
   sumo models · sumo mcp [tools <name>]                the API models · the MCP servers, as set
-  sumo setup · sumo uninstall · sumo doctor [--fix] [--report]
+  sumo route explain <kind> <surface> [--risky]        the route code would pick, and why
+  sumo setup · sumo uninstall · sumo doctor [--fix] [--report] · sumo completion zsh
 
 Scope is global plus --project; other projects stay hidden without --everywhere.
 Exit: 0 done · 1 not done or failed · 2 the command line was wrong · 4 needs an Anthropic credential
@@ -76,20 +77,24 @@ every word is looked for first; only when nothing holds them all, any word. sumo
   --type T       preference, fact, decision, gotcha or workflow — memories only
   --all          forgotten and replaced memories too
   --since        said or changed since that day, or in the last N days (7d); --before: said before that day
+                 (your own days, as this machine's clock has them — the days every line here is dated in)
   -n N           at most N memories, the best first (8 unless said); three lines of conversation follow memories
   --json         one object for a script: {memories, conversations, more, moreConversations, elsewhere, loose}
   --turns        only the conversations, no memories`,
   add: `sumo add preference|fact|decision|gotcha "<one sentence>" [--project S] [--topic T] [--pin] [--supersedes ID] [--observed]
+from the model's shell, only the user's whole latest message, saved as typed, is theirs; anything else is asked
 a workflow (steps to repeat) is saved with sumo learn instead:
 ${LEARN_USAGE}`,
   learn: LEARN_USAGE,
   show: 'sumo show <id> [--json]    (m12 a memory; t481 something you said, r3 something sumo answered — whole, with what was said around it)',
-  history: 'sumo history <id>',
-  supersede: 'sumo supersede <old-id> <new-id>',
-  gate: "sumo gate <workflow-id> '<regex over the shell command>'    |    sumo gate <workflow-id> off",
-  forget: 'sumo forget <id> [--purge [--yes]]    (--purge erases it for good, from every backup, with the turns and replies that say it whole — listed first; it asks, or --yes. One turn or reply: sumo forget --purge t12)',
-  confirm: 'sumo confirm <id>',
-  reject: 'sumo reject <id>',
+  history: 'sumo history <id> [--json]    (every version of a memory, the newest last; --json: {history})',
+  supersede: "sumo supersede <old-id> <new-id>    (from the model's shell, replacing a memory of the user's own is put to them first)",
+  gate: "sumo gate <workflow-id> '<regex over the shell command>'    |    sumo gate <workflow-id> off    (from the model's shell, changing the gate of a workflow the user taught is put to them first)",
+  forget: 'sumo forget <id> [--purge [--yes]]    (from the model\'s shell, letting go of a memory of the user\'s own is put to them first; --purge erases it for good, from every backup, with the turns and replies that say it whole — listed first; it asks, or --yes. One turn or reply: sumo forget --purge t12)',
+  confirm: "sumo confirm <id>    (from the model's shell: only after the user's whole latest message is a yes, or the thing itself — one yes, one memory)",
+  pin: 'sumo pin <id>    (pinned comes first where room is short: its project\'s card, the block a session starts with; sumo unpin <id> lets it go. The user\'s to run: not from the model\'s shell)',
+  unpin: "sumo unpin <id>    (the user's to run, as sumo pin is: not from the model's shell)",
+  reject: "sumo reject <id>    (drops a memory that waits for the user's yes; from the model's shell too, when they said no)",
   memory: `sumo memory [run [--tidy] | status | check [--fix] | eval [--limit N] [--json] | rebuild [--dry-run] [--since D] [--limit N] [--yes] | show]    (no argument serves the page on this machine and opens it; Ctrl-C stops it)
         run: reads the conversations not yet read — also one still going on, and when filing is paused — and tidies when a week has gone by, or now with --tidy (--auto is how a session runs it: finished conversations only, nothing while paused)
         rebuild: reads your conversations again with the extractor as it is now and shows what it would add and which memories it derived that it would no longer file; --dry-run only shows. It never touches what you said to remember, confirmed or pinned; --since a day or 7d, --limit the newest N conversations (each is a model call), --yes for a change wider than a pass may make; one that replaced another memory is kept
@@ -108,26 +113,30 @@ sumo job run <id>             runs the job here, in Sumo's own loop, on its rout
                               then, unasked: a first attempt that failed is retried one step up, risky work done is reviewed (jobs.review)
 sumo job watch <id>           what a job running in the chat is doing, as it does it (a Herdr tab shows this)
 sumo job note|ask|answer|tell <id>                               (text on stdin; tell: a message a running job reads next)
+        [--from-file <path>]             the text from a file, wherever it is read from stdin: new, note, ask, answer, tell, finish
 sumo job baseline <id>        the project's checks, before the work
 sumo job verify <id>          the same checks now, judged against the baseline
 sumo job changes <id>         everything the job changed, as one file
 sumo job finish <id> --status DONE|FAILED [--accept "<why>"]     (report on stdin)
 sumo job retry <id>           a failed job, or a done one reviewed with important >= 3, routed afresh
-sumo job stats [--project S]  jobs, done, failed, reviewed, avg important, and what a job took — per role and model/effort
+sumo job stats [--project S] [--json]  jobs, done, failed, reviewed, avg important, and what a job took — per role and model/effort
 sumo job list [--all] [--json]`,
   prime: 'sumo prime [--budget N]',
-  cost: 'sumo cost [--days N] [--project S]    what the requests cost, by kind and model: fresh input, cache reads, cache writes and output; then the cache rewrites — context written again while the cache should still have held it',
+  cost: 'sumo cost [--days N] [--project S] [--json]    what the requests cost, by kind and model: fresh input, cache reads, cache writes and output; then the cache rewrites — context written again while the cache should still have held it',
   apply: 'sumo apply <ops.json> [--source scribe|dream]',
-  export: 'sumo export [--json]',
+  export: 'sumo export [--json | --md]    (every memory, as Markdown — --md, and what is printed unsaid — or as one JSON object)',
   backup: 'sumo backup [restore [file] [--yes]]    (restore: the newest copy, or the one named, put back, the one there kept aside; over a database that is fine it asks first, or --yes)',
   models: 'sumo models    every model Sumo knows: on or off, its API id, and why, then the scorecard routing reads — switched on and off, discovered and scored, on the settings page (sumo config)',
-  mcp: `sumo mcp                        every server: where it is, its tools or why it failed, what may run unasked
+  route: `sumo route explain <kind> <surface> [--risky]    the route code would pick for work sorted so, for a worker's first attempt and for a turn on auto, and why — the router is not asked, no job is made, no project's record weighed
+        kind: mechanical | routine | hard | novel · surface: one spot | a few files | many interacting parts`,
+  mcp: `sumo mcp [list] [--json]        every server: where it is, its tools or why it failed, what may run unasked; --json: {servers}
 sumo mcp tools <name>           the server's tools, one a line
         added, removed and allowed on the settings page: /config in the chat, or sumo config`,
   setup: 'sumo setup [--bin-dir DIR] [--no-link] [--no-model]    (the local model comes from Memory › Local model, on the settings page: sumo config)',
   uninstall: 'sumo uninstall [--yes] [--discard-memory]    (removes what setup made — the home\'s own files, its sumo links, the local model\'s server — after copying the memory out beside the home; asks first, or --yes)',
   doctor: 'sumo doctor [--fix] [--report]    (--fix: make the files of the home private · --report: version, checks, settings, MCP server names, the last crash and the logs\' tails — redacted, printed here, sent nowhere)',
   config: 'sumo config [key] [--json]    every setting on one page, at a terminal — the arrows change one, it is saved as it changes, Esc closes it; with a key, --json or no terminal, the settings printed',
+  completion: 'sumo completion zsh    (the script that completes sumo\'s commands, their subcommands and their options in zsh. Once: sumo completion zsh > ~/.zfunc/_sumo, with ~/.zfunc on $fpath before compinit runs — or, in ~/.zshrc after compinit: source <(sumo completion zsh))',
   hook: 'sumo hook session-start|prompt|pre-tool|stop|session-end    (for a harness\'s hook configuration: the event\'s JSON on stdin, what to add to the session on stdout; never fails the session — sumo help hooks prints the lines for Claude Code)',
 };
 
@@ -162,7 +171,16 @@ const HEARD_CHECKED = ['search', 'add', 'prime'];
  * refused — the allow list, the switches and the configuration — and a job writes no memory at all. The chat may still remember
  * for the user, held to what the user typed: a statement none of their recent words say is kept unconfirmed, for them to say yes to.
  */
-const fromTool = () => Boolean(process.env.SUMO_TOOL || process.env.SUMO_JOB);
+const fromTool = () => Boolean(process.env.SUMO_TOOL || process.env.SUMO_JOB || fromClaudeCode());
+/**
+ * Run by Claude Code's model: its Bash tool sets CLAUDECODE=1 and gives a command no terminal. That shell is the
+ * model's as much as sumo's own chat's is — it once saved a guess as stated, retired the user's rule and pinned its own
+ * memory, every rule above passing it by. A user typing in a terminal has one, and no such sign; what they type after
+ * `!` in Claude Code has neither, and is taken for the model's: their way is a yes in the conversation, or a terminal.
+ */
+const fromClaudeCode = () => process.env.CLAUDECODE === '1' && !process.stdin.isTTY;
+/** Said where the model's shell is refused or held under Claude Code: how the user does it there. */
+const IN_CLAUDE_CODE = 'From Claude Code: the user says yes in the conversation, which sumo hears through its hooks (sumo help hooks), or runs it in a terminal of their own';
 const fromJob = () => process.env.SUMO_JOB || null;
 /** A count with its noun: `1 turn`, `3 replies`. */
 const counted = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -172,19 +190,83 @@ const OWNER_ONLY = "Refused: the model's shell does not change what the user con
 /** Where a command that set something by name went: the settings page, the one way a setting changes now. */
 const ON_THE_PAGE = (what) => `${what} is set on the settings page now — sumo config at a terminal, or /config in the chat`;
 const jobWrites = () => `Refused: j${fromJob()} runs this command, and a job never writes memory. Put what you learned in your report; the user, or the chat, decides what is kept.`;
-const RECENT_TURNS = 40;
 /**
- * The turn the user typed lately that says what the memory says — nearly all of its words, the same way round — or
- * null: so a memory the model files as the user's is really theirs, and is kept with the turn it was said in. A few of the user's words inside much they never said, or
- * their rule turned round, is not.
+ * The user's latest message in the conversation the model's shell is run from: the chat names it (SUMO_SESSION); a harness
+ * that does not (Claude Code) is taken to be the one that spoke last, since a model runs a command in answer to a message.
+ */
+/**
+ * The conversation this shell was run from, when it says: sumo's own chat names it (SUMO_SESSION); Claude Code gives
+ * its shell the id its hooks journal the session under (CLAUDE_CODE_SESSION_ID) — taken only when the journal holds
+ * that session. A guard against a mix-up between two open conversations, not a proof: the model's shell sets its own environment.
+ */
+function shellSession(db) {
+  if (process.env.SUMO_SESSION) return process.env.SUMO_SESSION;
+  const theirs = process.env.CLAUDE_CODE_SESSION_ID;
+  return theirs && db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(theirs) ? theirs : null;
+}
+function latestTurn(db) {
+  const session = shellSession(db);
+  return db.prepare('SELECT id, session_id, ts, text FROM user_turns WHERE (? IS NULL OR session_id = ?) ORDER BY ts DESC, id DESC LIMIT 1').get(session, session) ?? null;
+}
+/**
+ * The user's latest message, when it is what the memory says — whole, as typed (`saysAs`) — and they have not let
+ * that statement go since; else null. So a memory the model files as the user's is theirs, and is kept with the turn
+ * it was said in. Never an older message, another conversation's, or a part of one: what a sentence means depends on
+ * what was said beside it and after it, and only their whole latest message has neither.
  */
 function saidByUser(db, text) {
-  return db
-    .prepare('SELECT id, session_id, text FROM user_turns ORDER BY id DESC LIMIT ?')
-    .all(RECENT_TURNS)
-    .find((turn) => saysAs(text, turn.text)) ?? null;
+  const turn = latestTurn(db);
+  return turn && saysAs(text, turn.text) && !legacyPick(db, turn) && !memory.letGoSince(db, text, turn.ts) ? turn : null;
 }
+/**
+ * Whether retiring this memory is the user's to approve: asked from the model's shell, of a memory that is their own
+ * writing (`usersOwn`). The model's own guess and what the pass derived are let go as before.
+ */
+const theirsToRetire = (db, id) => fromTool() && memory.usersOwn(memory.get(db, id));
+/**
+ * What is said then, the last line as the chat reads it (tools.mjs puts it to the user on the screen, and runs the
+ * command as theirs on a yes); with nobody there it is the refusal, and names what the user would run.
+ */
+function TO_APPROVE(db, id, command, what, noun = 'memory') {
+  const lines = [`m${id} is the user's own ${noun}, and ${what} is theirs to say`];
+  // Under Claude Code no screen of sumo's can ask: the request is written down, shown in the block, and the same
+  // command passes once their whole next message is the yes (`saidYesTo`). A refusal that says "ask the user" has to
+  // leave a way for their yes to count.
+  if (fromClaudeCode()) {
+    const now = new Date().toISOString();
+    memory.askRetire(db, id, command, { now });
+    const turn = latestTurn(db);
+    if (turn) markInjected(db, turn.session_id, `asked:retire:m${id}`, now);
+    lines.push(`${IN_CLAUDE_CODE}. Ask them in one line; when their whole next message is a yes — or the command itself, "${command.replace(/^sumo /, '')}" — run it again`);
+  }
+  return [...lines, `held for the user to approve: ${command}`];
+}
+/** Whether a conversation was asked a thing: by its block, a card, or the refusal that raised it. */
+const askedIn = (db, session, what) => db.prepare('SELECT 1 FROM session_injections WHERE session_id = ? AND slug = ?').get(session, what) !== undefined;
+/**
+ * Under Claude Code: whether the user's whole latest message lets `command` on their own memory through — it is the
+ * command itself, by id ("forget m1", "yes, sumo forget m1"), or it is a yes typed after the request was written
+ * down, in a conversation that was asked, and not already the yes to something else. Exact, as `saysAs` is: nothing
+ * about the memory is read from prose. The answer is written on the memory, and the request is spent with it.
+ */
+function saidYesTo(db, id, command) {
+  if (!fromClaudeCode()) return false;
+  const turn = latestTurn(db);
+  const said = turn?.text.trim() ?? '';
+  if (!turn || legacyPick(db, turn) || LINE_ENDS.test(said) || asks(said)) return false;
+  const [typed, wanted] = [asTyped(said), asTyped(command.replace(/^sumo /, ''))];
+  const named = [typed, typed.replace(YES_FIRST, '')].some((x) => x === wanted || x === `sumo ${wanted}`);
+  const asked = memory.retireAsked(db, id, command);
+  const yes = !named && asked !== null && turn.ts > asked.ts && AFFIRMS.test(said) && askedIn(db, turn.session_id, `asked:retire:m${id}`) && memory.yesTo(db, turn.id) === null;
+  if (!named && !yes) return false;
+  memory.noteYes(db, id, turn.id);
+  return true;
+}
+/** Ranking is the user's: what comes first on a card and in the block is not the model's to arrange. */
+const PIN_IS_THEIRS = (how) => new Refusal(`pinning is the user's to do — what comes first is theirs to rank: ${how}${fromClaudeCode() ? `. ${IN_CLAUDE_CODE}` : ''}`);
 const HELD = (id) => `held as unconfirmed: nothing the user typed lately says this, so it is theirs to confirm — sumo confirm m${id}, or sumo reject m${id}`;
+/** Said under it, on a line of its own (the chat reads the line above as it is): how the model saves what is theirs at once. */
+const AS_TYPED = "only the user's whole latest message, saved as typed, is theirs at once — anything else is asked";
 /** The docs say "workflow", the store says "procedure"; whoever types either means the same thing. */
 const WORKFLOW_NAMES = ['workflow', 'procedure'];
 
@@ -193,27 +275,72 @@ const COMMANDS = {
   search: { value: ['project', 'type', 'n', 'since', 'before'], bool: ['everywhere', 'all', 'turns', 'json'], run: runSearch },
   add: { value: ['project', 'topic', 'supersedes'], bool: ['pin', 'observed'], run: runAdd },
   learn: { value: ['project', 'cue', 'gate', 'from-file'], bool: [], run: runLearn },
-  gate: { value: [], bool: [], run: runGate },
+  gate: { value: [], bool: [], max: 2, run: runGate },
   show: { value: [], bool: ['json'], max: 1, run: runShow },
-  history: { value: [], bool: [], max: 1, run: (db, { args }) => memory.history(db, memory.parseId(args[0])).map(historyLine) },
+  history: { value: [], bool: ['json'], max: 1, run: (db, { args, flags }) => (flags.json ? asJson({ history: memory.history(db, memory.parseId(args[0])).map(plainMemory) }) : memory.history(db, memory.parseId(args[0])).map(historyLine)) },
   supersede: { value: [], bool: [], max: 2, run: runSupersede },
   forget: { value: [], bool: ['purge', 'yes'], max: 1, run: runForget },
   confirm: { value: [], bool: [], max: 1, run: runConfirm },
+  pin: { value: [], bool: [], max: 1, run: (db, { args }) => runPin(db, args, true) },
+  unpin: { value: [], bool: [], max: 1, run: (db, { args }) => runPin(db, args, false) },
   reject: { value: [], bool: [], max: 1, run: (db, { args }) => [`rejected ${line(memory.reject(db, memory.parseId(args[0]), undefined, { actor: fromTool() ? 'model-shell' : 'user' }))}`] },
   memory: { value: ['limit', 'since'], bool: ['tidy', 'auto', 'fix', 'json', 'dry-run', 'yes'], run: runMemoryCommand },
   project: { value: ['slug'], multi: ['alias'], bool: ['all', 'json'], run: runProject },
   job: { value: ['project', 'title', 'agent', 'status', 'from-file', 'guide', 'reviews', 'accept', 'attempts'], bool: ['all', 'tests-may-change', 'json'], run: runJob },
-  prime: { value: ['budget'], bool: [], max: 0, run: (db, { flags }) => [forPerson(prime(db, { budget: flags.budget === undefined ? undefined : positiveInteger(flags.budget, '--budget needs a positive number') }))] },
+  prime: { value: ['budget'], bool: [], max: 0, run: (db, { flags }) => [forPerson(prime(db, { session: shellSession(db), budget: flags.budget === undefined ? undefined : positiveInteger(flags.budget, '--budget needs a positive number') }))] },
   scribe: { value: [], bool: [], run: renamed },
-  cost: { value: ['days', 'project'], bool: [], max: 0, run: (db, { flags }) => costLines(db, { days: flags.days === undefined ? undefined : positiveInteger(flags.days, '--days needs a positive number'), project: flags.project }) },
+  cost: { value: ['days', 'project'], bool: ['json'], max: 0, run: (db, { flags }) => (flags.json ? (o) => asJson({ cost: costReport(db, o) }) : (o) => costLines(db, o))({ days: flags.days === undefined ? undefined : positiveInteger(flags.days, '--days needs a positive number'), project: flags.project }) },
   dream: { value: [], bool: [], run: renamed },
   apply: { value: ['source'], bool: [], max: 1, run: runApply },
   export: { value: [], bool: ['json', 'md'], max: 0, run: runExport },
   backup: { value: [], bool: ['yes'], run: runBackup },
   models: { value: [], bool: [], run: runModels },
+  route: { value: [], bool: ['risky'], run: runRoute },
   // The flags the retired `mcp add` took are still read, so that it is told where adding went rather than that a flag is unknown.
-  mcp: { value: ['url'], multi: ['env', 'header'], bool: ['from-claude'], run: runMcp },
+  mcp: { value: ['url'], multi: ['env', 'header'], bool: ['from-claude', 'json'], gone: ['url', 'env', 'header', 'from-claude'], run: runMcp },
 };
+
+/** The options of the commands `main` runs itself, before the database is opened: read by `parse` there, and offered by `sumo completion`. */
+const OWN_OPTIONS = {
+  setup: { value: ['bin-dir'], bool: ['no-link', 'no-model'] },
+  uninstall: { value: [], bool: ['yes', 'discard-memory'] },
+  chat: { value: ['model', 'effort'], bool: ['resume'] },
+  doctor: { value: [], bool: ['fix', 'report'] },
+  config: { value: [], bool: ['json'] },
+};
+
+/**
+ * `sumo completion zsh`: a script for zsh, written from the tables the commands are read by, so what it offers is what
+ * runs — every command `sumo help <command>` knows, each one's subcommands, then its options. A retired name (`renamed`)
+ * and a flag read only to say where a command went (`gone`) are not offered. File names follow where a command takes a path.
+ */
+function zshCompletion() {
+  const names = [...new Set([...Object.keys(USAGE), 'help', 'version'])].filter((name) => COMMANDS[name]?.run !== renamed).sort();
+  const optionsOf = (name) => {
+    const spec = COMMANDS[name] ?? OWN_OPTIONS[name] ?? { value: [], bool: [] };
+    const taken = [...spec.value, ...(spec.multi ?? []), ...spec.bool].filter((o) => !spec.gone?.includes(o)).sort();
+    return [...taken.map((o) => (o === 'n' ? '-n' : `--${o}`)), ...(Object.hasOwn(USAGE, name) ? ['--help'] : [])];
+  };
+  const PATHS = ['project', 'apply', 'backup', 'setup', 'learn'];
+  const rows = names.map((name) => {
+    const subs = name === 'help' ? [...Object.keys(USAGE), 'hooks'].sort() : name === 'completion' ? ['zsh'] : (SUBCOMMANDS[name] ?? []);
+    const parts = [subs.length > 0 ? `(( CURRENT == 3 )) && compadd -- ${subs.join(' ')}` : '', optionsOf(name).length > 0 ? `compadd -- ${optionsOf(name).join(' ')}` : '', PATHS.includes(name) ? '_files' : ''].filter(Boolean);
+    return `    ${name}) ${parts.join('; ') || ':'} ;;`;
+  });
+  return `#compdef sumo
+# Written by sumo ${VERSION || 'unknown'}: sumo completion zsh. Written again after an upgrade, it knows the new commands.
+_sumo() {
+  if (( CURRENT == 2 )); then
+    compadd -- ${names.join(' ')}
+    return
+  fi
+  case $words[2] in
+${rows.join('\n')}
+  esac
+}
+if [[ $funcstack[1] == _sumo ]]; then _sumo "$@"; else compdef _sumo sumo; fi
+`;
+}
 
 /**
  * At a terminal, text written for a model reads as text for a person: the tags that mark it — <sumo-memory>, <project …>
@@ -233,7 +360,7 @@ const asJson = (value) => [JSON.stringify(value, null, 2)];
 const plainMemory = ({ rank, score, ...row }) => row;
 
 /** Memory a job's shell never writes: it reports, and the user or the chat decides. */
-const JOB_NEVER = ['add', 'learn', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'apply'];
+const JOB_NEVER = ['add', 'learn', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'pin', 'unpin', 'apply'];
 /** What the model's shell never changes, by command and the subcommands that change something. */
 const OWNER_COMMANDS = new Map([
   ['mcp', (args) => ['add', 'remove', 'allow', 'revoke'].includes(args[0])],
@@ -258,7 +385,7 @@ function parse(argv, spec) {
     // `--days=7` is `--days 7`, and `-n5` is `-n 5`, as everywhere else on the command line.
     let given;
     if (/^--[^=]+=/.test(token)) [token, given] = [token.slice(0, token.indexOf('=')), token.slice(token.indexOf('=') + 1)];
-    else if (/^-n\d+$/.test(token) && spec.value.includes('n')) [token, given] = ['-n', token.slice(2)];
+    else if (/^-n(?:=.*|\d+)$/.test(token) && spec.value.includes('n')) [token, given] = ['-n', token.replace(/^-n=?/, '')];
     const name = nameOf(token);
     if (name === null && /^-[A-Za-z]+$/.test(token)) {
       // `-p` is not a word of the query: a short flag nobody here takes is a mistake to say, not text to search for.
@@ -278,12 +405,67 @@ function parse(argv, spec) {
       else flags[name] = value;
     } else {
       // Said with the one it most likely meant, or the ones it does take, so the next try is the right one.
-      const near = closest(name, names);
-      const takes = names.length > 0 ? `takes ${[...names].sort().map(spelled).join(', ')}` : 'takes none';
+      // The ones read only to say where a retired command went (`gone`) are not offered: they do nothing any more.
+      const live = names.filter((o) => !spec.gone?.includes(o));
+      const near = closest(name, live);
+      const takes = live.length > 0 ? `takes ${[...live].sort().map(spelled).join(', ')}` : 'takes none';
       throw new UsageError(`unknown option ${token} — ${near ? `did you mean ${spelled(near)}? It ${takes}` : `this command ${takes}`}`);
     }
   }
   return { args, flags };
+}
+
+/** The words that follow a command and pick what it does: what a mistyped one is measured against, and what `sumo completion` offers. */
+const SUBCOMMANDS = {
+  project: ['add', 'show', 'list', 'rescan', 'alias', 'archive'],
+  job: ['new', 'list', 'run', 'watch', 'tell', 'note', 'ask', 'answer', 'show', 'brief', 'baseline', 'verify', 'changes', 'finish', 'abandon', 'retry', 'stats'],
+  memory: ['run', 'status', 'check', 'eval', 'rebuild', 'show'],
+  mcp: ['list', 'tools'],
+  backup: ['restore'],
+  route: ['explain'],
+};
+/**
+ * The most words each of them takes after its own name, where that is not one — an id, a name, a path. A word more is
+ * refused, never dropped: `sumo job abandon 3 4` must not abandon j3 and say nothing of j4. A surface is as many words as it is.
+ */
+const SUB_WORDS = {
+  project: { list: 0, alias: 2 },
+  job: { new: 0, list: 0, stats: 0 },
+  memory: { run: 0, status: 0, check: 0, eval: 0, rebuild: 0, show: 0 },
+  mcp: { list: 0 },
+  route: { explain: Infinity },
+};
+/**
+ * The options each of them has a use for — '' is the command with no subcommand. One given to another is refused with
+ * where it goes, never read and dropped: `sumo job list --project other` listed every project's jobs as if it had been asked to.
+ */
+const SUB_FLAGS = {
+  job: { new: ['project', 'title', 'agent', 'from-file', 'guide', 'reviews', 'tests-may-change', 'attempts'], list: ['all', 'json'], stats: ['project', 'json'], finish: ['status', 'accept', 'from-file'], note: ['from-file'], ask: ['from-file'], answer: ['from-file'], tell: ['from-file'] },
+  memory: { run: ['tidy', 'auto'], check: ['fix'], eval: ['limit', 'json'], rebuild: ['dry-run', 'since', 'limit', 'yes'] },
+  project: { add: ['slug', 'alias'], list: ['all', 'json'] },
+  backup: { restore: ['yes'] },
+  mcp: { '': ['json'], list: ['json'] },
+  route: { explain: ['risky'] },
+};
+/** The subcommands an option goes with, as a command line names them: `sumo mcp [list]`, `sumo job list and sumo job stats`. */
+function goesWith(command, flag) {
+  const homes = Object.keys(SUB_FLAGS[command]).filter((sub) => SUB_FLAGS[command][sub].includes(flag));
+  if (homes.includes('')) return `sumo ${command}${homes.length === 2 ? ` [${homes.find(Boolean)}]` : ''}`;
+  return homes.length <= 2 ? homes.map((sub) => `sumo ${command} ${sub}`).join(' and ') : `sumo ${command} ${homes.join(', ')}`;
+}
+/** The commands whose words are ids, and which of their words: one too long to be a number held whole is said back as it was typed. */
+const ID_WORDS = { show: [0], history: [0], supersede: [0, 1], forget: [0], confirm: [0], reject: [0], pin: [0], unpin: [0], gate: [0], job: [1] };
+const ID_FLAGS = { add: ['supersedes'], job: ['reviews'] };
+const ID_KINDS = { m: 'memory', t: 'turn', r: 'reply', j: 'job' };
+
+/**
+ * A subcommand that is none of the command's: named, with the one it is nearest to or the ones there are — the whole
+ * usage, and no word of what was wrong, sends nobody to the letter they got wrong. With no subcommand at all, the usage.
+ */
+function noSuch(command, sub) {
+  if (sub === undefined) return new UsageError(`usage: ${USAGE[command]}`);
+  const near = closest(sub, SUBCOMMANDS[command]);
+  return new UsageError(`unknown ${command} command "${sub}" — ${near ? `did you mean "${near}"? See: sumo help ${command}` : `one of: ${SUBCOMMANDS[command].join(', ')} · see: sumo help ${command}`}`);
 }
 
 function need(args, count, command) {
@@ -315,8 +497,8 @@ async function confirmed(flags, why, question, answers) {
 const DAY_MS = 86_400_000;
 
 /**
- * A day as typed after --since or --before: 2026-10-01 is the start of that day in UTC, the day every date memory shows
- * is in. Where `back` allows it, 7d is that many days back from now.
+ * A day as typed after --since or --before: 2026-10-01 is the start of that day on the user's own calendar, the day
+ * every date memory shows is in (`localDay`). Where `back` allows it, 7d is that many days back from now.
  */
 function dayFlag(raw, flag, { back = false } = {}) {
   if (raw === undefined) return undefined;
@@ -324,10 +506,14 @@ function dayFlag(raw, flag, { back = false } = {}) {
   const time = days && Number(days[1]) > 0 ? new Date(Date.now() - Number(days[1]) * DAY_MS) : null;
   if (time && !Number.isNaN(time.getTime())) return time.toISOString();
   // A day that does not exist, 2026-02-30, would roll over into the next month: it is a typo, and said as one.
-  const day = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T00:00:00.000Z`) : null;
-  if (day && !Number.isNaN(day.getTime()) && day.toISOString().startsWith(raw)) return day.toISOString();
+  // With no zone written, a time is read as this machine's: midnight where the user is.
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T00:00:00.000`) : null;
+  if (day && !Number.isNaN(day.getTime()) && localDay(day) === raw) return day.toISOString();
   throw new UsageError(`${flag} takes a day (YYYY-MM-DD)${back ? ' or a number of days back (7d)' : ''}, not "${raw}"`);
 }
+
+/** How many lines a loose match shows: enough to see what it is, not a list to read as an answer. */
+const LOOSE_SHOWN = 3;
 
 function runSearch(db, { args, flags }) {
   need(args, 1, 'search');
@@ -337,7 +523,7 @@ function runSearch(db, { args, flags }) {
   if (flags.turns && flags.type) throw new UsageError('--type picks a kind of memory, and --turns leaves memories out — use one of the two');
   const asked = args.join(' ');
 
-  const { memories, conversations, more, moreSaid, elsewhere, loose } = searchAll(db, asked, {
+  const { memories, conversations, more, moreSaid, elsewhere, loose, prefix, allElsewhere, byWord, didYouMean } = searchAll(db, asked, {
     project: flags.project,
     type: WORKFLOW_NAMES.includes(flags.type) ? 'procedure' : flags.type,
     everywhere: flags.everywhere,
@@ -349,26 +535,55 @@ function runSearch(db, { args, flags }) {
   });
 
   const said = conversations.map(({ rank, ...hit }) => hit);
-  if (flags.json) return asJson(flags.turns ? { conversations: said, moreConversations: moreSaid, elsewhere } : { memories: memories.map(plainMemory), conversations: said, more, moreConversations: moreSaid, elsewhere, loose });
+  if (flags.json) {
+    // What the next search can be made of, each named only when there is something to say: the object a script reads stays as it was.
+    const hints = { loose, ...(prefix ? { prefix } : {}), ...(Object.keys(allElsewhere).length > 0 ? { allWordsElsewhere: allElsewhere } : {}), ...(byWord.length > 0 ? { byWord } : {}), ...(didYouMean.length > 0 ? { didYouMean } : {}) };
+    return asJson(flags.turns ? { conversations: said, moreConversations: moreSaid, elsewhere } : { memories: memories.map(plainMemory), conversations: said, more, moreConversations: moreSaid, elsewhere, ...hints });
+  }
+  const places = (counts) => Object.entries(counts).map(([scope, n]) => `${scopeLabel(scope)} (${n})`).join(', ');
+  const there = Object.keys(allElsewhere).map(scopeLabel);
+  // Said under whatever is shown: the next search made from this one.
+  const hints = [];
+  if (byWord.length > 0) hints.push(`lines here holding each word: ${byWord.map((w) => `${w.word} ${w.lines}`).join(' · ')}`);
+  if (didYouMean.length > 0) hints.push(`did you mean: ${didYouMean.map((w) => `${w.meant} (for "${w.word}")`).join(', ')}? Nothing was searched for in its place`);
+  // Every word together, in a project not searched: that is where the answer is, and a count of any-word matches hid it.
+  if (there.length > 0) hints.push(`all the words: ${places(allElsewhere)} — search there with --project ${there[0]}`);
+  else if (Object.keys(elsewhere).length > 0) hints.push(`matches in other projects, not shown: ${places(elsewhere)} — add --project <name> or --everywhere`);
+
+  // The same words said in turn after turn are one line, with how many times.
+  const once = [];
+  for (const hit of said) {
+    const same = once.find((o) => o.hit.excerpt === hit.excerpt && o.hit.kind === hit.kind);
+    if (same) same.times++;
+    else once.push({ hit, times: 1 });
+  }
+  const saidLines = once.map(({ hit, times }) => `${saidLine(hit)}${times > 1 ? ` (said ${times} times)` : ''}`);
+  // A loose match says so before anything it shows, and shows little: read last, the warning came after eight lines taken for an answer.
+  if (loose) {
+    const lines = [...memories.map(foundLine), ...saidLines];
+    const rest = lines.length - LOOSE_SHOWN + more + (flags.turns ? moreSaid : 0);
+    return [
+      'a loose match: no line holds two of these words — not an answer to rely on',
+      ...lines.slice(0, LOOSE_SHOWN),
+      ...(rest > 0 ? [`… ${rest} more, as loose`] : []),
+      ...hints,
+    ];
+  }
   const out = memories.map(foundLine);
   // A list cut short says so, and how to see the rest.
   if (more > 0) out.push(`… ${more} more — -n ${memories.length + more} shows them all, or narrow the words`);
   if (said.length > 0) {
     // What is not a memory says so: nobody settled these words as true, they are what was said that day.
     if (!flags.turns) out.push(`${memories.length > 0 ? 'also said' : 'no memory of this — said'} in the conversations (sumo show <id> opens one whole):`);
-    out.push(...said.map(saidLine));
+    out.push(...saidLines);
     if (moreSaid > 0) out.push(flags.turns ? `… ${moreSaid} more — -n ${said.length + moreSaid} shows them all, or narrow the words` : `… ${moreSaid} more in the conversations — sumo search "${asked}" --turns`);
   }
   // An explicit "nothing" is an answer: it is what lets an agent say
   // "not in memory" instead of guessing.
   if (out.length === 0) out.push(flags.turns ? `nothing in the conversations for: ${asked}` : `nothing in memory for: ${asked}${flags.type ? '' : ' — nor in the conversations'}`);
-  else if (loose) out.push('a loose match: no line holds two of these words — not an answer to rely on');
-  const others = Object.entries(elsewhere);
-  if (others.length > 0) {
-    const where = others.map(([scope, n]) => `${scopeLabel(scope)} (${n})`).join(', ');
-    out.push(`matches in other projects, not shown: ${where} — add --project <name> or --everywhere`);
-  }
-  return out;
+  // Found by how a word starts, not by the word: said, so "qwen" finding "Qwen3-4B" is not read as the word itself.
+  else if (prefix) out.unshift(`no line holds ${asked.includes(' ') ? 'these words' : `"${asked}"`} as typed — these hold words that start with ${asked.includes(' ') ? 'them' : 'it'}:`);
+  return [...out, ...hints];
 }
 
 /** One line of a search, whole: a memory (m12), or a turn (t481) or a reply (r3) with what was said around it. */
@@ -376,7 +591,9 @@ function runShow(db, { args, flags }) {
   const said = journalEntry(db, args[0]);
   if (said) return flags.json ? asJson({ [said.entry.kind]: said.entry, around: said.around }) : [saidDetail(said)];
   const row = memory.get(db, memory.parseId(args[0]));
-  return flags.json ? asJson({ memory: row }) : [detail(row)];
+  // What a held memory would take the place of on a yes: whoever asks the user shows them both (`heldForUser`, src/tools.mjs).
+  const waits = row.state === 'unconfirmed' ? memory.waitsToReplace(db, row.id) : null;
+  return flags.json ? asJson({ memory: row, ...(waits ? { waitsToReplace: waits.id } : {}) }) : [detail(row)];
 }
 
 function savedLines({ memory: saved, similar, redacted }) {
@@ -396,11 +613,47 @@ function runAdd(db, { args, flags }) {
   if (WORKFLOW_NAMES.includes(type)) throw new UsageError(`a workflow has a title and steps, so it is saved with sumo learn, not sumo add:\n${LEARN_USAGE}`);
   if (!ADDABLE.includes(type)) throw new UsageError(`unknown type "${type}" — one of: ${ADDABLE.join(', ')} (for a workflow: sumo learn)`);
   const body = text.join(' ');
+  if (flags.pin && fromTool()) throw PIN_IS_THEIRS('save it without --pin, and they run sumo pin <id>');
   // From the model's shell, the user's word is checked against the user's words: what they never typed is held for
   // them (`held_for = 'shell'`) and asked about in the block, never active and never dropped unseen.
   // Said in a turn, it is kept with that turn: forgotten later, the pass that reads the conversation does not file it again.
+  // The same sentence again is the memory already there: a second copy is a second line of every block.
+  const replaces = flags.supersedes === undefined ? undefined : memory.parseId(flags.supersedes);
+  const actor = fromTool() ? 'model-shell' : 'user';
+  const known = memory.sameStatement(db, { type, body, project: flags.project });
+  if (known) {
+    // Named as replacing another: the one already there replaces it, and no second copy is made to do so.
+    if (replaces === undefined || replaces === known.id) return [`already known as ${line(known)} — nothing was added`];
+    if (theirsToRetire(db, replaces)) return [`already known as ${line(known)} — nothing was added`, ...TO_APPROVE(db, replaces, `sumo supersede m${replaces} m${known.id}`, 'putting another in its place')];
+    memory.supersede(db, replaces, known.id, undefined, { actor });
+    return [`already known as ${line(known)} — nothing was added; it now replaces m${replaces}`];
+  }
   const said = fromTool() ? saidByUser(db, body) : null;
   const held = fromTool() && !said;
+  const waits = memory.sameStatement(db, { type, body, project: flags.project, which: 'held' });
+  // Nor is a guess saved again a second question: the one that waits is named — and given what it is now said to
+  // replace, for their yes to make so.
+  if (waits && held) {
+    if (replaces !== undefined) memory.replaceOnYes(db, waits.id, replaces, { actor });
+    return [`already held as ${line(waits)} — it waits for the user's yes (sumo confirm m${waits.id})${replaces === undefined ? '' : `, and then replaces m${replaces}`}; nothing was added`];
+  }
+  // A guess they said no to is not put to them again: only a message of theirs saying it makes it theirs.
+  const refused = held ? memory.sameStatement(db, { type, body, project: flags.project, which: 'rejected' }) : null;
+  if (refused) return [`the user rejected this as ${line(refused)} — nothing was added; it is theirs to say`];
+  // The user has said it since — in a turn, or by typing this very command: the copy that waited is theirs now, kept
+  // with the turn it was said in, and no second one is made beside it.
+  if (waits) {
+    const kept = memory.confirm(db, waits.id, { byUser: !fromTool(), sourceSession: said?.session_id, sourceTurn: said?.id, replace: (old) => !theirsToRetire(db, old.id) });
+    const named = replaces !== undefined && replaces !== kept.id && kept.replaced !== replaces && kept.unreplaced !== replaces;
+    const asked = [kept.unreplaced, named && theirsToRetire(db, replaces) ? replaces : null].filter(Boolean);
+    const also = named && !asked.includes(replaces) ? memory.supersede(db, replaces, kept.id, undefined, { actor }) : null;
+    // Both, when it waited to replace one and is now named as replacing another.
+    const replaced = [kept.replaced, also ? replaces : null].filter(Boolean).map((old) => `m${old}`);
+    return [
+      `confirmed ${line(kept)} — ${fromTool() ? 'the user has said it since' : 'it is yours now'}; nothing was added${replaced.length > 0 ? `; it now replaces ${replaced.join(' and ')}` : ''}`,
+      ...asked.flatMap((old) => TO_APPROVE(db, old, `sumo supersede m${old} m${kept.id}`, 'putting another in its place')),
+    ];
+  }
   const saved = memory.add(db, {
     type,
     body,
@@ -409,18 +662,25 @@ function runAdd(db, { args, flags }) {
     project: flags.project,
     topic: flags.topic,
     pin: flags.pin,
-    supersedes: flags.supersedes === undefined ? undefined : memory.parseId(flags.supersedes),
+    // Theirs at once, from the model's shell, is what they said — not that it replaces a rule of theirs: that is asked.
+    supersedes: replaces !== undefined && !held && theirsToRetire(db, replaces) ? undefined : replaces,
     provenance: flags.observed ? 'observed' : 'stated',
     heldFor: held ? 'shell' : undefined,
+    // The conversation the shell was run from, also before anything was said in it: a yes in another is no yes to this.
+    heldIn: held ? process.env.SUMO_SESSION || latestTurn(db)?.session_id : undefined,
     writtenBy: byUser(),
   });
-  return savedLines(saved).concat(held ? [HELD(saved.memory.id)] : []);
+  if (replaces !== undefined && !held && saved.memory.superseded_by === null && memory.get(db, replaces).state === 'active' && fromTool()) {
+    return savedLines(saved).concat(TO_APPROVE(db, replaces, `sumo supersede m${replaces} m${saved.memory.id}`, 'putting another in its place'));
+  }
+  const stays = saved.waitsToReplace ? [`m${saved.waitsToReplace} stays as it is: a memory that waits replaces nothing until the user says yes (sumo confirm m${saved.memory.id})`] : [];
+  return savedLines(saved).concat(held ? [HELD(saved.memory.id), AS_TYPED] : [], stays);
 }
 
 function runLearn(db, { args, flags }) {
   need(args, 1, 'learn');
   if (fromJob()) throw new Refusal(jobWrites());
-  const body = flags['from-file'] ? readFileSync(flags['from-file'], 'utf8') : process.stdin.isTTY ? '' : readFileSync(0, 'utf8');
+  const body = fromFile(flags) ?? (process.stdin.isTTY ? '' : readStdin());
   if (!body.trim()) throw new UsageError('no steps given — pipe them in, or use --from-file <path>');
   const title = args.join(' ');
   const held = fromTool() && !saidByUser(db, [title, flags.cue ?? '', body].join(' '));
@@ -428,20 +688,40 @@ function runLearn(db, { args, flags }) {
   return savedLines(saved).concat(flags.gate ? [`gates shell commands matching: ${flags.gate}`] : [], held ? [HELD(saved.memory.id)] : []);
 }
 
+/** `sumo pin` and `sumo unpin`: the user's alone — from the model's shell it is said what they would run. */
+function runPin(db, args, pinned) {
+  const id = memory.parseId(args[0]);
+  if (fromTool()) throw PIN_IS_THEIRS(`they run sumo ${pinned ? 'pin' : 'unpin'} m${id}`);
+  return [`${pinned ? 'pinned' : 'unpinned'} ${line(memory.setPinned(db, id, pinned, { actor: 'user' }))}`];
+}
+
 function runGate(db, { args }) {
   need(args, 2, 'gate');
-  const saved = memory.setGate(db, memory.parseId(args[0]), args[1] === 'off' ? null : args.slice(1).join(' '));
+  const id = memory.parseId(args[0]);
+  const words = args[1] === 'off' ? null : args.slice(1).join(' ');
+  // What a workflow the user taught holds back is theirs to change: from the model's shell it is put to them, as a retirement is.
+  if (theirsToRetire(db, id) && !saidYesTo(db, id, `sumo gate m${id} ${words ?? 'off'}`)) throw new Refusal(TO_APPROVE(db, id, `sumo gate m${id} ${words ?? 'off'}`, 'changing what it gates', 'workflow').join('\n'));
+  const saved = memory.setGate(db, id, words, { actor: fromTool() ? 'model-shell' : 'user' });
   return [saved.gate ? `${line(saved)}\ngates shell commands matching: ${saved.gate}` : `${line(saved)}\nno gate — its cue words are matched instead`];
 }
 
 function runSupersede(db, { args }) {
   need(args, 2, 'supersede');
-  const old = memory.supersede(db, memory.parseId(args[0]), memory.parseId(args[1]), undefined, { actor: fromTool() ? 'model-shell' : 'user' });
+  const [from, to] = [memory.parseId(args[0]), memory.parseId(args[1])];
+  if (from !== to && theirsToRetire(db, from) && memory.get(db, to).state === 'active' && !saidYesTo(db, from, `sumo supersede m${from} m${to}`)) throw new Refusal(TO_APPROVE(db, from, `sumo supersede m${from} m${to}`, 'putting another in its place').join('\n'));
+  const old = memory.supersede(db, from, to, undefined, { actor: fromTool() ? 'model-shell' : 'user' });
   return [`superseded ${line(old)}`];
 }
 
-/** A reply that says yes to the question put. */
-const AFFIRMS = /^\s*(?:yes|yep|yeah|yup|y|correct|right|that['’]?s right|confirm(?:ed)?|ok(?:ay)?|sure|true|exactly|agreed?|keep (?:it|that)|do it)\b/i;
+/**
+ * A reply that says yes to the question put, and nothing else: the whole turn is the yes — "yes", "ok, keep that",
+ * "yep, correct". An "ok" that opens the next order ("ok now run the tests") answers no question, and once let the
+ * model's shell confirm a guess of its own; so did "thanks" and "please", which are courtesies.
+ */
+const YES = /(?:yes|yep|yeah|yup|y|correct|right|that['’]?s right|confirm(?:ed)?(?: (?:it|that))?|ok(?:ay)?|sure|true|exactly|agreed?|keep (?:it|that)|do (?:it|that))/.source;
+/** A yes-word and a comma in front of something else: "yes, forget m1". */
+const YES_FIRST = new RegExp(`^${YES}[,.]? `, 'i');
+const AFFIRMS = new RegExp(`^\\s*${YES}(?:[\\s,.!]+${YES})*[\\s.!]*$`, 'i');
 
 /**
  * A memory held for the user made theirs. One the model's shell saved without the user's words (`held_for = 'shell'`,
@@ -451,19 +731,37 @@ const AFFIRMS = /^\s*(?:yes|yep|yeah|yup|y|correct|right|that['’]?s right|conf
  */
 function runConfirm(db, { args }) {
   const id = memory.parseId(args[0]);
+  let yes = null;
   if (fromTool()) {
     const row = memory.get(db, id);
-    const since = db.prepare('SELECT text FROM user_turns WHERE ts > ? ORDER BY id DESC LIMIT 1').get(row.created_at);
-    if (row.state === 'unconfirmed' && row.held_for !== 'outside' && !(since && (AFFIRMS.test(since.text) || saysAs(row.body, since.text)))) {
-      throw new UsageError(`m${id} is a guess, and the user has not said yes to it since it was made: ask them first (the ask tool), then sumo confirm m${id} — or they confirm it on the memory page, /memory`);
+    // Their whole latest message, typed since the guess was made, in the conversation it was made in: the yes, or the thing itself.
+    const turn = latestTurn(db);
+    const where = memory.heldIn(db, id);
+    // …or a later one whose block or card asked about it: asked there, a yes there answers.
+    const here = turn && (where === null || where === turn.session_id || askedIn(db, turn.session_id, `asked:m${id}`));
+    const since = turn && turn.ts > row.created_at && here ? turn.text.trim() : null;
+    // One line, and no question: "yes？" is not a yes, nor is the thing itself asked.
+    const plain = since !== null && !LINE_ENDS.test(since) && !asks(since);
+    const itself = plain && saysAs(row.body, since);
+    if (row.state === 'unconfirmed' && row.held_for !== 'outside' && !(plain && (AFFIRMS.test(since) || itself))) {
+      // Under Claude Code there is no ask tool and no /memory: the model asks in a line, and the user types yes.
+      const how = fromClaudeCode() ? `ask in one line; they type yes, then sumo confirm m${id}. ${IN_CLAUDE_CODE}` : `ask them first (the ask tool), then sumo confirm m${id} — or they confirm it on the memory page, /memory`;
+      throw new UsageError(`m${id} is a guess, and the user has not said yes to it since it was made: ${how}`);
+    }
+    // One yes, one thing: a yes that confirmed one guess, or let one retirement through, answers no other question.
+    if (row.state === 'unconfirmed' && row.held_for !== 'outside' && !itself) {
+      const was = memory.yesTo(db, turn.id);
+      if (was !== null && was !== id) throw new UsageError(`one yes answers one question: that yes was to m${was} — ask about m${id}`);
+      yes = turn.id;
     }
   }
-  return [`confirmed ${line(memory.confirm(db, id, { byUser: !fromTool() }))}`];
+  const kept = memory.confirm(db, id, { byUser: !fromTool(), yes, replace: (old) => !theirsToRetire(db, old.id) });
+  return [`confirmed ${line(kept)}`, ...(kept.replaced ? [`m${id} now replaces m${kept.replaced}`] : []), ...(kept.unreplaced ? TO_APPROVE(db, kept.unreplaced, `sumo supersede m${kept.unreplaced} m${id}`, 'putting another in its place') : [])];
 }
 
 /** One turn or reply as a purge lists it: its id, its day, the start of its words. */
 const SAID_SHOWN = 100;
-const saidRow = (mark, row) => `  ${mark}${row.id} · ${row.ts.slice(0, 10)} · ${clip(row.text, SAID_SHOWN)}`;
+const saidRow = (mark, row) => `  ${mark}${row.id} · ${localDay(row.ts)} · ${clip(row.text, SAID_SHOWN)}`;
 const MENTIONS = 'other mentions may remain — find them: sumo search "<words>" --turns, erase one: sumo forget --purge t12';
 const stillIn = (failed) => (failed.length > 0 ? [`still in ${failed.length} backup${failed.length === 1 ? '' : 's'} that could not be cleaned — delete ${failed.length === 1 ? 'it' : 'them'} by hand: ${failed.join(' ')}`] : []);
 const fromCopies = (cleaned, spooled) => `${cleaned > 0 ? `, and from ${cleaned} backup${cleaned === 1 ? '' : 's'}` : ''}${spooled > 0 ? `, and ${counted(spooled, 'line')} of the spool` : ''}`;
@@ -507,6 +805,7 @@ async function runForget(db, { args, flags }) {
     const shown = [line(memory.get(db, id)), ...going, `Erase m${id} for good, from every backup too? Type m${id} to confirm: `].join('\n');
     if (!(await confirmed(flags, `erasing m${id} for good cannot be undone`, shown, [`m${id}`, String(id)]))) throw new Error(`nothing was erased — the answer was not m${id}`);
   }
+  if (!flags.purge && theirsToRetire(db, id) && !saidYesTo(db, id, `sumo forget m${id}`)) throw new Refusal(TO_APPROVE(db, id, `sumo forget m${id}`, 'letting it go').join('\n'));
   const gone = memory.forget(db, id, { purge: flags.purge, actor: fromTool() ? 'model-shell' : 'user' });
   if (!flags.purge) return [`forgot ${line(gone)}`];
   const { cleaned, failed } = purgeFromBackups(gone);
@@ -538,6 +837,8 @@ function runProject(db, { args, flags }) {
   switch (sub) {
     case 'add': {
       need(rest, 1, 'project');
+      // An empty path is this folder to the file system, and nobody typed "" to mean that.
+      if (!rest[0].trim()) throw new UsageError(`project add needs a path, and "${rest[0]}" is none — sumo project add <path>`);
       const { project, created, restored, changes } = projects.addProject(db, rest[0], { slug: flags.slug, aliases: flags.alias });
       const rescanned = `rescanned (${changes.added} new, ${changes.updated} changed, ${changes.removed} gone)`;
       const summary = created ? `registered ${project.slug}` : restored ? `${project.slug} is back from the archive — ${rescanned}` : `${project.slug} was already registered — ${rescanned}`;
@@ -575,14 +876,74 @@ function runProject(db, { args, flags }) {
       need(rest, 1, 'project');
       return [`archived ${projects.archive(db, rest[0])} — its memories are kept, it just stops coming up`];
     default:
-      throw new UsageError(`usage: ${USAGE.project}`);
+      throw noSuch('project', sub);
   }
+}
+
+/**
+ * Everything on stdin. Read in pieces: a pipe another process left non-blocking answers EAGAIN while its writer is
+ * still writing, and `readFileSync(0)` gives up there — a brief over the pipe's buffer was lost on a loaded machine.
+ */
+function readStdin() {
+  const chunks = [];
+  const buffer = Buffer.alloc(65536);
+  for (;;) {
+    let read;
+    try {
+      read = readSync(0, buffer, 0, buffer.length, null);
+    } catch (error) {
+      if (error.code === 'EAGAIN') {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        continue;
+      }
+      if (error.code === 'EOF') break;
+      throw error;
+    }
+    if (read === 0) break;
+    chunks.push(Buffer.from(buffer.subarray(0, read)));
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 /** Long text comes on stdin so one allow rule (`Bash(sumo *)`) covers every job command; --from-file is the fallback. */
 function stdinText(flags) {
-  if (flags['from-file']) return readFileSync(flags['from-file'], 'utf8');
-  return process.stdin.isTTY ? '' : readFileSync(0, 'utf8');
+  return fromFile(flags) ?? (process.stdin.isTTY ? '' : readStdin());
+}
+
+/**
+ * The text `--from-file` names, or null when the flag was not given. A path that is none, a file that is not there,
+ * cannot be read or holds nothing is a usage error said before anything is written — and never a reason to read
+ * stdin instead: `--from-file ""` asked for a file.
+ */
+function fromFile(flags) {
+  const path = flags['from-file'];
+  if (path === undefined) return null;
+  if (!path.trim()) throw new UsageError('--from-file needs the path of a file');
+  if (path === '-') throw new UsageError('--from-file takes the path of a file — text on stdin is read when --from-file is not given');
+  // Opened once, without waiting — a pipe with nobody writing would be waited on for ever, and a device has no end —
+  // then judged and read through that one descriptor: looked at by name and opened by name, it could be another file by then.
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (cause) {
+    // A socket cannot be opened at all (ENXIO, EOPNOTSUPP): said as what it is.
+    const what = cause.code === 'ENOENT' ? 'no such file' : cause.code === 'ENXIO' || cause.code === 'EOPNOTSUPP' ? null : (cause.code ?? cause.message);
+    throw new UsageError(what === null ? `--from-file ${path} is not a file: it is a socket` : `--from-file ${path} cannot be read: ${what}`);
+  }
+  let text;
+  try {
+    const kind = fstatSync(fd);
+    if (kind.isDirectory()) throw new UsageError(`--from-file ${path} cannot be read: it is a folder`);
+    if (!kind.isFile()) throw new UsageError(`--from-file ${path} is not a file: it is a ${kind.isFIFO() ? 'pipe' : kind.isSocket() ? 'socket' : 'device'}`);
+    text = readFileSync(fd, 'utf8');
+  } catch (cause) {
+    if (cause instanceof UsageError) throw cause;
+    throw new UsageError(`--from-file ${path} cannot be read: ${cause.code ?? cause.message}`);
+  } finally {
+    closeSync(fd);
+  }
+  if (!text.trim()) throw new UsageError(`--from-file ${path} is empty`);
+  return text;
 }
 
 /** The lines `new` and `retry` both print: the job, its route, and exactly what to start it with. Several attempts are one line each. */
@@ -635,8 +996,26 @@ const GONE_MS = 5000;
  * what any terminal can show. A line typed here is said to the job. Ends with how the run ended.
  */
 async function watchJob(db, id) {
+  const herdr = await import('./herdr.mjs');
+  try {
+    return await watchRun(db, id, herdr);
+  } catch (cause) {
+    // A watcher that ends before its run does — a job this home does not know, one never started — still closes the tab sumo
+    // opened for it: left at a shell prompt, that tab outlived every such job.
+    herdr.closeJobTab(herdr.runHerdr, process.env);
+    throw cause;
+  }
+}
+
+/** How often a watcher says again that a check is still running. */
+const CHECK_SAID_MS = 60_000;
+
+async function watchRun(db, id, herdr) {
   const job = jobs.getJob(db, id);
-  if (!existsSync(jobs.liveFile(id)) && job.status !== 'running' && job.status !== 'needs_input') return [`j${id} is ${job.status} — nothing is running`];
+  if (!existsSync(jobs.liveFile(id)) && job.status !== 'running' && job.status !== 'needs_input') {
+    herdr.closeJobTab(herdr.runHerdr, process.env);
+    return [`j${id} is ${job.status} — nothing is running`];
+  }
   // A job made but never started has no record to follow: that is said, not waited on for ever. A run starting this
   // moment writes its record within a few seconds, or holds its lock while it gets there.
   for (let waited = 0; !existsSync(jobs.liveFile(id)); waited += 250) {
@@ -644,7 +1023,6 @@ async function watchJob(db, id) {
     await new Promise((r) => setTimeout(r, 250));
   }
   // The record opens with the job's own line, so nothing is printed for it here.
-  const herdr = await import('./herdr.mjs');
   tabBegins(db, job, undefined, herdr);
   let at = 0;
   // A character split across two reads is held until its other half arrives.
@@ -652,13 +1030,22 @@ async function watchJob(db, id) {
   // The chat running the job holds its run lock: free for a while with no end written, that chat is gone — closed
   // or crashed — and nothing will write the end, so the watch ends here rather than waiting for ever.
   let free = 0;
+  // A check that runs for minutes prints nothing meanwhile: every minute the watcher says it is still at it, and for how long.
+  let checkSaid = Date.now();
   for (;;) {
     // Looked at before reading, so nothing written before the end is missed.
     const ended = existsSync(jobs.endFile(id));
+    const before = at;
     at = copyFrom(jobs.liveFile(id), at, decoder);
     if (ended) break;
     free = heldBy(jobs.runLockFile(id)) === null ? free + 250 : 0;
     if (free >= GONE_MS) break;
+    if (at !== before) checkSaid = Date.now();
+    else if (Date.now() - checkSaid >= CHECK_SAID_MS) {
+      const doing = jobs.activityOf(id);
+      if (doing) process.stdout.write(safeForTerminal(`  … ${doing.line}\n`));
+      checkSaid = Date.now();
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   const lines = existsSync(jobs.endFile(id))
@@ -697,9 +1084,11 @@ const settleHere = (db, id) => (process.env.SUMO_JOB === String(id) ? [] : jobs.
 
 async function runJob(db, { args, flags }) {
   const [sub, rawId] = args;
-  if (flags.json && sub !== 'list') throw new UsageError('--json goes with sumo job list');
+  if (flags.json && sub !== 'list' && sub !== 'stats') throw new UsageError('--json goes with sumo job list and sumo job stats');
   if (sub === 'new') {
     if (!flags.project) throw new UsageError(`usage: ${USAGE.job}`);
+    // 2 or 3 as written: read as a number, "1", "2.0", "0x2" and " 3" were each taken for a count nobody typed.
+    if (flags.attempts !== undefined && !/^[23]$/.test(flags.attempts)) throw new UsageError('--attempts is 2 or 3');
     const { job, jobs: attempts, warnings } = await jobs.newJob(db, {
       project: flags.project,
       title: flags.title,
@@ -713,20 +1102,23 @@ async function runJob(db, { args, flags }) {
     return createdLines(job, warnings, attempts);
   }
   if (sub === 'list') {
+    // A list has no status to set: read and dropped, `--status DONE` would look like a filter that found everything.
+    if (flags.status !== undefined) throw new UsageError('--status goes with sumo job finish — sumo job list [--all] lists them');
     const all = jobs.listJobs(db, { all: flags.all });
     if (flags.json) return asJson({ jobs: [...all], more: all.more });
     if (all.length === 0) return [flags.all ? 'no jobs yet — sumo job new --project <name> --title <what> starts one' : 'no open jobs'];
-    return [...all.map((job) => jobs.jobLine(job, job.shown)), ...(all.more > 0 ? [`… ${all.more} older — sumo job show <id> for one of them`] : [])];
+    return [...all.map((job) => `${jobs.jobLine(job, job.shown)}${job.activity ? `   — ${job.activity}` : ''}`), ...(all.more > 0 ? [`… ${all.more} older — sumo job show <id> for one of them`] : [])];
   }
   if (sub === 'stats') {
-    return jobs.stats(db, { project: flags.project });
+    return flags.json ? asJson({ routes: jobs.stats(db, { project: flags.project, rows: true }) }) : jobs.stats(db, { project: flags.project });
   }
   if (sub === 'retry') {
+    if (rawId === undefined) throw new UsageError('sumo job retry needs a job id, like j17 — sumo job list shows them');
     const { job, warnings } = await jobs.retry(db, jobs.parseJobId(rawId));
     return createdLines(job, warnings);
   }
   if (!['brief', 'note', 'ask', 'answer', 'tell', 'finish', 'show', 'abandon', 'baseline', 'verify', 'changes', 'run', 'watch'].includes(sub)) {
-    throw new UsageError(`usage: ${USAGE.job}`);
+    throw noSuch('job', sub);
   }
   if (rawId === undefined) throw new UsageError(`sumo job ${sub} needs a job id, like j17 — sumo job list shows them`);
   // An answer and a message reach a job as the user's own words: a job's shell, or text it read, never speaks for the user.
@@ -841,6 +1233,9 @@ async function runMemoryCommand(db, { args, flags }) {
   if (args[0] === undefined && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new UsageError('the memory page runs until Ctrl-C, so it needs a terminal — run sumo memory in one; sumo memory status and sumo search work anywhere');
   if (args[0] === undefined) return runMemoryPage(db);
   if (args[0] === 'run') {
+    // A job writes no memory, and a pass files it; a tidy lets memories go and raises questions, which is the user's to start.
+    if (fromJob()) throw new Refusal(jobWrites());
+    if (flags.tidy === true && fromTool()) throw new Refusal(`tidying memory is the user's to start: they run sumo memory run --tidy themselves. sumo memory run files what was said${fromClaudeCode() ? `. ${IN_CLAUDE_CODE}` : ''}`);
     const pass = await runMemoryPass(db, { tidy: flags.tidy === true, auto: flags.auto === true });
     // Turned away by another pass holding the lock, it read nothing: a script must not take that for done.
     return pass.filed.locked ? Object.assign(memoryPassLines(pass), { exitCode: 1 }) : memoryPassLines(pass, { asked: flags.tidy === true });
@@ -871,7 +1266,7 @@ async function runMemoryCommand(db, { args, flags }) {
     return flags.json ? Object.assign(asJson(result), { exitCode: result.worse || result.replay.failed ? 1 : 0 }) : evalLines(result);
   }
   if (args[0] === 'show') return [buildBundle(db)?.prompt ?? 'nothing waits to be filed: the next memory pass has nothing new to read'];
-  throw new UsageError(`usage: ${USAGE.memory}`);
+  throw noSuch('memory', args[0]);
 }
 
 /** The writer and the tidier were two commands; they are one memory pass now, and the old names say so. */
@@ -890,7 +1285,8 @@ function runApply(db, { args, flags }) {
   } catch (cause) {
     throw new UsageError(`${args[0]} is not a JSON file of operations ({"ops": [...]}): ${cause.message.split('\n')[0]}`);
   }
-  const ids = (Array.isArray(ops) ? ops : []).map((op) => Number(op?.turn)).filter(Number.isInteger);
+  // A turn as the pass reads one: 12, or "t12" copied whole from its tag.
+  const ids = (Array.isArray(ops) ? ops : []).map((op) => turnOf(op?.turn)).filter(Number.isInteger);
   const rows = ids.length > 0 ? db.prepare(`SELECT * FROM user_turns WHERE id IN (${ids.map(() => '?').join(', ')})`).all(...ids) : [];
   const { applied, dropped } = applyOps(db, ops, { source, turns: new Map(rows.map((t) => [t.id, t])), now: new Date().toISOString() });
   return [...applied, ...dropped.map((l) => `dropped — ${l}`), ...(applied.length + dropped.length === 0 ? ['no operations'] : [])];
@@ -910,16 +1306,34 @@ async function runMemoryPage(db) {
 /** The models Sumo can run on and their switches, as the settings page set them, then how the saved scorecard scores each. */
 async function runModels(db, { args }) {
   if (args[0] === undefined) {
-    const [{ EFFORTS }, { scorecardLines }] = await Promise.all([import('./route.mjs'), import('./scorecard.mjs')]);
-    return [...modelLines(db), '', ...scorecardLines(db, EFFORTS)];
+    const [{ EFFORTS, jobModels, routingBy }, { scorecardLines }] = await Promise.all([import('./route.mjs'), import('./scorecard.mjs')]);
+    // Whether jobs are routed by the scorecard shown, said with it: a table drawn over routing that goes by the rule reads as if it decided.
+    // Auto is asked apart: it reads every model that is on, jobs only those from jobs.floor up.
+    const jobs = routingBy(db, jobModels(db));
+    return [...modelLines(db), '', ...scorecardLines(db, EFFORTS, { aside: jobs.aside, auto: routingBy(db, usableJobModels(db), 'auto').aside, none: jobs.none, legacy: getMeta(db, 'scorecard') !== null })];
   }
   if (['enable', 'disable', 'discover'].includes(args[0])) throw new UsageError(ON_THE_PAGE(`which models are on (${args[0]})`));
   throw new UsageError(`usage: ${USAGE.models}`);
 }
 
+/** The route code would pick for a sorting, and why: the router is not asked, and no job is made. */
+async function runRoute(db, { args, flags }) {
+  const [verb, kind, ...surface] = args;
+  if (verb !== 'explain' || !kind || surface.length === 0) throw new UsageError(`usage: ${USAGE.route}`);
+  const { explainRoute } = await import('./route.mjs');
+  try {
+    return explainRoute(db, { kind, surface: surface.join(' '), risky: flags.risky === true });
+  } catch (cause) {
+    if (cause instanceof UsageError) throw new UsageError(`${cause.message}\nusage: ${USAGE.route}`);
+    throw cause;
+  }
+}
+
 /** MCP servers, as the settings page set them: each one connected to say how it is, and a server's tools. */
-async function runMcp(db, { args }) {
+async function runMcp(db, { args, flags }) {
   const { allowedBy, closeMcp, connect, mcpLines, mcpReady, readConfig } = await import('./mcp.mjs');
+  const { redact } = await import('./redact.mjs');
+  if (flags.json && args.length > 0 && args[0] !== 'list') throw new UsageError('--json goes with sumo mcp [list], the servers');
   const [sub = 'list', name] = args;
   switch (sub) {
     case 'list': {
@@ -928,7 +1342,18 @@ async function runMcp(db, { args }) {
       if (configured > 0 && process.stderr.isTTY) process.stderr.write(`connecting to ${configured} MCP server${configured === 1 ? '' : 's'}…\n`);
       const registry = await mcpReady();
       try {
-        const lines = mcpLines(registry);
+        // For a script, what the lines say: where each server is and what it is given by name, never a value.
+        const asObject = ({ name: called, spec, ok, tools, error }) => ({
+          name: called,
+          transport: spec.url ? 'http' : 'stdio',
+          where: redact(spec.url ?? [spec.command, ...(spec.args ?? [])].join(' ')).text,
+          given: Object.keys((spec.url ? spec.headers : spec.env) ?? {}),
+          allowed: spec.allow === 'all' ? 'all' : Array.isArray(spec.allow) ? spec.allow : [],
+          ok: Boolean(ok),
+          ...(ok ? { tools } : { error: redact(String(error ?? '')).text }),
+        });
+        if (flags.json && registry.error) throw new UsageError(registry.error);
+        const lines = flags.json ? asJson({ servers: registry.servers().map(asObject) }) : mcpLines(registry);
         // Every server failing is a failure, for a script as for a person.
         const servers = registry.error ? [] : registry.servers();
         if (servers.length > 0 && servers.every((one) => !one.ok)) lines.exitCode = 1;
@@ -956,7 +1381,7 @@ async function runMcp(db, { args }) {
       }
     }
     default:
-      throw new UsageError(`usage: ${USAGE.mcp}`);
+      throw noSuch('mcp', sub);
   }
 }
 
@@ -997,6 +1422,7 @@ export async function main(argv) {
         process.stdout.write(HELP);
         return 0;
       }
+      if (rest.length > 1) throw new UsageError(`help takes one command, not ${rest.length} ("${rest.slice(1).join(' ')}" is left over) — sumo help <command>`);
       // Not a command: the lines that make another harness heard, with this home's launcher in them.
       if (topic === 'hooks') {
         process.stdout.write(`${(await import('./check.mjs')).hooksHelp().join('\n')}\n`);
@@ -1010,6 +1436,7 @@ export async function main(argv) {
       return 0;
     }
     if (command === '--version' || command === '-v' || command === 'version') {
+      if (rest.length > 0) throw new UsageError(`version takes no arguments, not ${rest.length} ("${rest.join(' ')}" is left over) — usage: sumo version`);
       process.stdout.write(`sumo ${VERSION || 'unknown'}\n`);
       return 0;
     }
@@ -1021,13 +1448,16 @@ export async function main(argv) {
     }
     if (command === 'setup') {
       if (rest.some((token) => /^--model-source(=|$)/.test(token))) throw new UsageError(ON_THE_PAGE("the local model's address (Memory › Local model), downloaded as it is set,"));
-      const { flags } = parse(rest, { value: ['bin-dir'], bool: ['no-link', 'no-model'] });
+      const { args, flags } = parse(rest, OWN_OPTIONS.setup);
+      if (args.length > 0) throw new UsageError(`setup takes no arguments, not ${args.length} ("${args.join(' ')}" is left over) — usage: ${USAGE.setup}`);
+      // Said before the home is made: a link dropped in a folder that is not there is a setup half done.
+      if (flags['bin-dir'] !== undefined && !(existsSync(flags['bin-dir']) && statSync(flags['bin-dir']).isDirectory())) throw new UsageError(`--bin-dir ${flags['bin-dir']} is not a folder that is there`);
       const lines = await setup({ binDir: flags['bin-dir'], link: !flags['no-link'], noModel: !!flags['no-model'] });
       process.stdout.write(`${lines.join('\n')}\n`);
       return 0;
     }
     if (command === 'uninstall') {
-      const { args, flags } = parse(rest, { value: [], bool: ['yes', 'discard-memory'] });
+      const { args, flags } = parse(rest, OWN_OPTIONS.uninstall);
       if (args.length > 0) throw new UsageError(`uninstall takes no arguments, not "${args.join(' ')}" — usage: ${USAGE.uninstall}`);
       if (fromTool()) throw new Refusal("removing sumo is the user's to do: they run sumo uninstall themselves");
       // Looked at first — what would go, and a home that must never be removed — and only then asked.
@@ -1039,13 +1469,17 @@ export async function main(argv) {
     }
     if (command === 'hook') {
       // No usage errors, no exit codes, no stderr: an event that complains breaks the session it serves.
-      process.stdout.write(runHook(rest[0], process.stdin.isTTY ? '' : readFileSync(0, 'utf8')));
+      process.stdout.write(runHook(rest[0], process.stdin.isTTY ? '' : readStdin()));
       return 0;
     }
     if (command === 'chat') {
-      const { args: given, flags } = parse(rest, { value: ['model', 'effort'], bool: ['resume'] });
+      const { args: given, flags } = parse(rest, OWN_OPTIONS.chat);
       // `--resume` alone is the newest saved session; with an id, or the start of one, that session.
       const resume = flags.resume ? (given[0] ?? 'last') : null;
+      // Words the chat would never read are refused before it opens: what to say is typed into it.
+      if (given.length > (flags.resume ? 1 : 0)) {
+        throw new UsageError(`chat ${flags.resume ? '--resume takes one id' : 'takes no arguments'}, not ${given.length} ("${given.slice(flags.resume ? 1 : 0).join(' ')}" is left over) — usage: ${USAGE.chat}`);
+      }
       // Said once, before the screen: past here every turn would fail the same way.
       // A full API id is taken too (claude-opus-5-5), as the chat itself takes one.
       if (flags.model !== undefined && flags.model !== 'auto') {
@@ -1071,11 +1505,12 @@ export async function main(argv) {
       }
     }
     if (command === 'doctor') {
-      const { flags } = parse(rest, { value: [], bool: ['fix', 'report'] });
+      const { args, flags } = parse(rest, OWN_OPTIONS.doctor);
+      if (args.length > 0) throw new UsageError(`doctor takes no arguments, not ${args.length} ("${args.join(' ')}" is left over) — usage: ${USAGE.doctor}`);
       return await runDoctor(flags);
     }
     if (command === 'config') {
-      const { args, flags } = parse(rest, { value: [], bool: ['json'] });
+      const { args, flags } = parse(rest, OWN_OPTIONS.config);
       if (args[1] !== undefined) {
         if (fromTool()) throw new Refusal(OWNER_ONLY);
         // A name that is not a setting, or no longer one, is said as that first: what it became, or the one meant.
@@ -1093,6 +1528,13 @@ export async function main(argv) {
       return 0;
     }
 
+    if (command === 'completion') {
+      if (rest.length === 0) throw new UsageError(`usage: ${USAGE.completion}`);
+      if (rest.length !== 1 || rest[0] !== 'zsh') throw new UsageError('completion is written for zsh, the shell macOS ships — sumo completion zsh');
+      process.stdout.write(zshCompletion());
+      return 0;
+    }
+
     // Own keys only: `sumo constructor` is not a command just because every object has one.
     const spec = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : null;
     if (!spec) {
@@ -1105,7 +1547,29 @@ export async function main(argv) {
       const takes = spec.max === 0 ? 'no arguments' : spec.max === 1 ? 'one argument' : `${spec.max} arguments`;
       throw new UsageError(`${command} takes ${takes}, not ${parsed.args.length} ("${parsed.args.slice(spec.max).join(' ')}" is left over) — usage: ${USAGE[command]}`);
     }
+    const [sub, ...words] = parsed.args;
+    if (SUBCOMMANDS[command]?.includes(sub)) {
+      const most = SUB_WORDS[command]?.[sub] ?? 1;
+      if (words.length > most) throw new UsageError(`${command} ${sub} takes ${most === 0 ? 'no arguments' : most === 1 ? 'one argument' : `${most} arguments`}, not ${words.length} ("${words.slice(most).join(' ')}" is left over) — see: sumo help ${command}`);
+    }
+    if (SUB_FLAGS[command] && (sub === undefined || SUBCOMMANDS[command].includes(sub))) {
+      // A flag of a command that moved to the settings page says where it went, unless the retired command itself is what was typed.
+      const moved = Object.keys(parsed.flags).find((flag) => spec.gone?.includes(flag));
+      if (moved) throw new UsageError(`--${moved} went with sumo mcp add, which moved to the settings page — sumo config`);
+      const wrong = Object.keys(parsed.flags).find((flag) => !SUB_FLAGS[command][sub ?? '']?.includes(flag));
+      if (wrong) throw new UsageError(`--${wrong} goes with ${goesWith(command, wrong)} — not with sumo ${command}${sub ? ` ${sub}` : ''}`);
+    }
+    // No row has an id past what a number holds whole, and read as a number it would be said back as another (m1e+21).
+    // — given as a word or to an option (`--supersedes`, `--reviews`). A letter that is another kind's is the command's to refuse.
+    const ids = [...(ID_WORDS[command] ?? []).map((at) => parsed.args[at]), ...(ID_FLAGS[command] ?? []).map((flag) => parsed.flags[flag])];
+    for (const word of ids) {
+      const [, letter, digits] = /^([mtrj]?)(\d{16,})$/.exec(word ?? '') ?? [];
+      const kind = letter || (command === 'job' ? 'j' : 'm');
+      if (digits && (kind === 'j') === (command === 'job') && !Number.isSafeInteger(Number(digits))) throw new Error(`no ${ID_KINDS[kind]} ${kind}${digits}`);
+    }
     if (JOB_NEVER.includes(command) && fromJob()) throw new Refusal(jobWrites());
+    // What a file of operations files, it files as the user's or as observed, unasked: from the model's shell that is a way round the hold on sumo add.
+    if (command === 'apply' && fromTool()) throw new Refusal("applying a file of operations is the user's to do: they run sumo apply themselves. To remember something for the user: sumo add, with their sentence as they typed it");
     if (OWNER_COMMANDS.has(command) && fromTool() && OWNER_COMMANDS.get(command)(parsed.args)) throw new Refusal(OWNER_ONLY);
     // Putting a copy back is done without opening the database: it may be the one that cannot be opened.
     if (command === 'backup' && parsed.args[0] === 'restore') {
@@ -1117,7 +1581,7 @@ export async function main(argv) {
       process.stdout.write(`${restoreLines(copy, live).join('\n')}\n`);
       return 0;
     }
-    if (command === 'backup' && parsed.args.length > 0) throw new UsageError(`usage: ${USAGE.backup}`);
+    if ((command === 'backup' || command === 'route') && sub !== undefined && !SUBCOMMANDS[command].includes(sub)) throw noSuch(command, sub);
     const db = openDb();
     try {
       // Evidence that Claude Code is in use, for the heartbeat: a command run from it (this is never the hook's path).
@@ -1135,7 +1599,9 @@ export async function main(argv) {
     }
   } catch (cause) {
     // A database SQLite cannot read is said with the way back: the newest copy, and the command that restores it.
-    process.stderr.write(`sumo: ${cause.message}${damaged(cause) ? ` — ${restoreHint()}` : ''}\n`);
+    // A usage is folded to the terminal as `--help` folds it, alone or after what was wrong; any other message is one sentence, said on one line.
+    const said = cause instanceof UsageError && /usage: | goes with |^--from-file /.test(cause.message) ? wrapped(`sumo: ${cause.message}`) : `sumo: ${cause.message}`;
+    process.stderr.write(`${said}${damaged(cause) ? ` — ${restoreHint()}` : ''}\n`);
     // 2: the command line was wrong · 1: understood and not done, or it failed · 4: an Anthropic credential is needed.
     return cause instanceof UsageError ? cause.exit : 1;
   }

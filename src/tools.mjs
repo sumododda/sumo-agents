@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { accessSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { CREDENTIAL_NAMES } from './auth.mjs';
-import { guardCommand, guardPath } from './guard.mjs';
-import { SELF } from './paths.mjs';
+import { COMMAND_MAX, guardAsk, guardCommand, guardPath, judgedText } from './guard.mjs';
+import { paths, SELF } from './paths.mjs';
 import { readPlainFile } from './scan.mjs';
 import { redact } from './redact.mjs';
-import { blockedWrite, guardedPlaces, guardedWhy, ownGit, readOnlyPatterns, readOnlyPlaces, sandboxWrap, unsandboxable, writablePlaces } from './sandbox.mjs';
+import { blockedWrite, closedPlaces, gitMistrust, guardedPlaces, guardedWhy, HOME_KEPT, openedPatterns, openedWhy, ownGit, pinOpened, readOnlyPatterns, readOnlyPlaces, sandboxWrap, unsandboxable, writablePlaces } from './sandbox.mjs';
 
 /**
  * The two tools a job gets, and the policy every call passes through before it
@@ -39,6 +39,8 @@ export const DELEGATE_TOOL = {
       reviews: { type: 'integer', description: 'reviewer only: the worker job whose change to judge; without it, the uncommitted change' },
       tests_may_change: { type: 'boolean', description: 'worker only: existing tests may be edited' },
       attempts: { type: 'integer', description: 'worker only, for a hard task: 2 or 3 attempts in worktrees of their own, the best verified one kept; costs that many times as much' },
+      model: { type: 'string', description: 'only when the user named a model for this job, as `sumo models` lists it (haiku, sonnet, opus…); unsaid, the router picks' },
+      effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'with `model` only: the effort the user named' },
       job: { type: 'integer', description: 'continue this open job; nothing else is given' },
     },
   },
@@ -166,7 +168,7 @@ const NO_PROMPTS = { GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_PAGER: 'c
 const sshCommands = new Map();
 function hasSshCommand(cwd, env) {
   if (!sshCommands.has(cwd)) {
-    const asked = spawnSync('git', ownGit(['config', '--get', 'core.sshCommand']), { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PARSE_TIMEOUT_MS });
+    const asked = gitMistrust(cwd) ? { status: 1, stdout: '' } : spawnSync('git', ownGit(['config', '--get', 'core.sshCommand']), { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PARSE_TIMEOUT_MS });
     sshCommands.set(cwd, asked.status === 0 && asked.stdout.trim() !== '');
   }
   return sshCommands.get(cwd);
@@ -438,10 +440,19 @@ function jailOf(ctx) {
     return { wrap: null, writable: [], readOnly: [], note };
   }
   // Every root can be read; only the project (the first) is written, as the editor writes it — a job's own folder holds what judges it.
+  // What the user opened, pinned to what it was then: a place that has since become a link, or lies below one, is closed here.
+  const before = [...(ctx.opened ?? [])];
+  const fixed = pinOpened(ctx.opened ?? []);
+  const closed = before.filter((place) => ctx.opened instanceof Set && !ctx.opened.has(place));
   const writable = writablePlaces(ctx.roots.slice(0, 1), { opened: ctx.opened ?? [] });
+  // A place the shell could write that is no longer the folder it was — the project, a cache, the temporary folder — is closed too.
+  const gone = closedPlaces();
+  const note =
+    (closed.length > 0 ? `\n(${closed.join(', ')} ${closed.length === 1 ? 'is' : 'are'} no longer what the user opened for this session — replaced by a link, or below one — and closed again: a write there is asked about afresh)` : '') +
+    (gone.length > 0 ? `\n(${gone.join(', ')} is no longer the folder it was when this session began — replaced by a link, or below one — and is closed: nothing is written there for the rest of the session. Tell the user)` : '');
   const readOnly = [...new Set([...readOnlyPlaces(ctx.roots), ...guardedPlaces(ctx.roots)])];
   const offline = ctx.network === false;
-  return { wrap: sandboxWrap(writable, { readOnly, patterns: readOnlyPatterns(ctx.roots), network: !offline }), writable, readOnly, offline, note: '' };
+  return { wrap: sandboxWrap(writable, { readOnly, patterns: [...readOnlyPatterns(ctx.roots), ...openedPatterns(ctx.opened ?? [])], network: !offline, fixed, rooted: writable.filter((place) => !fixed.includes(place)) }), writable, readOnly, offline, note };
 }
 
 /** What a job's own tools run the project's checks under: the sandbox its shell is in, or nothing where the shell has none. */
@@ -554,7 +565,7 @@ async function runInBackground(command, ctx, { env, jail }) {
  * what only the user does (settings, MCP servers, models), and a job's shell what only the chat does. Never routed:
  * what installs or starts things — setup, a job's run, a hook, the chat.
  */
-const SUMO_ROUTED = new Set(['search', 'add', 'learn', 'show', 'history', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'prime', 'memory', 'project', 'cost', 'config', 'mcp', 'models', 'export', 'doctor', 'job', 'help', 'version', '--version', '-v', '--help', '-h']);
+const SUMO_ROUTED = new Set(['search', 'add', 'learn', 'show', 'history', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'prime', 'memory', 'project', 'cost', 'config', 'mcp', 'models', 'route', 'export', 'doctor', 'job', 'help', 'version', '--version', '-v', '--help', '-h']);
 /** Of a job's commands, only those that read: verify and finish run the project's checks, which belong in the sandbox. */
 const ROUTED_JOB = new Set(['show', 'list', 'stats']);
 
@@ -591,11 +602,25 @@ function shellWords(text) {
 
 const quoted = (w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`);
 
+/**
+ * A command whose first line ends by opening a here-document with a quoted delimiter, and whose last line is that
+ * delimiter: `[whole, head, quote, delimiter, body]`, or null. Found by where the lines are, not by a pattern that
+ * looks for `<<` from every space of a long line.
+ */
+function hereDocument(text) {
+  const first = text.indexOf('\n');
+  const at = first === -1 ? -1 : text.lastIndexOf('<<', first);
+  const opened = at === -1 ? null : /^<<-?\s*(['"])([A-Za-z_]\w*)\1[ \t]*$/.exec(text.slice(at, first));
+  const last = text.lastIndexOf('\n');
+  if (!opened || last <= first || text.slice(last + 1).trimEnd() !== opened[2]) return null;
+  return [text, text.slice(0, at).trimEnd(), opened[1], opened[2], text.slice(first + 1, last)];
+}
+
 /** A plain `sumo …` command, spelled to run this very sumo by its path; null for any other command. */
-function sumoCall(command) {
+function sumoCall(command, { stdin = true } = {}) {
   // `sumo learn` reads its steps on stdin, written as a here-document: taken as it is when its delimiter is quoted (nothing
   // in it expands) and no line inside it ends it early — bash would run what came after that line, outside the sandbox.
-  const heredoc = /^([^\n]*?)\s*<<-?\s*(['"])([A-Za-z_]\w*)\2[ \t]*\n([\s\S]*)\n\3[ \t]*$/.exec(String(command).trim());
+  const heredoc = stdin ? hereDocument(String(command).trim()) : null;
   const words = shellWords(heredoc ? heredoc[1] : command);
   if (!words || words[0] !== 'sumo' || !SUMO_ROUTED.has(words[1] ?? 'help')) return null;
   if (words[1] === 'job' && !ROUTED_JOB.has(words[2])) return null;
@@ -605,6 +630,79 @@ function sumoCall(command) {
   if (words[1] !== 'learn' || body.split('\n').some((line) => line.replace(/^\t+/, '').replace(/\r$/, '') === end)) return null;
   return `${call} <<'${end}'\n${body}\n${end}`;
 }
+
+/** A command line split where `&&` or `;` joins its parts, outside any quote: the parts and the joiners between them; null when a quote is left open. */
+function sequenced(command) {
+  const parts = [''];
+  const joins = [];
+  let quote = null;
+  const text = String(command);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === ';' || (c === '&' && text[i + 1] === '&')) {
+      joins.push(c === ';' ? ';' : '&&');
+      parts.push('');
+      if (c === '&') i++;
+      continue;
+    }
+    parts[parts.length - 1] += c;
+  }
+  return quote ? null : { parts, joins };
+}
+
+/**
+ * The whole line as sumo itself would run it, when it is sumo commands alone: one, or several joined by `&&` or `;`,
+ * each plain words, with a `2>&1` after one dropped (both streams are read anyway). Null for anything else. A chain is
+ * what a model writes — `sumo add … && sumo search …` — and inside the sandbox every part of it failed on a database
+ * it could not write ("attempt to write a readonly database": the owner's chats, Nov 20 and 25 2026, a fact lost). One
+ * command with `2>&1` after it or a `;` at its end is the same command, and was refused as if it were among others.
+ */
+function sumoLine(command) {
+  const whole = sumoCall(command);
+  if (whole) return whole;
+  const split = sequenced(command);
+  if (!split) return null;
+  // A `;` that ends the line joins nothing.
+  if (split.parts.length > 1 && split.joins.at(-1) === ';' && !split.parts.at(-1).trim()) [split.parts, split.joins].forEach((list) => list.pop());
+  // Each part plain words — a text in quotes may run over several lines — and none with a here-document: among several
+  // commands, where one ends is not left to the shell.
+  const calls = split.parts.map((part) => sumoCall(part.replace(/\s2>&1\s*$/, ' '), { stdin: false }));
+  if (calls.some((call) => !call)) return null;
+  return calls.map((call, i) => (i === 0 ? call : `${split.joins[i - 1]} ${call}`)).join(' ');
+}
+
+/**
+ * A sumo command that would run as sumo itself, standing in a line that is more than sumo commands — piped, after a
+ * `cd`, with something the shell expands. The line would run in the sandbox, where sumo cannot write its memory: it
+ * is not run, and the model is told how to spell it. What is inside quotes is another command's words, not a command.
+ */
+function sumoAmongOthers(command) {
+  // Past what is judged at all, nothing is looked for: the guard has put it to the user.
+  if (String(command).length > COMMAND_MAX) return false;
+  // Not commands: the lines of a here-document, unless a shell is handed them (`judgedText`, which finds where one ends by
+  // reading lines); what is in quotes; a comment. Lines of nothing are one line: a pattern that looks past them from each
+  // of fifty thousand took seconds.
+  const bare = judgedText(command)
+    .replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
+    .replace(/(^|\s)#[^\n]*/g, '$1')
+    .split('\n')
+    .map((line) => line.trim().replace(/[ \t]+/g, ' '))
+    .filter(Boolean)
+    .join('\n');
+  // Given a home of its own on the line (`SUMO_AGENTS_HOME=$(mktemp -d) sumo …`, the way sumo's own code is tried out), it is
+  // not this memory it reads and writes: it runs in the sandbox as any command does — never as sumo, which `sumoLine` decides.
+  if (/(?:^|[\s;&|(])SUMO_AGENTS_HOME=/.test(bare)) return false;
+  // `then`, `do` and `else` open a command only where a command could stand, not as a word of another's; a `)` closes a
+  // substitution or a subshell and opens nothing.
+  for (const [, sub, next] of bare.matchAll(/(?:^|[;&|({}\n])\s*(?:(?:then|do|else)\s+)?sumo[ \t]+([\w-]+)(?:[ \t]+([\w-]+))?/g)) {
+    if (SUMO_ROUTED.has(sub) && (sub !== 'job' || ROUTED_JOB.has(next))) return true;
+  }
+  return false;
+}
+const SUMO_ALONE = "not run: a sumo command reads and writes sumo's memory, which the sandbox keeps the shell from, so it runs only on a line of its own — plain words, or several sumo commands joined by && or ;. No pipe, redirect, cd, $, backtick, ~, ?, !, # or * on that line: put the text in single quotes, give a path whole, and leave out head/tail/grep (the output is short). Run it again that way.";
 
 /** A limit as it is said: in minutes when it is whole minutes, else in seconds. */
 const span = (ms) => (ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} minute${ms === 60_000 ? '' : 's'}` : `${ms / 1000} second${ms === 1000 ? '' : 's'}`);
@@ -618,17 +716,17 @@ export async function runBash({ command, restart }, ctx, { signal = null, timeou
   // The tool is specified as one session the model may restart; here every call is its own shell, so there is nothing to restart.
   if (restart) return result('Bash session restarted: every command already runs in a fresh shell, in the project directory');
   if (typeof command !== 'string' || !command.trim()) return result('bash needs a command', true);
-  const refused = guardCommand(command, { cwd: ctx.cwd });
-  if (refused) return result(refused, true);
+  const refused = ctx.allowed === command ? null : guardCommand(command, { cwd: ctx.cwd });
+  if (refused) return guarded(command, refused, ctx, { signal, timeoutMs, idleMs, onOutput });
   const env = unprompted(ctx.env ?? childEnv(), ctx.cwd);
   let jail = jailOf(ctx);
   // sumo's own files are read-only to the sandbox: a plain sumo command runs as sumo itself, outside it, where the CLI's own
   // rules decide what the model may change — never the settings, the MCP servers or the models.
-  const asSumo = jail.wrap ? sumoCall(command) : null;
+  const asSumo = jail.wrap ? sumoLine(command) : null;
   if (asSumo) {
     command = asSumo;
     jail = { ...jail, wrap: null, note: '' };
-  }
+  } else if (jail.wrap && sumoAmongOthers(command)) return result(SUMO_ALONE, true);
   const behind = backgrounded(command);
   if (behind !== null) return runInBackground(behind, ctx, { env, jail });
   // The commands that run the project's checks give each check its own limit; one limit over all of them would cut a verdict off half-way.
@@ -653,8 +751,145 @@ export async function runBash({ command, restart }, ctx, { signal = null, timeou
   const tidied = shownOf(output, run.omitted);
   const kept = ctx.spill && (tidied.capped || tidied.cut > 0) ? spill(ctx.spill, output, run.omitted) : null;
   const shown = tidied.show(kept) + tail;
-  if (jail.wrap && run.stopped === null && run.status !== 0 && blockedWrite(output)) return blocked(command, shown, ctx, jail, { signal, timeoutMs, idleMs, onOutput });
+  // A refusal is the sandbox's when the command failed on one — or when it ended well only because a pipe, a `;` or an
+  // `|| true` hid the failure, and what was refused is a path the sandbox does keep from the shell.
+  if (jail.wrap && run.stopped === null && blockedWrite(output) && (run.status !== 0 || deniedPlace(output, command, ctx, jail))) return blocked(command, shown, ctx, jail, { signal, timeoutMs, idleMs, onOutput });
+  const held = asSumo ? await heldForUser(shown, ctx, env, signal) : null;
+  if (held) return result(shown + held.said, held.failed);
   return result(shown + changedBy(ctx) + jail.note, failed);
+}
+
+/**
+ * A command the guard holds back because it destroys something — a tree, uncommitted work, a branch, a table — put to
+ * whoever is there as what it is: the command, why it was held, yes or no for this one run. It then runs as any command
+ * does, in the sandbox. With nobody there it is refused, as before, with how the user runs it themselves; and what would
+ * show a secret to the model is refused whoever is there.
+ */
+async function guarded(command, refused, ctx, options) {
+  const why = ctx.approve ? guardAsk(command, { cwd: ctx.cwd }) : null;
+  if (!why) return result(refused, true);
+  const { signal } = options;
+  const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve('no'), { once: true }));
+  const answer = signal?.aborted ? 'no' : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'a command that destroys', input: { command }, danger: why, signal }), stopped]);
+  if (answer !== 'once') {
+    return { ...result(`Not run: ${why}. The user was asked and declined: do not run it again; carry on another way, or ask the user${saidWhy(answer)}`, true), shown: declinedShown(`${why} — not run`, answer) };
+  }
+  const again = await runBash({ command }, { ...ctx, allowed: command }, options);
+  return { ...again, content: `(held back: ${why}; the user allowed this one run)\n${again.content}` };
+}
+
+/** The line `sumo add` and `sumo learn` end on when what was saved is held for the user, and the two refusals `sumo confirm` gives the model's shell. */
+const HELD_LINE = /^held as unconfirmed: .* sumo confirm m(\d+), or sumo reject m\1$/m;
+const CONFIRM_REFUSED = /\bm(\d+) (?:is a guess, and the user has not said yes to it|came from a conversation that read the web or an MCP server: only the user confirms it)/;
+
+/**
+ * A memory held for the user, asked about on the screen at the moment it is held: the memory whole, as the database
+ * holds it, to keep or not. A yes is the user's own confirmation, made as theirs; a no rejects it. Before this the model
+ * was told to have the user type `sumo confirm m12` in a terminal, and said so ("it asks me to manually run commands
+ * to approve": the owner, Nov 29 2026). Null where nobody can be asked, in a job, or when nothing is held: the command's
+ * own words stand. A turn stopped at the question leaves the memory held.
+ */
+async function heldForUser(shown, ctx, env, signal) {
+  if (!ctx.approve || env.SUMO_JOB) return null;
+  const id = (HELD_LINE.exec(shown) ?? CONFIRM_REFUSED.exec(shown))?.[1];
+  // As the user: without the marks of the model's shell, since the answer is theirs.
+  const own = Object.fromEntries(Object.entries(env).filter(([name]) => name !== 'SUMO_TOOL' && name !== 'SUMO_JOB'));
+  const sumo = (...words) => runCommand([...SELF, ...words].map(quoted).join(' '), { cwd: ctx.cwd, env: own, timeoutMs: 30_000 });
+  if (!id) return retiredForUser(shown, ctx, sumo, signal);
+  let memory;
+  let waitsToReplace;
+  try {
+    ({ memory, waitsToReplace } = JSON.parse((await sumo('show', `m${id}`, '--json')).stdout));
+  } catch {
+    return null;
+  }
+  if (memory?.state !== 'unconfirmed') return null;
+  if (waitsToReplace) return replacesForUser(id, memory, waitsToReplace, ctx, sumo, signal);
+  const from = memory.held_for === 'outside' ? 'filed from a conversation that read the web or an MCP server' : 'the model saved it; nothing you typed says it';
+  const text = [memory.title, memory.body].filter(Boolean).join('\n');
+  const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
+  const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'memory', tool: 'keep', input: {}, memory: { id: Number(id), type: memory.type, text, from }, signal }), stopped]);
+  if (answer === null || signal?.aborted) return null;
+  const done = await sumo(answer === 'once' ? 'confirm' : 'reject', `m${id}`);
+  if (done.status !== 0) return { said: `\n(the user was asked on the screen and said ${answer === 'once' ? 'yes' : 'no'}, but it could not be recorded: ${done.output.trim().slice(0, 300)})`, failed: true };
+  return answer === 'once'
+    ? { said: `\n(the user was asked on the screen and said yes: m${id} is confirmed — nothing more to do)`, failed: false }
+    : { said: `\n(the user was asked on the screen and said no: m${id} is rejected — do not save it again)${saidWhy(answer)}`, failed: false };
+}
+
+/**
+ * A held memory that waits to take the place of another once the user says yes (`sumo add … --supersedes m7` from the
+ * model's shell): asked about as that — the memory that would be replaced and what would replace it, both, in the shape
+ * the screen draws for "Replace this memory?". Shown only the new text, a yes retired a memory of the user's own that
+ * they never saw (an independent review, Nov 29 2026: "never push to main without asking me first", gone on one y for
+ * "the user likes short answers"). One yes is for exactly what is shown; a no rejects the guess, and what it would have
+ * replaced stays as it was.
+ */
+async function replacesForUser(id, held, replaced, ctx, sumo, signal) {
+  let old;
+  try {
+    ({ memory: old } = JSON.parse((await sumo('show', `m${replaced}`, '--json')).stdout));
+  } catch {
+    return null;
+  }
+  if (old?.state !== 'active') return null;
+  const textOf = (m) => [m.title, m.body].filter(Boolean).join('\n');
+  const memory = { id: Number(replaced), type: old.type, text: textOf(old) };
+  const by = { id: Number(id), type: held.type, text: textOf(held) };
+  const command = `sumo confirm m${id}`;
+  const danger = `it keeps a guess of the model's in the place of a memory of your own — m${memory.id} · ${memory.type}: "${memory.text}" — replaced by m${by.id}: "${by.text}"`;
+  const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
+  const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'a guess that replaces a memory of yours', input: { command }, danger, retires: { command, memory, by }, signal }), stopped]);
+  if (answer === null || signal?.aborted) return null;
+  const done = await sumo(answer === 'once' ? 'confirm' : 'reject', `m${id}`);
+  if (done.status !== 0) return { said: `\n(the user was asked on the screen and said ${answer === 'once' ? 'yes' : 'no'}, but it could not be recorded: ${done.output.trim().slice(0, 300)})`, failed: true };
+  return answer === 'once'
+    ? { said: `\n(the user was asked on the screen and said yes: m${id} is confirmed and replaces m${replaced})`, failed: false }
+    : { said: `\n(the user was asked on the screen and said no: m${id} is rejected and m${replaced} stays as it was — do not save it again)${saidWhy(answer)}`, failed: false };
+}
+
+/** The line `sumo forget`, `sumo supersede` and `sumo add --supersedes` end on, from the model's shell, when what would be retired is the user's own memory. */
+const RETIRE_LINE = /held for the user to approve: sumo (forget m(\d+)|supersede m(\d+) m(\d+)|gate m(\d+) (.+))$/m;
+
+/**
+ * A memory of the user's own that the model's shell asked to let go, or to put another in the place of: put to them
+ * on the screen as the command it is, with the memory as the database holds it and what would happen to it. A yes runs
+ * the command as theirs; a no leaves everything as it was, and the model is told. Null where nobody can be asked: the
+ * command's own words stand, and they name what the user would run.
+ */
+async function retiredForUser(shown, ctx, sumo, signal) {
+  const held = RETIRE_LINE.exec(shown);
+  if (!held) return null;
+  const [, words, forgotten, replaced, by, gated, pattern] = held;
+  // A workflow's gate, read with it: what it holds back now is shown beside what it would.
+  const gates = new Map();
+  const read = async (id) => {
+    try {
+      const { memory } = JSON.parse((await sumo('show', `m${id}`, '--json')).stdout);
+      if (memory?.state === 'active') gates.set(Number(id), memory);
+      return memory?.state === 'active' ? { id: Number(id), type: memory.type, text: [memory.title, memory.body].filter(Boolean).join('\n') } : null;
+    } catch {
+      return null;
+    }
+  };
+  const memory = await read(forgotten ?? replaced ?? gated);
+  const other = by ? await read(by) : null;
+  if (!memory || (by && !other)) return null;
+  const command = `sumo ${words}`;
+  const danger = gated
+    ? `it changes what a workflow of your own holds back — m${memory.id} · workflow "${gates.get(memory.id).title}", which gates: ${gates.get(memory.id).gate ?? 'nothing'} — to: ${pattern === 'off' ? 'no gate' : pattern}`
+    : by
+    ? `it puts another memory in the place of one of your own — m${memory.id} · ${memory.type}: "${memory.text}" — replaced by m${other.id}: "${other.text}"`
+    : `it lets go of a memory of your own — m${memory.id} · ${memory.type}: "${memory.text}"`;
+  const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
+  const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'a command that retires a memory of yours', input: { command }, danger, retires: { command, memory, by: other }, signal }), stopped]);
+  if (answer === null || signal?.aborted) return null;
+  if (answer !== 'once') return { said: `\n(the user was asked on the screen and said no: nothing was changed — do not try it again)${saidWhy(answer)}`, failed: false };
+  // A gate's pattern is one word of the command, spaces and all.
+  const done = gated ? await sumo('gate', `m${gated}`, pattern) : await sumo(...words.split(' '));
+  return done.status === 0
+    ? { said: `\n(the user was asked on the screen and said yes: ${done.output.trim().slice(0, 300)})`, failed: false }
+    : { said: `\n(the user was asked on the screen and said yes, but it could not be done: ${done.output.trim().slice(0, 300)})`, failed: true };
 }
 
 /** The most files a command is said to have changed by name. */
@@ -686,15 +921,183 @@ function changedBy(ctx) {
   return `\n(this command changed files you had viewed: ${named.join(', ')}${more > 0 ? ` and ${more} more` : ''} — view one again before editing it)`;
 }
 
+/** Whether a directory may be opened for the session: never the home, what is above it, or the top of the disk — the shell would write all of it. */
+function mayOpen(dir) {
+  const home = landsAt(homedir()) ?? homedir();
+  return !(dir === home || `${home}${sep}`.startsWith(`${dir}${sep}`) || dirname(dir) === dir);
+}
+
+/**
+ * Where the sandbox refused a write, read from what the command printed (`mkdir: /Users/x/new: Operation not
+ * permitted`, `EPERM: operation not permitted, open '/x/y'`): the first path named on a refusing line that lands
+ * outside every place the shell may write — and that the command itself names. What a command prints is anyone's
+ * words: a file it shows, a page it fetched. Only a path the command was given can be what it was refused, so a line
+ * that merely reads like a refusal offers nothing and asks nothing. Null when no such path can be read.
+ */
+export function deniedPlace(output, command, ctx, jail) {
+  const inside = (path) => jail.writable.some((place) => path === place || path.startsWith(`${place}${sep}`));
+  const home = homedir();
+  // Read as far as a refusal goes and no further: a sandbox's refusal is a line or two at most, and a file shown or a
+  // page fetched can be megabytes of lines that read like one. So: the first few refusing lines, each once, a few names
+  // of each, and the disk asked about a handful of candidates in all (a thousand such lines took twelve seconds).
+  const words = saidWords(command).slice(0, REFUSAL_WORDS_MAX);
+  const text = String(output);
+  const read = new Set();
+  let asked = 0;
+  for (let from = 0; from <= text.length && read.size < REFUSING_LINES_MAX; ) {
+    const end = text.indexOf('\n', from);
+    const line = text.slice(from, end === -1 ? text.length : end);
+    from = end === -1 ? text.length + 1 : end + 1;
+    if (line.length > REFUSAL_LINE_MAX || read.has(line) || !/operation not permitted|read-only file system/i.test(line)) continue;
+    read.add(line);
+    for (const name of refusedNames(line)) {
+      const full = resolve(ctx.cwd, name.startsWith('~/') ? join(home, name.slice(2)) : name);
+      if (asked >= REFUSAL_STATS_MAX) return null;
+      if (!namedBy(words, name, full, home) && (asked++, !toBeMade(words, full, home, ctx.cwd))) continue;
+      asked++;
+      const lands = landsAt(full);
+      if (lands && !inside(lands)) return lands;
+    }
+  }
+  return null;
+}
+/** How many lines that read like a refusal are read for a path, how many names of each, how many of the command's words they are held against, and how often the disk is asked. */
+const REFUSING_LINES_MAX = 20;
+const REFUSED_NAMES_MAX = 8;
+const REFUSAL_WORDS_MAX = 256;
+const REFUSAL_STATS_MAX = 24;
+/** The longest a path is, and how far up one is looked along for a folder the command named. */
+const PATH_MAX = 1024;
+const NAMED_ABOVE_MAX = 48;
+
+/**
+ * The paths a refusing line may be naming, the longest first. A path can hold spaces (`touch: /Users/x/Projects Old/a:
+ * Operation not permitted`), so beside each run of characters that reads as a path stands everything from where one
+ * could begin up to the refusal's own words, or to the quote that closes it: cut at its first space, `Projects Old` was
+ * read as `Projects` — another folder, and the one that was offered.
+ */
+const REFUSAL_LINE_MAX = 2048;
+function refusedNames(line) {
+  // A line longer than any path names none: read for one, a hundred thousand `=` took eight seconds.
+  if (line.length > REFUSAL_LINE_MAX) return [];
+  const names = [...line.matchAll(/(?:^|[\s:'"`(=])((?:~\/|\.{0,2}\/)[^\s:'"`)]+|[^\s:'"`()=]+(?=: (?:Operation not permitted|Read-only file system)))/gi)].map((m) => m[1]);
+  const said = /: (?:operation not permitted|read-only file system)/i.exec(line);
+  const before = said ? line.slice(0, said.index) : '';
+  // Where a path with spaces in it could begin: the first few such places — the longest readings — and no more.
+  let starts = 0;
+  for (const m of before.matchAll(/(?:^|[\s:])(?=(?:~\/|\.{0,2}\/))/g)) {
+    names.push(before.slice(m.index + m[0].length));
+    if (++starts >= REFUSED_NAMES_MAX) break;
+  }
+  for (const m of line.matchAll(/'((?:~\/|\.{0,2}\/)[^']+)'|"((?:~\/|\.{0,2}\/)[^"]+)"/g)) names.push(m[1] ?? m[2]);
+  return [...new Set(names)].filter((name) => name.length <= PATH_MAX).sort((a, b) => b.length - a.length).slice(0, REFUSED_NAMES_MAX);
+}
+
+/**
+ * A command's words as the shell would hand them on — quotes taken off, an escaped space kept in its word — without
+ * expanding anything: `"$HOME/My Stuff"` is the one word `$HOME/My Stuff`. A space inside a word is part of a name there,
+ * not where a name ends.
+ */
+function saidWords(command) {
+  const words = [];
+  let word = null;
+  let quote = null;
+  const text = String(command);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (c === '\\' && quote === '"' && i + 1 < text.length) word += text[++i];
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      word ??= '';
+    } else if (c === '\\' && i + 1 < text.length) word = (word ?? '') + text[++i];
+    else if (/[\s;|&()<>]/.test(c)) {
+      if (word !== null) words.push(word);
+      word = null;
+    } else word = (word ?? '') + c;
+  }
+  if (word !== null) words.push(word);
+  return words;
+}
+
+/** Whether a word names a path: the path whole, where a name begins and ends — `--out=/x/y` and `/x/y/` and `/x/y/*` name `/x/y`; `/x/yz`, `/x/y z` and `/x/y/z` do not. */
+function wordNames(word, way) {
+  for (let at = word.indexOf(way); at !== -1; at = word.indexOf(way, at + 1)) {
+    const [before, after, next] = [word[at - 1] ?? '', word[at + way.length] ?? '', word[at + way.length + 1] ?? ''];
+    if (!/[\w.~$/{}-]/.test(before) && !/[\w. -]/.test(after) && (after !== '/' || !/[\w. ~-]/.test(next))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a command (its words) names a path: as it was printed, whole, or by a folder that holds it (`find ~/old -delete`
+ * is refused `~/old/keep.txt`) — spelled from the top of the disk, from `~` or from `$HOME`. Never by a path below it or
+ * one that only begins the same: `cat ~/Documents/notes/page.txt` names neither `~/Documents` nor `~/Doc`, and a line the
+ * page held that reads like a refusal of one of them had that folder offered for the session.
+ */
+function namedBy(words, printed, full, home) {
+  const names = (way) => words.some((word) => wordNames(word, way));
+  if (names(printed)) return true;
+  for (let path = full, up = 0; path !== dirname(path) && path !== home && up < NAMED_ABOVE_MAX; path = dirname(path), up++) {
+    const under = path.startsWith(`${home}${sep}`) ? path.slice(home.length) : null;
+    if ([path, under && `~${under}`, under && `$HOME${under}`, under && `\${HOME}${under}`].filter(Boolean).some(names)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a refused path is a folder the command asked to have made on the way to a path it names: not there, and above
+ * that path. `mkdir -p ~/newapp/src/lib` is refused at `~/newapp`, which the command never spells alone — and the folder
+ * was not offered. A folder that is there is not made by anything: named only by a path below it, it is the output's choice.
+ */
+function toBeMade(words, full, home, cwd) {
+  if (existsSync(full)) return false;
+  const spelled = (word) => resolve(cwd, word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, home));
+  return words.some((word) => /^(?:~\/|\$HOME\/|\$\{HOME\}\/|\.{0,2}\/)/.test(word) && spelled(word).startsWith(`${full}${sep}`));
+}
+
+
+/**
+ * The folder a refused write could be let into for the rest of the session, or null: the folder the path is, or is to
+ * be made in — a new folder directly under the home is offered as itself, never the home. Only below the user's home,
+ * and never: a dot-folder or the Library there (`~/.config`, `~/.local`), anything guarded (git's own, the shell's
+ * and the tools' files, a folder on the PATH), sumo's home or what holds it, or a folder that holds the project — an
+ * independent review (Nov 29 2026) had each of those offered on a line the model printed. Those are asked about each
+ * time, one run at a time. Inside what is opened, every repository's hooks and config and every guarded name stay
+ * read-only (`openedPatterns`).
+ */
+function folderToOpen(lands, ctx) {
+  if (!lands || !ctx.opened || guardedWhy(lands, { roots: ctx.roots })) return null;
+  // The highest part of the path that is not there yet: `mkdir -p a/b/c` is asking for `a`.
+  let made = lands;
+  while (!existsSync(made) && !existsSync(dirname(made))) made = dirname(made);
+  const dir = existsSync(made) ? (statSync(made).isDirectory() ? made : dirname(made)) : mayOpen(dirname(made)) ? dirname(made) : made;
+  if (!mayOpen(dir) || guardedWhy(dir, { roots: ctx.roots })) return null;
+  const home = landsAt(homedir()) ?? homedir();
+  if (!dir.startsWith(`${home}${sep}`) || HOME_KEPT.test(dir.slice(home.length + 1).split(sep)[0])) return null;
+  const within = (path, place) => path === place || path.startsWith(`${place}${sep}`);
+  const own = landsAt(paths().home) ?? paths().home;
+  if (within(dir, own) || within(own, dir)) return null;
+  // Inside the project already: what refused it is a rule on a name there (a repository's config, a hook), not the place.
+  // And never a folder that holds the project: opened, it would be the project's own guarded names that gave way.
+  const roots = ctx.roots.map((root) => landsAt(root) ?? root);
+  return roots.some((root) => within(dir, root) || within(root, dir)) ? null : dir;
+}
+
 /**
  * A command the sandbox kept from writing: what it printed, and where it may write. Somebody there (`ctx.approve`, the
  * question an MCP call off the allow list is put with) may let that exact command run once more, outside the sandbox —
- * the guard has passed it already. With nobody there, the model is told to report it.
+ * the guard has passed it already — or, where the refused path says which folder was wanted, open that folder for the
+ * rest of the session: the command then runs again inside the sandbox, which now lets it write there, and so does every
+ * command after it. One yes that let one command through and left the next to fail the same way was the owner's
+ * complaint (Nov 29 2026: "approval should allow"). With nobody there, the model is told to report it.
  */
 async function blocked(command, shown, ctx, jail, options) {
   const except = jail.readOnly.length > 0 ? `, except what is read later outside it — git's hooks and config, the shell's and the tools' own files: ${jail.readOnly.join(', ')}` : '';
   const offline = jail.offline ? ' — and nothing past this machine can be reached: the user turned the network off (shell.network)' : '';
-  const said = `${shown}\n(the sandbox blocked a write outside the project — only these can be written: ${jail.writable.join(', ')}${except}${offline})`;
+  const said = `${shown}\n(the sandbox blocked a write outside the project — only these can be written: ${jail.writable.join(', ')}${except}${offline})${jail.note}`;
   if (!ctx.approve) return result(`${said}\n(nobody is here to allow it outside the sandbox: report it, with the command, so the user can run it themselves)`, true);
   const { signal } = options;
   const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve('no'), { once: true }));
@@ -702,14 +1105,25 @@ async function blocked(command, shown, ctx, jail, options) {
   // With what the sandbox refused, so the question says why it is asked: the first line that names a refused write.
   const refusal = String(shown).split('\n').find((line) => /operation not permitted|read-only file system|permission denied/i.test(line));
   const blockedLine = refusal ? redact(refusal.trim()).text.slice(0, 300) : null;
-  const answer = signal?.aborted ? 'no' : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'outside the sandbox', input: { command }, unsandboxed: true, blocked: blockedLine, signal }), stopped]);
+  // A folder is offered once for a command: refused again with it open, what is left is this one run outside.
+  const directory = ctx.widened ? null : folderToOpen(deniedPlace(shown, command, ctx, jail), ctx);
+  const answer = signal?.aborted ? 'no' : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'outside the sandbox', input: { command }, unsandboxed: true, blocked: blockedLine, ...(directory ? { directory } : {}), signal }), stopped]);
+  if (answer === 'directory' && directory) {
+    ctx.opened.add(directory);
+    pinOpened(ctx.opened);
+    const again = await runBash({ command }, { ...ctx, widened: true }, options);
+    return { ...again, content: `(the sandbox blocked a write outside the project; the user opened ${directory} for this session — it and everything in it can be written from now on, by the shell and the editor${ranTwice(command)})\n${again.content}` };
+  }
   // Always is once here: what is allowed is this one run, never the sandbox off.
   if (answer !== 'once' && answer !== 'always') {
     return { ...result(`${said}\n(the user declined running it outside the sandbox: do not run it again; carry on another way, or ask the user)${saidWhy(answer)}`, true), shown: redact(`${shown}\n${declinedShown('the sandbox kept it from writing outside the project, and it was not run outside it', answer)}`).text };
   }
   const again = await runBash({ command }, { ...ctx, sandbox: false }, options);
-  return { ...again, content: `(the sandbox blocked a write outside the project; the user let it run again outside the sandbox)\n${again.content}` };
+  return { ...again, content: `(the sandbox blocked a write outside the project; the user let it run again outside the sandbox${ranTwice(command)})\n${again.content}` };
 }
+
+/** Said of a line of several commands run again whole: the parts that had worked the first time ran a second time. */
+const ranTwice = (command) => (/&&|\|\||[;|\n]/.test(command) ? '; the whole line ran again from its start, so any part of it that had already worked ran twice — check for that' : '');
 
 /** How much of a file is looked at to tell a binary from text: a NUL byte in its first pages is one. */
 const BINARY_PROBE_BYTES = 8192;
@@ -730,6 +1144,10 @@ function view(path, range) {
   let [from, to] = Array.isArray(range) && range.length === 2 ? range : [1, lines.length];
   from = Math.max(1, from);
   to = to === -1 ? lines.length : Math.min(lines.length, to);
+  // Nothing to show is said, not shown as nothing: an empty answer reads as a view that failed, and is asked for again.
+  const count = text === '' ? 0 : lines.length - (text.endsWith('\n') ? 1 : 0);
+  if (count === 0) return result(`${path} is empty: it has no lines`);
+  if (from > count) return result(`${path} has ${count} line${count === 1 ? '' : 's'}: there is nothing at line ${from} — view a range that ends by ${count}`, true);
   // The window ends at the last whole line that fits the cap a command's output has, so a long file is never shown
   // with a hole in it and the next view carries on from a line. Only a line too long to read — a minified file's — is cut inside.
   const shown = [];
@@ -766,6 +1184,10 @@ function locate(text, oldStr) {
     at += lines[i].length + 1;
   }
   const wanted = oldStr.replace(/\r\n/g, '\n').split('\n');
+  // An old_str that ends in a newline ends on a whole line: the piece after its last newline is no line to look for,
+  // and the span takes that line's own ending with it, as the replacement brings one.
+  const whole = wanted.length > 1 && wanted.at(-1) === '';
+  if (whole) wanted.pop();
   const byLines = (same, how) => {
     const hits = [];
     for (let i = 0; i + wanted.length <= lines.length; i++) if (wanted.every((w, j) => same(lines[i + j], w))) hits.push(i);
@@ -773,7 +1195,8 @@ function locate(text, oldStr) {
     const [i] = hits;
     const last = i + wanted.length - 1;
     // The span ends before a carriage return the line keeps: the replacement is given the file's line endings itself.
-    return { hits: hits.length, start: starts[i], end: starts[last] + lines[last].replace(/\r$/, '').length, how, line: i };
+    const end = whole ? Math.min(text.length, starts[last] + lines[last].length + 1) : starts[last] + lines[last].replace(/\r$/, '').length;
+    return { hits: hits.length, start: starts[i], end, how, line: i };
   };
   const trimmed = byLines((a, b) => a.trimEnd() === b.trimEnd(), 'without trailing spaces');
   if (trimmed) return trimmed;
@@ -783,7 +1206,8 @@ function locate(text, oldStr) {
   const indentOf = (line) => /^[ \t]*/.exec(line)[0];
   const was = indentOf(wanted[0]);
   const is = indentOf(lines[loose.line]);
-  if (was !== is) loose.reindent = (replacement) => replacement.split('\n').map((l) => (l.startsWith(was) ? `${is}${l.slice(was.length)}` : l)).join('\n');
+  // A line with nothing on it stays so: indented, the piece after a last newline would push the next line of the file in.
+  if (was !== is) loose.reindent = (replacement) => replacement.split('\n').map((l) => (l.trim() && l.startsWith(was) ? `${is}${l.slice(was.length)}` : l)).join('\n');
   return loose;
 }
 
@@ -872,6 +1296,68 @@ function undoTurns(sessionDir) {
   }
 }
 
+/** Where the sessions keep each file as it stood before the session first changed it — where /diff starts from: beside the undo folder, not in it, so letting old turns go leaves it and a session's folder there holds turns alone. */
+const STARTS = 'undo-starts';
+const startsOf = (sessionDir) => join(dirname(dirname(sessionDir)), STARTS, basename(sessionDir));
+/** The largest file whose start is kept, and the most a session keeps in all: past either the file is named with its size, and not kept. */
+const BASELINE_FILE_BYTES = 1024 * 1024;
+const BASELINE_BYTES = 16 * 1024 * 1024;
+
+/** A file's start, kept the first time the session's editor changes it and never again: a later turn's `before` is already the session's work. */
+function keepStart(sessionDir, path, before, target) {
+  const dir = startsOf(sessionDir);
+  const file = join(dir, MANIFEST);
+  const starts = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+  // One file is one start, by where it is: edited through a link and by its own name, it is the same file.
+  if (starts.some((item) => item.target === target || item.path === path)) return;
+  if (starts.length === 0) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Kept as long as the session's undo is: one nothing has touched for that long is let go.
+    for (const name of readdirSync(dirname(dir))) {
+      const other = join(dirname(dir), name);
+      if (other !== dir && Date.now() - statSync(other).mtimeMs > UNDO_KEEP_MS) rmSync(other, { recursive: true, force: true });
+    }
+  }
+  const bytes = before === null ? 0 : Buffer.byteLength(before);
+  const held = starts.reduce((sum, item) => sum + (item.kept === null ? 0 : item.bytes), 0);
+  // Which bound kept it out, if one did, with that bound: the file's own size, or what the session already holds.
+  const past = before === null ? null : bytes > BASELINE_FILE_BYTES ? { bound: 'file', most: BASELINE_FILE_BYTES } : held + bytes > BASELINE_BYTES ? { bound: 'session', most: BASELINE_BYTES, held } : null;
+  const kept = before === null || past ? null : String(starts.length);
+  if (kept !== null) writeFileSync(join(dir, kept), before, { mode: 0o600, flag: 'wx' });
+  starts.push({ path, target, kept, made: before === null, bytes, ...(past ? { past } : {}) });
+  writeFileSync(file + '.tmp', JSON.stringify(starts), { mode: 0o600 });
+  renameSync(file + '.tmp', file);
+}
+
+/**
+ * Every file a session's editor has changed, as it stood before the first change: `before` its text, null for one the
+ * session made; `target` where it is, links resolved, which is where it is read from; where its start was not kept, `over` its size and `past` the bound that kept it out — `{ bound: 'file' |
+ * 'session', most }`, with what the session `held` already for the session's. A file is one entry by where it is. A
+ * session begun before starts were kept is read from the turns it still has.
+ */
+export function sessionStarts(sessionDir) {
+  const listed = (dir) => {
+    try {
+      return JSON.parse(readFileSync(join(dir, MANIFEST), 'utf8'));
+    } catch {
+      return [];
+    }
+  };
+  const text = (file) => {
+    try {
+      return readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  const starts = new Map();
+  for (const item of listed(startsOf(sessionDir))) starts.set(item.target ?? item.path, { path: item.path, target: item.target ?? item.path, ...(item.made ? { before: null } : item.kept === null ? { over: item.bytes, past: item.past ?? { bound: 'file', most: BASELINE_FILE_BYTES } } : { before: text(join(startsOf(sessionDir), item.kept)) }) });
+  for (const turn of undoTurns(sessionDir)) {
+    for (const item of listed(join(sessionDir, String(turn)))) if (!starts.has(item.target ?? item.path)) starts.set(item.target ?? item.path, { path: item.path, target: item.target ?? item.path, before: item.kept === null ? null : text(join(sessionDir, String(turn), item.kept)) });
+  }
+  return [...starts.values()];
+}
+
 /** The folder the coming turn's undo goes in — made only when the editor first changes a file in it. */
 export const nextUndoTurn = (sessionDir) => join(sessionDir, String((undoTurns(sessionDir).at(-1) ?? 0) + 1));
 
@@ -901,6 +1387,7 @@ function keepForUndo(turnDir, path, before, written, { target, stat }) {
     if (kept !== null) writeFileSync(join(turnDir, kept), before, { mode: 0o600, flag: 'wx' });
     entry = { path, target, kept, original: before === null ? null : digest(before), nlink: stat.nlink };
     manifest.push(entry);
+    keepStart(dirname(turnDir), path, before, target);
   } else if (before === null || entry.after !== digest(before) || entry.target !== target || entry.nlink !== stat.nlink) {
     entry.conflict = true; // A later editor write cannot claim an intervening change as its own.
   }
@@ -1158,7 +1645,7 @@ function writeThrough(path, file, data) {
 /** The text editor's four commands, each inside the jail; secret files are neither shown nor written. */
 /** Whether the user opened a place for the session that holds this path (`ctx.opened`, kept by real path: a file, or a directory with everything under it). */
 function openedIn(ctx, path) {
-  for (const place of ctx.opened ?? []) if (path === place || path.startsWith(`${place}${sep}`)) return true;
+  for (const place of pinOpened(ctx.opened ?? [])) if (path === place || path.startsWith(`${place}${sep}`)) return true;
   return false;
 }
 
@@ -1182,8 +1669,7 @@ function landsAt(path) {
 /** The directory a file's question may open for the session: never the home, what is above it, or the top of the disk — the shell would write there too. */
 function directoryFor(path) {
   const dir = dirname(path);
-  const home = landsAt(homedir()) ?? homedir();
-  return dir === home || `${home}${sep}`.startsWith(`${dir}${sep}`) || dirname(dir) === dir ? null : dir;
+  return mayOpen(dir) ? dir : null;
 }
 
 /** A refusal the model reads, with the question for the user on it: where the write lands, whether that is outside the project, why it is guarded, and what directory may be opened. */
@@ -1206,7 +1692,10 @@ export function runEditor(input, ctx) {
     const lands = landsAt(absolute);
     if (input.command !== 'view') {
       if (lands === null) return result(`${absolute} is a link to something not there yet, outside the project — not written: say in your report what it needs`, true);
-      const guarded = guardedWhy(absolute, { roots: ctx.roots }) ?? guardedWhy(lands, { roots: ctx.roots });
+      // In a folder opened for the session the names the shell is kept from at any depth are kept from this too — by the name
+      // given, in the real folder it is in, and by where the write lands: a link called `.envrc` is `.envrc` to what reads it.
+      const named = join(landsAt(dirname(absolute)) ?? dirname(absolute), basename(absolute));
+      const guarded = guardedWhy(absolute, { roots: ctx.roots }) ?? guardedWhy(lands, { roots: ctx.roots }) ?? openedWhy(named, ctx.opened ?? []) ?? openedWhy(lands, ctx.opened ?? []);
       opened = ctx.granted === lands || (!guarded && openedIn(ctx, lands));
       // macOS's own /var, /tmp and /etc are links into /private: no link worth naming.
       const shown = lands === absolute || lands === `/private${absolute}` ? absolute : `${absolute} (a link to ${lands})`;
@@ -1301,8 +1790,10 @@ export function runEditor(input, ctx) {
         if (secret) return result(secret, true);
         const file = openChecked(path, target, checked);
         try {
-          const lines = file.bytes.toString('utf8').split('\n');
-          const line = Number(input.insert_line ?? 0);
+          const whole = file.bytes.toString('utf8');
+          const lines = whole.split('\n');
+          // A call without the line is not a call for the top of the file: said, as a missing insert_text is.
+          const line = input.insert_line === undefined || input.insert_line === null || input.insert_line === '' ? NaN : Number(input.insert_line);
           if (!Number.isInteger(line)) return result('insert needs insert_line: the number of the line to insert after, 0 for the top of the file', true);
           // The tool sends the text as insert_text, a line with its newline; new_str is what an earlier version of the tool sent.
           const text = input.insert_text ?? input.new_str;
@@ -1311,7 +1802,12 @@ export function runEditor(input, ctx) {
           if (gap) return result(gap, true);
           // A file ending in a newline splits to a last empty piece, which is not a line to insert after.
           const at = Math.max(0, Math.min(lines.at(-1) === '' ? lines.length - 1 : lines.length, line));
-          lines.splice(at, 0, text.replace(/\n$/, ''));
+          // In a file of CRLF lines the inserted ones end as the rest do, as a str_replace's do: a line's own `\r` stays on the
+          // line before it, so the new line brings one — or, put after a last line that has no ending, gives it one.
+          const crlf = whole.includes('\r\n') && !text.includes('\r');
+          const body = crlf ? text.replace(/\n$/, '').replaceAll('\n', '\r\n') : text.replace(/\n$/, '');
+          if (crlf && at === lines.length && at > 0) lines[at - 1] += '\r';
+          lines.splice(at, 0, crlf && at < lines.length ? `${body}\r` : body);
           const said = change(path, ctx, lines.join('\n'), { file });
           return { ...result(said(`inserted into ${path} after line ${at}`)), edit: { line: at + 1, old: '', new: redact(text.replace(/\n$/, '')).text } };
         } finally {
@@ -1340,7 +1836,10 @@ async function askUser(input, refused, ctx, signal) {
   const answer = signal?.aborted ? 'no' : await Promise.race([ctx.approve({ name: EDITOR_TOOL.name, server: 'editor', tool: ask.guarded ? 'a guarded file' : 'outside the project', input, ...ask, signal }), stopped]);
   const session = !ask.guarded && (answer === 'always' || answer === 'directory');
   if (answer !== 'once' && !session) return { ...result(`${refused.content}\n(the user declined changing it: do not try again; carry on another way, or ask the user)${saidWhy(answer)}`, true), shown: declinedShown('not changed', answer) };
-  if (session) ctx.opened?.add(answer === 'directory' && ask.directory ? ask.directory : ask.path);
+  if (session) {
+    ctx.opened?.add(answer === 'directory' && ask.directory ? ask.directory : ask.path);
+    pinOpened(ctx.opened);
+  }
   const again = runEditor(input, { ...ctx, granted: ask.path });
   const why = ask.guarded ? 'is a guarded file' : 'is outside the project';
   return { ...again, content: `(${ask.path} ${why}; the user allowed this change)\n${again.content}` };

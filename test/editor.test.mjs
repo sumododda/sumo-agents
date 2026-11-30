@@ -1,7 +1,7 @@
 // The input box of the chat: what each key does to the text, the history, and the command menu.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { cleanPaste, editor, keysOf, matchFiles, mentionAt, menuFor, menuOf, paste, press } from '../src/editor.mjs';
+import { bare, boxRows, cleanPaste, editor, keysOf, matchFiles, mentionAt, menuFor, menuOf, paste, press } from '../src/editor.mjs';
 
 const COMMANDS = [{ name: 'fix' }, { name: 'feature' }, { name: 'dream' }];
 const type = (state, text) => [...text].reduce((s, ch) => press(s, ch, {}).state, state);
@@ -381,5 +381,63 @@ describe('what the box takes from a paste, and finds in a command', () => {
     assert.deepEqual(menuFor('/rsm', commands).map((m) => m.name), ['resume']);
     assert.deepEqual(menuFor('/m', commands).map((m) => m.name), ['model', 'memory', 'resume'], 'a command that starts with it, then one that holds it');
     assert.deepEqual(menuFor('/xyz', commands), []);
+  });
+});
+
+describe('the rows the box draws, and the keys that go by them', () => {
+  const rowsOf = (text, width) => boxRows(text, width).map(([from, to]) => text.slice(from, to));
+
+  it('folds a line as the screen does: before the word that does not fit, a word wider than the box at its edge, a wide character as two columns', () => {
+    assert.deepEqual(rowsOf('one two three four', 9), ['one two ', 'three ', 'four']);
+    assert.deepEqual(rowsOf('a\n\nb', 9), ['a', '', 'b'], 'a line of the text is a row, an empty one too');
+    assert.deepEqual(rowsOf('x'.repeat(25), 10), ['x'.repeat(10), 'x'.repeat(10), 'x'.repeat(5)]);
+    assert.deepEqual(rowsOf('漢字'.repeat(5), 9), ['漢字漢字', '漢字漢字', '漢字'], 'four of them fill nine columns: the fifth would be cut in half');
+    assert.deepEqual(rowsOf('😀'.repeat(7), 6).join(''), '😀'.repeat(7), 'and no emoji is split between rows');
+    assert.deepEqual(rowsOf('one two', undefined), ['one two'], 'with no width a row is a line');
+  });
+
+  it('moves Up and Down by the rows of a line that wraps, and reaches for history only from the first and the last', () => {
+    const up = (s, width) => press(s, '', { upArrow: true }, COMMANDS, null, width).state;
+    const down = (s, width) => press(s, '', { downArrow: true }, COMMANDS, null, width).state;
+    let s = press(type(editor(), 'old'), '\r', ENTER).state;
+    // Three rows of ten columns: `aaaa bbbb `, `cccc dddd `, `eeee`.
+    s = type(s, 'aaaa bbbb cccc dddd eeee');
+    s = up(s, 10);
+    assert.deepEqual([s.text, s.cursor], ['aaaa bbbb cccc dddd eeee', 14], 'a row up, the column kept');
+    s = up(s, 10);
+    assert.equal(s.cursor, 4, 'and another');
+    s = down(s, 10);
+    assert.equal(s.cursor, 14);
+    s = up(up(s, 10), 10);
+    assert.equal(s.text, 'old', 'Up on the first row is history');
+    s = down(s, 10);
+    assert.equal(s.text, 'aaaa bbbb cccc dddd eeee', 'and Down from it the draft again');
+    // A row a long word goes on from: the cursor stops on its last character, not at the start of the next row.
+    let long = type(editor(), 'x'.repeat(25));
+    long = up(long, 10);
+    assert.equal(long.cursor, 15);
+    long = { ...long, cursor: 19 };
+    assert.equal(up(long, 10).cursor, 9, 'the last column of the row above');
+  });
+
+  it('sends a command typed whole on Enter, and takes one of its choices only after Tab or an arrow picked it', () => {
+    const commands = [{ name: 'copy', choices: (given) => (given.length === 0 ? ['code'] : []) }, { name: 'model', choices: (given) => (given.length === 0 ? ['auto', 'opus'] : []) }];
+    const tab = (s) => press(s, '', { tab: true }, commands).state;
+    const enter = (s) => press(s, '\r', ENTER, commands);
+    const down = (s) => press(s, '', { downArrow: true }, commands).state;
+    let s = tab(type(editor(), '/cop'));
+    assert.equal(s.text, '/copy ');
+    assert.equal(bare(s), true, 'no choice is picked yet');
+    assert.equal(enter(s).submit, '/copy', 'Enter sends the command, not its first choice');
+    assert.equal(enter(type(editor(), '/model ')).submit, '/model');
+    assert.equal(tab(s).text, '/copy code ', 'Tab picks the choice');
+    s = down(type(editor(), '/model '));
+    assert.deepEqual([s.pick, bare(s)], [0, false], 'Down steps onto the first');
+    s = down(s);
+    assert.equal(enter(s).state.text, '/model opus ', 'and Enter takes the one stepped onto');
+    s = press(type(editor(), '/model '), '', { upArrow: true }, commands).state;
+    assert.equal(s.pick, 1, 'Up steps onto the last');
+    // A choice half typed is still completed by Enter, as before.
+    assert.equal(enter(type(editor(), '/model o')).state.text, '/model opus ');
   });
 });

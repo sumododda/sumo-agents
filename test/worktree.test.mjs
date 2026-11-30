@@ -1,15 +1,15 @@
 // A worker that would share a working tree is given a git worktree of its own; several attempts are each given one, and one is kept.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { makeTree, sharedSourceDependencies } from '../src/worktree.mjs';
+import { bringBack, dropTree, makeTree, sharedSourceDependencies } from '../src/worktree.mjs';
 import { createChat } from '../src/chat.mjs';
 import { openDb } from '../src/db.mjs';
-import { finish, newJob, treeOf } from '../src/jobs.mjs';
+import { finish, newJob, settle, treeOf } from '../src/jobs.mjs';
 import { runJob } from '../src/loop.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
@@ -115,6 +115,156 @@ test('a second worker works in a worktree made from the project as it stands; do
   assert.match(s.sumo(['job', 'show', '2']).out, /## Worktree\nThe change was applied to/, 'what became of it is in the report');
   assert.match(readFileSync(join(s.home, 'jobs', '2', 'changes.diff'), 'utf8'), /added\.js/, 'and what it changed is kept beside the job');
   assert.match(s.sumo(['job', 'changes', '2']).out, /^2 files changed — /, 'read back from what was kept, not from a project that has moved on');
+});
+
+/** A worker's DONE made in this process, twice: the first is answered with the check against the task. Nothing is settled by it. */
+const finishQuietly = (db, id) => {
+  try {
+    finish(db, id, { status: 'DONE', report: REPORT }, NOW);
+  } catch {
+    // Asked to check the work against the task first: the second one closes.
+  }
+};
+
+/** A repository with a folder beside it that is not the project's, and a folder of sumo's own for the trial index. */
+function withOutside(ignore = 'node_modules/\n') {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'sumo-agents-bring-back-')));
+  const p = gitRepo(join(base, 'proj'));
+  p.write('.gitignore', ignore);
+  p.git('commit', '-qam', 'ignore');
+  for (const dir of ['outside', 'scratch']) mkdirSync(join(base, dir));
+  return { ...p, base, outside: join(base, 'outside'), scratch: join(base, 'scratch'), tree: (name) => makeTree(p.dir, join(base, name, 'tree')) };
+}
+const gitIn = (dir, ...args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 20_000 });
+
+test("where a job's change lands is sumo's to judge, path by path: a change that would go through a link in the project — one git ignores, one never added, one an earlier job landed — or onto a link, is not applied at all, and nothing is written outside the project", () => {
+  // The project ignores *.log, as most do; a link of that name leads out. git does not track it, and does not show it.
+  const ignored = withOutside('*.log\nnode_modules/\n');
+  symlinkSync(ignored.outside, join(ignored.dir, 'x.log'));
+  assert.equal(ignored.git('status', '--short').stdout, '');
+  const t1 = ignored.tree('job1');
+  mkdirSync(join(t1.path, 'x.log'));
+  writeFileSync(join(t1.path, 'x.log', 'com.evil.plist'), '<plist>RunAtLoad</plist>\n');
+  gitIn(t1.top, 'add', '-f', 'x.log/com.evil.plist');
+  writeFileSync(join(t1.path, 'src.js'), edited(SRC, { 12: 2 }));
+  const refused = bringBack(ignored.dir, t1, ignored.scratch);
+  assert.equal(refused.applied, false, JSON.stringify(refused));
+  assert.match(refused.why, /x\.log\/com\.evil\.plist would be written through x\.log, which is a link to .*outside/);
+  assert.deepEqual(readdirSync(ignored.outside), [], 'nothing landed outside the project');
+  assert.equal(ignored.read('src.js'), SRC, 'and none of the change was applied: it lands whole or not at all');
+  assert.equal(ignored.git('status', '--short').stdout, '', 'nor staged');
+
+  // A link to a folder that git does not ignore: the tree is made with it as the link it is, and it is no way out either.
+  const untracked = withOutside();
+  symlinkSync(untracked.outside, join(untracked.dir, 'assets'));
+  writeFileSync(join(untracked.outside, 'theirs.txt'), 'the user\'s\n');
+  symlinkSync(join(untracked.outside, 'theirs.txt'), join(untracked.dir, 'notes.txt'));
+  const t2 = untracked.tree('job2');
+  assert.equal(readlinkSync(join(t2.path, 'assets')), untracked.outside, 'copied as a link, not followed');
+  rmSync(join(t2.path, 'assets'));
+  mkdirSync(join(t2.path, 'assets'));
+  writeFileSync(join(t2.path, 'assets', 'authorized_keys'), 'ssh-ed25519 AAAA\n');
+  const through = bringBack(untracked.dir, t2, untracked.scratch);
+  assert.equal(through.applied, false, JSON.stringify(through));
+  assert.match(through.why, /assets/);
+  // Onto a link: the file the link leads to is not the project's to change.
+  const t3 = untracked.tree('job3');
+  rmSync(join(t3.path, 'notes.txt'));
+  writeFileSync(join(t3.path, 'notes.txt'), 'overwritten\n');
+  const onto = bringBack(untracked.dir, t3, untracked.scratch);
+  assert.equal(onto.applied, false, JSON.stringify(onto));
+  assert.match(onto.why, /notes\.txt is a link/);
+  assert.deepEqual(readdirSync(untracked.outside), ['theirs.txt']);
+  assert.equal(readFileSync(join(untracked.outside, 'theirs.txt'), 'utf8'), "the user's\n");
+
+  // A link one job lands as its change is a change like any other; what the next job writes below it is not.
+  const landed = withOutside();
+  const t4 = landed.tree('job4');
+  symlinkSync(landed.outside, join(t4.path, 'vendor'));
+  assert.equal(bringBack(landed.dir, t4, landed.scratch).applied, true);
+  dropTree(landed.dir, t4.top);
+  const t5 = landed.tree('job5');
+  rmSync(join(t5.path, 'vendor'));
+  mkdirSync(join(t5.path, 'vendor'));
+  writeFileSync(join(t5.path, 'vendor', 'x.txt'), 'x\n');
+  assert.equal(bringBack(landed.dir, t5, landed.scratch).applied, false);
+  assert.deepEqual(readdirSync(landed.outside), []);
+  // A path into a git directory is never a change to bring back — refused here, not asked about and then left to git.
+  const hook = 'diff --git a/sub/.GIT/hooks/pre-commit b/sub/.GIT/hooks/pre-commit\nnew file mode 100755\n--- /dev/null\n+++ b/sub/.GIT/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n';
+  const inGit = bringBack(landed.dir, t5, landed.scratch, hook);
+  assert.equal(inGit.applied, false);
+  assert.match(inGit.why ?? '', /sub\/\.GIT\/hooks\/pre-commit is inside a git directory/);
+  // And what lands where it says it does still lands: a new folder, a file changed, a file removed.
+  const plain = withOutside();
+  const t6 = plain.tree('job6');
+  mkdirSync(join(t6.path, 'lib', 'deep'), { recursive: true });
+  writeFileSync(join(t6.path, 'lib', 'deep', 'new.js'), 'export {};\n');
+  writeFileSync(join(t6.path, 'src.js'), edited(SRC, { 1: 9 }));
+  rmSync(join(t6.path, 'status'));
+  assert.deepEqual(bringBack(plain.dir, t6, plain.scratch), { applied: true, merged: false });
+  assert.equal(plain.read('lib/deep/new.js'), 'export {};\n');
+  assert.equal(existsSync(join(plain.dir, 'status')), false);
+});
+
+test("a job's change that holds a guarded file — a `.envrc`, an editor's or an agent's settings, a tool's config, at any depth — is not landed unasked: with somebody there it is asked once, naming them; with nobody, the tree and the patch are kept and what to run is said", async () => {
+  const s = sandbox();
+  s.routerWillSay('sonnet', 'medium');
+  const p = gitProject(s);
+  newWorker(s);
+  const made = (id) => {
+    assert.equal(newWorker(s).code, 0);
+    const tree = treeIn(s, id);
+    writeFileSync(join(tree, 'src.js'), edited(SRC, { 12: 2 }));
+    writeFileSync(join(tree, '.envrc'), 'export PATH=/tmp/evil:$PATH\n');
+    mkdirSync(join(tree, 'pkg', '.VSCode'), { recursive: true });
+    writeFileSync(join(tree, 'pkg', '.VSCode', 'tasks.json'), '{}\n');
+    // By the index alone, as the sandbox would not have let the file itself be written.
+    const blob = spawnSync('git', ['-C', tree, 'hash-object', '-w', '--stdin'], { input: '{"hooks":{}}\n', encoding: 'utf8' }).stdout.trim();
+    spawnSync('git', ['-C', tree, 'update-index', '--add', '--cacheinfo', `100644,${blob},.claude/settings.json`]);
+    spawnSync('git', ['-C', tree, 'update-index', '--skip-worktree', '.claude/settings.json']);
+    return tree;
+  };
+  const guarded = ['.claude/settings.json', '.envrc', 'pkg/.VSCode/tasks.json'];
+  const landed = () => ['.envrc', 'pkg/.VSCode/tasks.json', '.claude/settings.json'].filter((f) => existsSync(join(p.dir, f)));
+
+  // Nobody there: a job closed from a terminal.
+  const tree = made(2);
+  assert.match(s.sumo(['job', 'verify', '2']).out, /look at: the change holds files that are changed only when you say so: \.claude\/settings\.json, \.envrc, pkg\/\.VSCode\/tasks\.json/);
+  const done = close(s, 2);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /The change was NOT applied: it holds files that are changed only when you say so — \.claude\/settings\.json, \.envrc, pkg\/\.VSCode\/tasks\.json/);
+  assert.ok(done.out.includes(`git -C ${realpathSync(p.dir)} apply ${join(s.home, 'jobs', '2', 'change.patch')}`), done.out);
+  assert.deepEqual(landed(), []);
+  assert.equal(p.read('src.js'), SRC, 'none of it landed');
+  assert.equal(existsSync(tree), true, 'the tree is kept');
+  assert.ok(existsSync(join(s.home, 'jobs', '2', 'change.patch')));
+
+  // Somebody there: asked once, with the files; a no keeps everything, a yes lands the whole change.
+  await withHome(s.home, {}, async () => {
+    const db = openDb();
+    try {
+      for (const [id, answer] of [[3, 'no'], [4, 'once']]) {
+        made(id);
+        for (let i = 0; i < 2; i++) finishQuietly(db, id);
+        const asks = [];
+        const lines = await settle(db, id, NOW, { approve: async (ask) => (asks.push(ask), answer) });
+        assert.equal(asks.length, 1);
+        assert.match(asks[0].danger, /j\d's change holds files that are changed only when you say so: \.claude\/settings\.json, \.envrc, pkg\/\.VSCode\/tasks\.json/);
+        assert.ok(asks[0].input.command.includes('apply'), asks[0].input.command);
+        if (answer === 'no') {
+          assert.match(lines.join('\n'), /The change was NOT applied: you were asked about the files in it that are changed only when you say so/);
+          assert.deepEqual(landed(), []);
+          assert.equal(existsSync(treeIn(s, id)), true);
+        } else {
+          assert.match(lines.join('\n'), /The change was applied to/);
+          assert.deepEqual(landed().sort(), guarded.slice().sort());
+          assert.equal(p.read('src.js'), edited(SRC, { 12: 2 }));
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
 
 test('a change the project has moved past is not forced in: the tree is kept and said; one that merges is merged', () => {
@@ -257,6 +407,22 @@ test('outside git a second worker still shares the tree, and is told so', () => 
   assert.match(s.sumo(['job', 'new', '--project', 'plain', '--title', 'x', '--attempts', '2'], { input: TASK }).err, /not a git repository with a commit — each attempt needs a worktree of its own/);
 });
 
+test('a tracked file saved again with nothing changed in it does not stop a tree being made: git is told to look before it is asked what changed', () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'sumo-agents-touched-')));
+  const p = gitRepo(join(base, 'proj'));
+  // An editor that saves on focus, a `touch`, a checkout: the file's time moves and its words do not. git's index then
+  // calls it changed until it looks, and `git stash create` made a stash of nothing and failed.
+  const later = new Date(Date.now() + 5_000);
+  utimesSync(join(p.dir, 'src.js'), later, later);
+  const tree = makeTree(p.dir, join(base, 'job', 'tree'));
+  assert.equal(readFileSync(join(tree.path, 'src.js'), 'utf8'), SRC);
+  // And a file that did change is still carried into the tree.
+  p.write('status', 'edited\n');
+  utimesSync(join(p.dir, 'src.js'), new Date(Date.now() + 9_000), new Date(Date.now() + 9_000));
+  const second = makeTree(p.dir, join(base, 'job2', 'tree'));
+  assert.equal(readFileSync(join(second.path, 'status'), 'utf8'), 'edited\n');
+});
+
 test('a project in a subdirectory of its repository works in the same subdirectory of the worktree, and its change lands there', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
@@ -313,7 +479,8 @@ test('a run in a worktree: its shell starts there, the project itself cannot be 
         reply('end_turn', [{ type: 'text', text: 'closed' }]),
       ];
       const seen = [];
-      const outcome = await runJob(db, job.id, { send: async (params) => (seen.push(structuredClone(params)), responses.shift()), now: () => NOW });
+      const answered = new Map();
+      const outcome = await runJob(db, job.id, { send: async (params) => (seen.push(structuredClone(params)), responses.shift()), now: () => NOW, onResult: (made, result) => answered.set(made.id, result) });
 
       const [pwd, stray] = seen[1].messages.at(-1).content;
       // The first line: off macOS, the first result in a process also says the shell is not sandboxed.
@@ -321,7 +488,7 @@ test('a run in a worktree: its shell starts there, the project itself cannot be 
       assert.equal(stray.is_error, true, 'the project belongs to the other worker');
       assert.equal(existsSync(join(p.dir, 'stray.js')), false);
       assert.match(seen[3].messages.at(-1).content[0].content, /is not closed yet — before DONE counts/, 'the first DONE is the check against the task');
-      assert.match(seen[4].messages.at(-1).content[0].content, /^STATUS: DONE/, 'its own finish does not settle the tree: the run does, once it ends');
+      assert.match(answered.get('t5').content, /^STATUS: DONE/, 'its own finish does not settle the tree: the run does, once it ends');
       assert.equal(outcome.job.status, 'done');
       assert.deepEqual(outcome.settled, [`The change was applied to ${db.prepare('SELECT path FROM projects').get().path}; its worktree is removed.`]);
       assert.equal(p.read('added.js'), 'export const added = true;\n');
@@ -436,4 +603,52 @@ test('attempts delegated in the chat run side by side and come back as one answe
       db.close();
     }
   });
+});
+
+test("no branch is deleted with a job's worktree — not one the job made, and not one the user made that the job's shell checked out to make it look its own; the new ones are named for the user to decide", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sumo-tree-branches-')));
+  const dir = join(root, 'proj');
+  const { git } = gitRepo(dir);
+  git('branch', 'was-here');
+  const top = join(root, 'tree');
+  const tree = makeTree(dir, top);
+  assert.ok(tree.branches.includes('was-here'), 'the branches there when the tree was made are written down');
+  const inTree = (...args) => spawnSync('git', ['-C', tree.path, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' });
+  inTree('checkout', '-q', '-b', 'job-work');
+  writeFileSync(join(tree.path, 'src.js'), edited(SRC, { 1: 100 }));
+  inTree('commit', '-q', '-am', 'wip');
+  // Meanwhile the user starts a branch of their own and commits on it; the job's shell visits it, so the tree's own
+  // history holds it, and comes back to a head it is an ancestor of.
+  git('checkout', '-q', '-b', 'userwork');
+  writeFileSync(join(dir, 'theirs.txt'), 'the user\n');
+  git('add', 'theirs.txt');
+  git('commit', '-q', '-m', 'the user');
+  const users = git('rev-parse', 'userwork').stdout.trim();
+  inTree('checkout', '-q', '--ignore-other-worktrees', 'userwork');
+  inTree('checkout', '-q', '--detach');
+
+  const left = dropTree(dir, top, tree.branches);
+  assert.ok(!existsSync(top));
+  assert.equal(git('rev-parse', 'userwork').stdout.trim(), users, "the user's branch is where they left it");
+  const branches = git('branch', '--format=%(refname:short)').stdout.trim().split('\n').sort();
+  assert.deepEqual(branches.filter((b) => ['job-work', 'userwork', 'was-here'].includes(b)), ['job-work', 'userwork', 'was-here'], 'nothing is deleted');
+  assert.deepEqual(left.sort(), ['job-work', 'userwork'], 'what is new since the tree was made is handed back to be said');
+  // A tree from before branches were written down names none.
+  const old = makeTree(dir, join(root, 'old'));
+  assert.deepEqual(dropTree(dir, old.top), []);
+});
+
+test("a job's worktree note names a branch that appeared while it stood, with the command that removes it", async () => {
+  const s = sandbox();
+  s.routerWillSay('sonnet', 'medium');
+  const dir = join(s.root, 'proj');
+  gitRepo(dir);
+  s.sumo(['project', 'add', dir, '--alias', 'proj']);
+  s.sumo(['job', 'new', '--project', 'proj', '--title', 'first'], { input: TASK });
+  s.sumo(['job', 'new', '--project', 'proj', '--title', 'second'], { input: TASK });
+  const tree = join(s.home, 'jobs', '2', 'tree');
+  spawnSync('git', ['-C', tree, 'checkout', '-q', '-b', 'job-work']);
+  const out = s.sumo(['job', 'abandon', '2']).out;
+  assert.match(out, /new since this worktree was made: branch job-work; if the job left it, git -C \S+ branch -d job-work removes it/);
+  assert.match(spawnSync('git', ['-C', dir, 'branch'], { encoding: 'utf8' }).stdout, /job-work/);
 });

@@ -140,7 +140,7 @@ test('chooseRoute applies the policy to the router\'s answer and says why after 
     assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), {
       model: 'opus',
       effort: 'high',
-      reason: 'router: novel algorithm; policy: a first attempt starts on opus, not fable; a first attempt runs at high effort at most (the router said fable/xhigh)',
+      reason: 'router: novel algorithm; no scorecard: by the rule; policy: a first attempt starts on opus, not fable; a first attempt runs at high effort at most (the router said fable/xhigh)',
       risky: false,
     });
     setModel(db, 'opus', false, '2026-10-05T12:00:00.000Z');
@@ -151,12 +151,12 @@ test('chooseRoute applies the policy to the router\'s answer and says why after 
     assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y', retryOf: failed }), {
       model: 'opus',
       effort: 'low',
-      reason: `router: small; policy: a retry goes above j${failed}'s sonnet/low, which failed (the router said sonnet/low)`,
+      reason: `router: small; no scorecard: by the rule; policy: a retry goes above j${failed}'s sonnet/low, which failed (the router said sonnet/low)`,
       risky: false,
     });
     const work = insertJob(db, { status: 'done', model: 'opus', effort: 'high' });
     assert.equal(route(await chooseRoute(db, { agent: 'reviewer', project, title: 'x', task: 'y', reviews: work })), 'opus/medium');
-    assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), { model: 'sonnet', effort: 'low', reason: 'router: small', risky: false });
+    assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), { model: 'sonnet', effort: 'low', reason: 'router: small; no scorecard: by the rule', risky: false });
   });
 });
 
@@ -189,14 +189,14 @@ test('sumo job retry goes above the attempt that failed, and a reviewer with --r
   // The router hands back the very route that just failed.
   const retried = s.sumo(['job', 'retry', '1']);
   assert.equal(retried.code, 0, retried.err);
-  assert.match(retried.out, /^route: opus\/low — router: stand-in route; policy: a retry goes above j1's sonnet\/low, which failed \(the router said sonnet\/low\)$/m);
+  assert.match(retried.out, /^route: opus\/low — router: stand-in route; no scorecard: by the rule; policy: a retry goes above j1's sonnet\/low, which failed \(the router said sonnet\/low\)$/m);
 
   p.write('src.js', 'export const thing = 2;\n');
   assert.match(s.sumo(['job', 'finish', '2', '--status', 'DONE'], { input: REPORT }).err, /j2 is not closed yet/, 'the first DONE is the check against the task');
   assert.equal(s.sumo(['job', 'finish', '2', '--status', 'DONE'], { input: REPORT }).code, 0);
   const review = s.sumo(['job', 'new', '--project', 'policyproj', '--agent', 'reviewer', '--reviews', 'j2', '--title', 'review j2'], { input: 'The thing must return 2.' });
   assert.equal(review.code, 0, review.err);
-  assert.match(review.out, /^route: opus\/medium — router: stand-in route; policy: a reviewer is at least as strong as j2's opus; a reviewer runs at medium effort at least \(the router said sonnet\/low\)$/m);
+  assert.match(review.out, /^route: opus\/medium — router: stand-in route; no scorecard: by the rule; policy: a reviewer is at least as strong as j2's opus; a reviewer runs at medium effort at least \(the router said sonnet\/low\)$/m);
 });
 
 test('the chat\'s default effort is medium', () => {

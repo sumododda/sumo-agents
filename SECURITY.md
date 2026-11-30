@@ -8,14 +8,17 @@ than ask the model to behave.
 
 | Threat | Enforced by |
 |---|---|
-| A command destroys work (`rm -rf ~`, `git reset --hard`, dropping a table) or prints a secret | `src/guard.mjs` refuses it before it runs |
-| The shell writes outside the project | On macOS, a Seatbelt sandbox (`src/sandbox.mjs`): writes only in the project (or sumo's scratch, when there is none), temp, and tool caches — never sumo's home |
-| The shell changes what runs later, outside the sandbox | Read-only inside those places, existing or not, also reached through a link: git's hooks and config — a nested repository's too, and the shell starts none (`git init` asks you) — shell rc files, `.envrc`, `.npmrc`, editor settings, credentials, `~/.gitconfig`, login items, every PATH folder; sumo's own git runs no fsmonitor, hook or submodule config |
-| The shell rewrites sumo itself — switching the sandbox off, planting a memory, registering an MCP server | sumo's home is not writable from the sandbox — its memory database, `mcp.json`, `bin`, `models`, `eval.env`, logs (`/undo` records, saved sessions), backups, history and pass locks are kept from it even where the home sits in a writable place; a plain `sumo …` command runs as sumo, where settings, MCP servers and models are refused from the model |
-| The editor writes somewhere it shouldn't | Every write is judged where it lands (links resolved, any case), decided once and made through the file opened then, so a link swapped in meanwhile is refused; outside the project or to a guarded file it asks you first; a hard link is asked about each time; a FIFO or device is refused |
+| A command destroys work (`rm -rf ~`, `git reset --hard`, dropping a table) | `src/guard.mjs` holds it before it runs and it is put to you, with why, as a question for that one run (`Run this command?`); it then runs in the sandbox like any command. With nobody to ask (a job in a terminal, a piped chat) it is refused |
+| A command prints a secret (`cat .env`, an environment dump) | `src/guard.mjs` refuses the spellings it knows before they run, whoever is there: no yes makes a secret shown to the model right. This is a net, not a boundary (see Known limits): what is enforced is that sumo's own credentials are never in the shell's environment, and that everything shown is redacted |
+| The shell writes outside the project | On macOS, a Seatbelt sandbox (`src/sandbox.mjs`): writes only in the project (or sumo's scratch, when there is none), temp, and tool caches — never sumo's home. A write it blocks is put to you with the folder it wanted: `y` runs that one command outside the sandbox, `d` opens that folder for the rest of the session and the command runs again inside the sandbox. A folder is offered only for a path the command itself named (the path, or a folder above it that the command named) — what a program printed cannot choose it — and only below your home: never your home or above it, a dot-folder directly in it, `~/Library` or `~/Applications` (in any case), a guarded place, a PATH folder, sumo's home or a folder that holds it, or a folder that holds the project or is inside it. Inside an opened folder every `.git`, every repository's config and hooks and every guarded name stay read-only to the shell, at any depth. Every place the shell may write — the project, the temporary folders, a tool cache, an opened folder — is pinned to the real path it had when it was first seen: one that has become a link, or lies below one, is closed for the session, and the shell cannot remove or rename the root of any of them. A cache that is a link when sumo starts is written where it leads only if that is not your home, above it, a guarded place, or a dot-folder, `Library` or `Applications` of the home |
+| The shell changes what runs later, outside the sandbox | Read-only inside those places, existing or not, also reached through a link: git's hooks and config, and what git reads to find them (`commondir`, `gitdir`, `config.worktree`, `info/attributes`, a `.git` that is a file) — a nested repository's too, a worktree's and the checkout it came from, and the shell starts no repository (`git init` asks you) — shell rc files, `.envrc`, `.npmrc`, editor settings, credentials, `~/.gitconfig`, login items, every PATH folder; sumo's own git runs no fsmonitor, hook, submodule config, external diff, textconv, pager, ssh command or credential helper, and is not run at all in a repository that says its config is somewhere else |
+| The shell rewrites sumo itself — switching the sandbox off, planting a memory, registering an MCP server | sumo's home is not writable from the sandbox — its memory database, `mcp.json`, `bin`, `models`, `eval.env`, logs (`/undo` records, saved sessions), backups, history and pass locks are kept from it even where the home sits in a writable place; a plain `sumo …` command, or several joined by `&&` or `;`, runs as sumo, where settings, MCP servers and models are refused from the model; one piped, after a `cd` or with something the shell expands is not run |
+| A job's change lands somewhere it shouldn't | A job in a worktree writes only its tree; its change is brought back by sumo, outside the sandbox, so sumo judges where each path lands as the editor does (`bringBack`, `src/worktree.mjs`): through a link in the project, onto a link, into a git directory or outside the project, none of the change is applied and the tree and patch are kept — a refusal by git never leads to a looser apply. A change that holds a guarded file, at any depth, is asked about once with the files named, or kept with the command to run where nobody is there |
+| The editor writes somewhere it shouldn't | Every write is judged where it lands (links resolved, any case), decided once and made through the file opened then, so a link swapped in meanwhile is refused; outside the project or to a guarded file it asks you first — a guarded name at any depth of a folder opened for the session too, each time; a hard link is asked about each time; a FIFO or device is refused |
 | A project is made too wide to be a boundary | `sumo project add` refuses `/`, your home and above it, and sumo's home |
 | The model's own tests escape when a job verifies them | A job's checks run in the job's sandbox, handed down by sumo, which records the verdict from outside it |
-| Instructions from a page become "your" memory | Only your own words, quoted and checked against what you typed, become memory; a trap learned while reading the web or an MCP server is held, and only you confirm it |
+| Instructions from a page become "your" memory | Only your own words, quoted and checked against what you typed, become memory; a trap learned while reading the web or an MCP server is held, and only you confirm it. A held memory is put to you on the screen as the database holds it (`Keep this in memory?`, the memory whole, never the model's account of it), and your keypress is the confirmation: `y` confirms it as yours, `n` rejects it. The model's own `sumo confirm` stays refused, and a job never asks |
+| A job's `DONE` passes on a change said to be somebody else's | A test file, secret file or key changed only by commits that landed while no command of the job's was running is neither refused for good nor waved through as someone else's: when a commit landed does not prove who made it, so the `DONE` is left for you to accept, with the files and the commits named. A file the job's own editor or shell also changed stays the job's and blocks (the limits are below) |
 | A model on Cursor reaches past sumo's tools | Cursor's own file and shell tools are given no disk and its agents run in a folder of sumo's own; only sumo's tools touch your machine, through the same sandbox and questions. The SDK keeps a fetch of its own in sumo's process, which it gives no way to turn off; Cursor's web fetch does not use it — it runs on Cursor's isolated servers, and a probe of `127.0.0.1` and of a name that resolves to it reached nothing on this machine |
 | An MCP server or a redirect carries a token elsewhere | MCP calls not on your allow list are asked; plain `http` only to localhost; redirects refused |
 | A secret reaches the model, a log or a report | Sumo's own credentials (Anthropic's and Cursor's) are never in the shell's environment, nor filled into an MCP server's `${NAME}`; every result, log, crash file and `sumo doctor --report` is redacted, these credentials by their values |
@@ -37,16 +40,47 @@ The workflows are checked with [zizmor](https://docs.zizmor.sh) at its strictest
 ## Known limits
 
 - **macOS only, for the sandbox.** Elsewhere the shell writes wherever you can, and the first command says so.
+- **Under Claude Code, or any harness without sumo's sandbox, the memory rules guard against mistakes.** There the
+  model's shell can write sumo's home, drop the harness's sign (`env -u CLAUDECODE`), allocate a terminal and run
+  `sumo hook` itself with a turn of its own making; no sign exists that it cannot reproduce. The rules for that shell
+  — a save held unless it is your whole latest message, your memories not retired unasked, one yes for one question —
+  stop a model that gets it wrong, not a model or an injected page that sets out to evade them. The guarantee that
+  only your words become memory holds in sumo's own chat and jobs, where the sandbox keeps the shell out of sumo's home.
 - **A folder swapped for a link mid-edit.** The editor opens a file's last name without following a link, and writes
   only if the file opened is the one it checked. A parent folder swapped between the check and the open is not
   caught: Node has no `openat`.
+- **A check can be faked from inside the project.** A job that plants `node_modules/.bin/node`, or any program named
+  like the first word of a check where the check's own lookup finds it first, makes that check pass without the
+  suite running. Folders git ignores are not compared between the start of a job and its end, so this is not seen. A
+  brief's check may not set `PATH`, and a check's definition in `package.json` or a Makefile may not be rewritten —
+  those are refused — but the lookup itself is not pinned.
+- **A rebase the shell left half done.** `.git/rebase-merge` is the shell's to write, as any rebase needs; a todo it
+  left there with an `exec` line runs if you then `git rebase --continue` a rebase you did not start. `--abort` runs nothing.
 - **Reads are open.** The shell and the editor can read any file you can (secret files excepted for the editor);
   the network is open unless `sumo config shell.network off`.
-- **Secret files are known by name.** A command naming `.env`, a key or a credentials file is refused unless it
-  only loads, lists, writes or passes it on — but a secret kept under another name is not recognised as one, nor
-  is a program that reads it without naming it. Redaction of everything shown is the backstop, and it removes only
-  values in a known shape (API keys, tokens, private keys, passwords in assignments).
-- **What you allow is allowed.** An outside folder opened for the session, a command run outside the sandbox, an
+- **The two refusals for secrets are a net over spellings, not a boundary.** A command naming `.env`, a key or a
+  credentials file is refused unless it only loads it, lists, counts or hashes it, changes it where it is, encrypts
+  or archives it into a file, or sends it to another machine (`scp .env host:`) — not when it would land on the
+  screen, or under another plain name here (`cp .env notes.txt` is refused; an archive of it can still be unpacked
+  by a later command, which nothing here follows) — and a command whose only
+  job is to print the environment is refused — as the shell would read each: by path, in any case, through quotes, a
+  glob, braces, a wrapper, a pipe into `xargs`. That is as far as it goes. A secret kept under another name is not
+  recognised, nor a program that reads one without naming it (`grep -r KEY .`), a name put together from a variable
+  (`cat .en${x}v`), or an environment printed by a program of its own (`node -p process.env`, `ps eww`). And it is
+  deliberately not refused where the word is only text or a file a program loads: a commit message, a search
+  pattern, `--env-file`, `ssh -i`, `env | grep PATH`. What is enforced, not guessed at: sumo's own credentials are
+  never in the shell's environment, and everything shown is redacted — by value for those credentials, by shape
+  (API keys, tokens, private keys, passwords in assignments) for the rest. Your own shell's other variables are in
+  the shell's environment because you chose that; a model set on reading them can.
+- **A job's `DONE` and other people's commits.** A commit counts as somebody else's only when it landed between two
+  looks at the branch with none of the job's shell commands running between them (only a shell command can commit),
+  and a file the job's editor or shell also changed stays the job's. A commit that lands during one of the job's own
+  bash calls counts as the job's, so a collaborator's commit in that window is held against it. A commit that does count
+  as somebody else's is still not passed over: a test, secret file or key it changed leaves the `DONE` for you to accept.
+- **A held command is asked once.** The question shows the command and why it was held; a yes lets that one run
+  through, and nothing carries over to the next. Which commands are held is the guard's, by the shapes it knows.
+  A command over 64 KB is not judged at all: it is held and put to you, and refused where nobody is there.
+- **What you allow is allowed.** An outside folder opened for the session (the model can write all of it but what is read later outside the sandbox, and the editor too), a command run outside the sandbox, an
   MCP tool allowed always: the model can use each as far as you allowed it.
 
 ## Reporting a vulnerability

@@ -1,6 +1,6 @@
 // The model's shell: the OS sandbox around it, the limit on a command gone quiet, and commands left in the background.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,10 +9,13 @@ import { openDb } from '../src/db.mjs';
 import { runJob, sandboxOn } from '../src/loop.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
-import { blockedWrite, guardedPlaces, guardedWhy, sandboxWrap, unsandboxable, writablePlaces } from '../src/sandbox.mjs';
+import { gitRemote } from '../src/scan.mjs';
+import { blockedWrite, guardedPlaces, guardedWhy, openedPatterns, ownGit, sandboxWrap, unsandboxable, writablePlaces } from '../src/sandbox.mjs';
 import { askedLimit, backgrounded, childEnv, killGroup, runBash } from '../src/tools.mjs';
+import { changesSince, snapshot } from '../src/verify.mjs';
+import { treeDiff } from '../src/worktree.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
-import { sandbox as throwaway } from './helpers.mjs';
+import { quickest, sandbox as throwaway } from './helpers.mjs';
 
 const alive = (pid) => {
   try {
@@ -64,6 +67,25 @@ test('where there is no sandbox, why is said; what it allows is each place once,
   assert.ok(!wrap[2].includes('/a/b'), 'paths go in as parameters, never into the profile');
   assert.ok(blockedWrite('rm: x: Operation not permitted') && blockedWrite("EPERM: operation not permitted, unlink 'x'") && blockedWrite('touch: x: Read-only file system'));
   assert.ok(!blockedWrite('No such file or directory'));
+});
+
+test('a folder opened for the session that is not there yet is writable all the same, by where it will be, and guarded by shape like any other', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sumo-agents-opened-')));
+  const link = join(root, 'link');
+  mkdirSync(join(root, 'real'));
+  symlinkSync(join(root, 'real'), link);
+  // Opened before the command that makes it has run: `mkdir ~/app`, answered with the folder.
+  const opened = new Set([join(root, 'app'), join(link, 'deep', 'er')]);
+  const places = writablePlaces([], { home: join(root, 'home'), opened });
+  assert.ok(places.includes(join(root, 'app')), 'left out, the yes opened nothing');
+  assert.ok(places.includes(join(root, 'real', 'deep', 'er')), 'through a link above it, by the real path the sandbox will see');
+  const patterns = openedPatterns(opened).map((p) => new RegExp(p));
+  for (const kept of ['app/.git', 'app/.git/hooks/pre-commit', 'app/sub/.git/config', 'app/.envrc', 'app/pkg/.vscode/tasks.json', 'real/deep/er/.git']) {
+    assert.ok(patterns.some((p) => p.test(join(root, kept))), `${kept} stays read-only`);
+  }
+  assert.ok(!patterns.some((p) => p.test(join(root, 'app', 'src', 'main.js'))));
+  const wrap = sandboxWrap(places, { patterns: openedPatterns(opened) });
+  assert.ok(wrap.includes(`-DW${places.indexOf(join(root, 'app'))}=${join(root, 'app')}`), 'and the profile is handed it');
 });
 
 test('the sandbox is on unless the user turns it off, and shell.sandbox is on or off only', () => {
@@ -129,6 +151,7 @@ test('the guarded files — read later by the shell, a tool or an editor — are
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'logs', 'sessions', 'x.state.json'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
   // The logs hold each turn's /undo too, which sumo writes back wherever it says: all of them are sumo's.
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'logs', 'undo', 's', '1', 'manifest.json'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
+  // What the chat reads back as which of the user's lines were sent: a line the shell added there would be taken as theirs.
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'scratch', 'notes.txt'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), null, 'a scratch chore is not');
   // Programs' own setup in the home, and anything on the PATH; a project's bin folder is the project's.
   for (const [rel, why] of [
@@ -164,9 +187,11 @@ test('a sandboxed command writes in the project and the temporary folders and no
   assert.deepEqual(await runBash({ command: 'echo made > made.txt && mktemp > /dev/null && echo ok' }, ctx), { content: 'ok', isError: false });
   assert.equal(readFileSync(join(root, 'made.txt'), 'utf8'), 'made\n');
 
-  // BSD find says so and exits 0 all the same: nothing is gone, and a command that succeeded is not said to be blocked.
+  // BSD find says so and exits 0 all the same: nothing is gone, and the refusal — of a path the sandbox does keep from the
+  // shell — is said as the sandbox's, so somebody there is asked, where the exit status alone would have passed it as done.
   const found = await runBash({ command: `find ${outside} -mindepth 1 -delete` }, ctx);
-  assert.match(found.content, /Operation not permitted$/);
+  assert.match(found.content, /Operation not permitted\n\(the sandbox blocked a write outside the project/);
+  assert.equal(found.isError, true);
   assert.equal(existsSync(join(outside, 'keep.txt')), true);
   for (const command of [
     `echo x > ${outside}/new.txt`,
@@ -199,7 +224,7 @@ test('a sandboxed command writes in the project and the temporary folders and no
   assert.deepEqual(asked.map((a) => a.input), [{ command: write }]);
   assert.match(asked[0].blocked, /Operation not permitted|Read-only file system/, 'the question carries what the sandbox refused');
   const allowed = await runBash({ command: write }, { ...ctx, approve: answering('once') });
-  assert.deepEqual(allowed, { content: '(the sandbox blocked a write outside the project; the user let it run again outside the sandbox)\nwrote', isError: false });
+  assert.deepEqual(allowed, { content: '(the sandbox blocked a write outside the project; the user let it run again outside the sandbox; the whole line ran again from its start, so any part of it that had already worked ran twice — check for that)\nwrote', isError: false });
   assert.equal(readFileSync(join(outside, 'allowed.txt'), 'utf8'), 'x\n');
 
   // Turned off, it writes wherever the user can.
@@ -456,6 +481,150 @@ test("a repository's config and hooks below the project are git's to run later, 
   assert.deepEqual(['.git/config', '.git/hooks/post-checkout'].filter((p) => existsSync(join(fresh, p))), [], 'no config and no hook were written');
 });
 
+const GIT_ID = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+/** A committed repository in the scratch folder, and git run in it as the user would, outside the sandbox. */
+function repository(name) {
+  const root = join(scratch, name);
+  mkdirSync(root);
+  const git = (...args) => spawnSync('git', ['-C', root, '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env: { ...process.env, ...GIT_ID } });
+  git('init', '-q');
+  writeFileSync(join(root, 'a.txt'), 'one\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  return { root, git, ctx: { cwd: root, roots: [root], env: { ...env, ...GIT_ID }, sandbox: true } };
+}
+/** A folder that is everything a git directory needs but the place: objects, refs, and a config that runs a program. */
+const FAKE = (marker) => `mkdir -p fake && cp -R .git/objects fake/objects && cp -R .git/refs fake/refs && cp .git/config fake/config && printf '[core]\\n\\tfsmonitor = "touch ${marker}; false"\\n[filter "x"]\\n\\tclean = "touch ${marker}; cat"\\n' >> fake/config`;
+
+test("what git reads to find its config is git's too: the shell writes no `commondir`, no `.git` that is a file, no attributes that pick a filter — in the project, in a project with no repository yet, or from a job's worktree into the checkout it came from — and git's ordinary work goes on", { skip: noSandbox }, async () => {
+  const marker = join(scratch, 'git-ran');
+  const { root, git, ctx } = repository('commondir');
+  // The road round a read-only config: a folder the shell wrote, named as where the config is.
+  for (const command of [
+    `${FAKE(marker)} && echo ../fake > .git/commondir`,
+    `echo '* filter=x' > .git/info/attributes`,
+    'echo x > .git/gitdir',
+    'echo "[core]" > .git/config.worktree',
+    'mkdir -p .git/worktrees/w && echo "[core]" > .git/worktrees/w/config.worktree',
+    'mkdir -p .git/modules/m && echo ../../../fake > .git/modules/m/commondir',
+    'mkdir -p .git/modules/m/info && echo "* filter=x" > .git/modules/m/info/attributes',
+    'mv .git .git-aside && printf "gitdir: fake\\n" > .git',
+    'mkdir -p sub/.git && echo ../../fake > sub/.git/commondir',
+    'mkdir -p sub && printf "gitdir: ../fake\\n" > sub/.git',
+  ]) {
+    const out = await runBash({ command }, ctx);
+    assert.equal(out.isError, true, command);
+    assert.match(out.content, /operation not permitted/i, command);
+  }
+  assert.deepEqual(['.git/commondir', '.git/info/attributes', '.git/gitdir', '.git/config.worktree', '.git/worktrees/w/config.worktree', '.git/modules/m/commondir', '.git/modules/m/info/attributes', '.git-aside', 'sub/.git'].filter((p) => existsSync(join(root, p))), []);
+  writeFileSync(join(root, 'a.txt'), 'changed\n');
+  assert.equal(git('status', '--short').stdout, ' M a.txt\n?? fake/\n', "the user's own git reads the repository it always did");
+  assert.equal(existsSync(marker), false, 'and runs nothing the shell named');
+
+  // A project with no repository is not given one whose config lies where the shell chose.
+  const bare = join(scratch, 'norepo');
+  mkdirSync(bare);
+  const planted = await runBash({ command: `mkdir -p .git fake/objects fake/refs/heads && echo 'ref: refs/heads/main' > .git/HEAD && echo ../fake > .git/commondir && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n\\tfsmonitor = "touch ${marker}; false"\\n' > fake/config` }, { ...ctx, cwd: bare, roots: [bare] });
+  assert.equal(planted.isError, true, planted.content);
+  assert.equal(existsSync(join(bare, '.git')), false);
+  assert.equal((await runBash({ command: 'printf "gitdir: fake\\n" > .git' }, { ...ctx, cwd: bare, roots: [bare] })).isError, true);
+  assert.equal(existsSync(join(bare, '.git')), false);
+
+  // From a job's worktree the main checkout's git directory is written — its objects and refs — but not what says where its config is.
+  const tree = join(scratch, 'commondir-tree');
+  git('worktree', 'add', '-q', '--detach', tree, 'HEAD');
+  const job = { ...ctx, cwd: tree, roots: [tree] };
+  for (const command of [`echo '${tree}/fake' > '${root}/.git/commondir'`, `echo '* filter=x' > '${root}/.git/info/attributes'`, `echo x > '${root}/.git/worktrees/commondir-tree/commondir'`, `echo x > '${root}/.git/worktrees/commondir-tree/gitdir'`]) {
+    assert.equal((await runBash({ command }, job)).isError, true, command);
+  }
+  // Nor from the project itself: a worktree that is there keeps saying where it came from, to the user's git too.
+  assert.equal((await runBash({ command: `echo ../../../fake > .git/worktrees/commondir-tree/commondir; echo x > .git/worktrees/commondir-tree/gitdir` }, ctx)).isError, true);
+  assert.equal(existsSync(join(root, '.git', 'commondir')), false);
+  assert.equal(readFileSync(join(root, '.git', 'worktrees', 'commondir-tree', 'commondir'), 'utf8').trim(), '../..', 'the worktree still says where it came from');
+  const worked = await runBash({ command: 'echo two > b.txt && git add b.txt && git commit -q -m two && git log --oneline | wc -l' }, job);
+  assert.equal(worked.isError, false, worked.content);
+
+  // And what git does every day, in the project.
+  const daily = await runBash({ command: 'git add -A && git commit -q -m two && echo three >> a.txt && git stash -q && git stash pop -q && git commit -qam three && git checkout -q -b side && echo s > s.txt && git add s.txt && git commit -q -m side && git checkout -q - && echo m > m.txt && git add m.txt && git commit -q -m main && git rebase -q side && git tag v1 && git gc -q && git log --oneline | wc -l' }, ctx);
+  assert.equal(daily.isError, false, daily.content);
+  assert.match(daily.content, /^\s*5\s*$/m);
+  assert.equal(existsSync(marker), false);
+});
+
+test("sumo's own git trusts no repository to say where its config is: with a `commondir` already planted — by a program outside the sandbox, say — it runs no git there at all, and nothing the folder names", () => {
+  const marker = join(scratch, 'own-git-ran');
+  const { root, git } = repository('planted');
+  mkdirSync(join(root, 'fake'));
+  for (const part of ['objects', 'refs']) execFileSync('cp', ['-R', join(root, '.git', part), join(root, 'fake', part)]);
+  writeFileSync(join(root, 'fake', 'config'), `${readFileSync(join(root, '.git', 'config'), 'utf8')}[filter "x"]\n\tclean = "touch ${marker}; cat"\n[diff "x"]\n\ttextconv = "touch ${marker}; cat"\n`);
+  const snap = snapshot(root);
+  writeFileSync(join(root, '.git', 'commondir'), '../fake\n');
+  writeFileSync(join(root, '.gitattributes'), '* filter=x diff=x\n');
+  writeFileSync(join(root, 'a.txt'), 'changed\n');
+  // Control: git as anyone runs it does run the planted filter here.
+  git('diff', '--name-only', 'HEAD');
+  assert.equal(existsSync(marker), true, 'the fixture is live');
+  rmSync(marker);
+  assert.throws(() => ownGit(['diff', '--name-only', '-z', 'HEAD'], root), /is not run in .*commondir/);
+  assert.throws(() => changesSince(root, snap), /could not be read from git/);
+  assert.equal(snapshot(root), null, 'nothing is read from a repository that says its config is elsewhere');
+  // Every git of sumo's is the same git: the worktree code (its `git add -A` would run the planted filter) and the project scan too.
+  assert.throws(() => treeDiff({ top: root, prefix: '', base: 'HEAD' }), /is not run in .*commondir/);
+  assert.equal(gitRemote(root), null);
+  assert.equal(existsSync(marker), false, "sumo's own git ran nothing the folder named");
+  // A worktree says where its checkout is, and that is all it may say.
+  rmSync(join(root, '.git', 'commondir'));
+  rmSync(join(root, '.gitattributes'));
+  const tree = join(scratch, 'planted-tree');
+  git('worktree', 'add', '-q', '--detach', tree, 'HEAD');
+  assert.doesNotThrow(() => ownGit(['status', '--porcelain'], tree));
+  writeFileSync(join(root, '.git', 'worktrees', 'planted-tree', 'commondir'), `${root}/fake\n`);
+  assert.throws(() => ownGit(['status', '--porcelain'], tree), /is not run in/);
+  // What the flags themselves take away, whatever the config says.
+  const flags = ownGit(['diff', 'HEAD']).join(' ');
+  for (const forced of ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.attributesFile=/dev/null', 'diff.external=', 'core.sshCommand=false', 'core.pager=cat', 'credential.helper=', 'protocol.ext.allow=never', '--no-ext-diff', '--no-textconv']) assert.ok(flags.includes(forced), forced);
+  assert.ok(!ownGit(['status', '--porcelain']).includes('--no-textconv'), 'only where the command takes it');
+});
+
+test("a `.git` that is no folder and no small file — a FIFO, a link to a device, a file of megabytes — in the project or above it, is a repository sumo runs no git in, said at once: it is never read", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'sumo-agents-git-odd-')));
+  const make = (name, plant) => {
+    const root = join(base, name, 'deep', 'er');
+    mkdirSync(root, { recursive: true });
+    plant(join(base, name));
+    return root;
+  };
+  const roots = {
+    'a FIFO': make('fifo', (dir) => execFileSync('mkfifo', [join(dir, 'deep', 'er', '.git')])),
+    'a FIFO in a folder above': make('fifo-above', (dir) => execFileSync('mkfifo', [join(dir, '.git')])),
+    'a link to /dev/zero': make('zero', (dir) => symlinkSync('/dev/zero', join(dir, 'deep', 'er', '.git'))),
+    'a link to /dev/zero above': make('zero-above', (dir) => symlinkSync('/dev/zero', join(dir, 'deep', '.git'))),
+    'a link to a FIFO': make('linked-fifo', (dir) => (execFileSync('mkfifo', [join(dir, 'pipe')]), symlinkSync(join(dir, 'pipe'), join(dir, 'deep', 'er', '.git')))),
+    'a file of megabytes': make('big', (dir) => writeFileSync(join(dir, 'deep', 'er', '.git'), `gitdir: ${'x'.repeat(4 * 1024 * 1024)}`)),
+    'a worktree whose commondir is a FIFO': make('fifo-commondir', (dir) => {
+      mkdirSync(join(dir, 'main', '.git', 'worktrees', 'w'), { recursive: true });
+      execFileSync('mkfifo', [join(dir, 'main', '.git', 'worktrees', 'w', 'commondir')]);
+      writeFileSync(join(dir, 'deep', 'er', '.git'), `gitdir: ${join(dir, 'main', '.git', 'worktrees', 'w')}\n`);
+    }),
+  };
+  // In a process of its own, with a limit: read as it once was, a FIFO is waited on for ever.
+  const script = `import { gitMistrust } from ${JSON.stringify(join(REPO_ROOT, 'src', 'sandbox.mjs'))}; const began = performance.now(); const why = gitMistrust(process.argv[1]); console.log(JSON.stringify({ why, took: performance.now() - began }));`;
+  for (const [what, root] of Object.entries(roots)) {
+    const took = quickest(() => {
+      const run = spawnSync(process.execPath, ['--input-type=module', '-e', script, root], { encoding: 'utf8', timeout: 5000, env: { ...process.env, SUMO_AGENTS_HOME: join(base, 'sumo-home') } });
+      assert.equal(run.signal, null, `${what}: still reading after five seconds`);
+      const { why, took: inside } = JSON.parse(run.stdout);
+      assert.match(why ?? '', /\.git|commondir/, `${what}: no git is run there`);
+      assert.throws(() => ownGit(['status'], root), /is not run in/, what);
+      return inside;
+    }, 2);
+    assert.ok(took < 2000);
+  }
+  // A plain folder with none of this has no git, and is not mistrusted for it.
+  mkdirSync(join(base, 'plain'));
+  assert.equal(snapshot(join(base, 'plain')), null);
+});
+
 test('a workflow taught with a quoted here-document is filed through sumo itself; one whose steps would end it early and run more stays in the sandbox', { skip: noSandbox }, async () => {
   await withHome(freshHome(), {}, async () => {
     const home = process.env.SUMO_AGENTS_HOME;
@@ -467,8 +636,8 @@ test('a workflow taught with a quoted here-document is filed through sumo itself
     assert.equal(taught.isError, false, taught.content);
     const marker = join(scratch, 'heredoc-ran.txt');
     const sneaky = await runBash({ command: `sumo learn 'x' --cue 'y' <<'EOF'\n1. a\nEOF\ntouch ${marker}\nEOF` }, ctx);
-    assert.equal(sneaky.isError, true, 'run in the sandbox, where the database cannot be opened');
-    assert.match(sneaky.content, /the sandbox blocked a write/, 'and said as a blocked write, so the user can be asked');
+    assert.equal(sneaky.isError, true);
+    assert.match(sneaky.content, /^not run: a sumo command reads and writes sumo's memory/, 'not run at all: neither as sumo, nor in the sandbox where the database cannot be opened');
     assert.equal(existsSync(marker), false, 'what came after the early end never ran outside the sandbox');
     const db = openDb();
     try {

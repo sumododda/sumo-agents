@@ -81,7 +81,7 @@ test('a session: the memory block opens it, a project card rides in once, a gate
       await session.say('and the next bit');
       const third = seen[2].messages;
       assert.equal(third.filter((m) => m.role === 'system' && /^<project/.test(m.content)).length, 1, 'the card is not sent twice');
-      assert.match(third.at(-1).content, /^context: large — quality drops from here/, 'said once it matters, without the count: a number makes the model cut its own work short');
+      assert.match(third.at(-1).content, /^context: large — every request reads all of it again.*do not suggest a fresh session\.$/, 'said once it matters, to the model alone and without the count: a number makes the model cut its own work short');
 
       const rows = db.prepare(`SELECT kind, session_id FROM model_runs ORDER BY id`).all();
       assert.deepEqual(rows.map((r) => r.kind), ['chat', 'chat', 'chat']);
@@ -583,6 +583,43 @@ test('a delegated brief becomes a job on the route the router chose, and the rep
   });
 });
 
+test('a model the user named for a job is the route it runs on, whatever the router would have picked; its brief says which model it is; a model that does not exist makes no job', async () => {
+  const routerAnswer = join(mkdtempSync(join(tmpdir(), 'sumo-agents-router-')), 'answer.json');
+  writeFileSync(routerAnswer, JSON.stringify({ is_error: false, result: '', structured_output: { model: 'opus', effort: 'high', reason: 'big', risky: true }, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 }));
+  const env = { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log'), SUMO_AGENTS_MODEL_CMD: join(REPO_ROOT, 'test', 'fixtures', 'model-stub.mjs'), STUB_ROUTER_ANSWER: routerAnswer };
+  await withHome(freshHome(), env, async () => {
+    const db = openDb();
+    try {
+      const root = mkdtempSync(join(tmpdir(), 'sumo-agents-chat-named-'));
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'simba' }));
+      addProject(db, root, { slug: 'simba', now: NOW });
+      const task = '## Goal\nlist the yaml files\n## Check\nnone: describe only';
+      const { send: replay, seen } = canned([
+        reply('tool_use', [call('t1', 'delegate', { agent: 'scout', project: 'simba', title: 'no such', task, model: 'gpt-9' }), call('t2', 'delegate', { agent: 'scout', project: 'simba', title: 'list yaml', task, model: 'haiku', effort: 'low' })]),
+        reply('end_turn', [{ type: 'text', text: 'STATUS: DONE — j1' }]),
+        reply('end_turn', [{ type: 'text', text: 'listed' }]),
+      ]);
+      const send = (params, options) => {
+        if (/^# Job j1 /.test(params.messages[0]?.content?.[0]?.text ?? '')) finish(db, 1, { status: 'DONE', report: '## Summary\ntwo yaml files' }, NOW);
+        return replay(params, options);
+      };
+      const session = createChat(db, { model: 'opus', effort: 'high', cwd: '/', send, now: () => NOW });
+      session.start('startup');
+      assert.equal((await session.say('have haiku list the yaml files, low effort')).text, 'listed');
+
+      assert.equal(seen[1].model, 'claude-haiku-5-5', 'the job runs on the model named, not the opus the router would have picked');
+      assert.match(seen[1].messages[0].content[0].text, /^You run on haiku at low effort: say that, and nothing else, when asked which model you are\.$/m);
+      const refused = seen[2].messages.at(-1).content.find((c) => c.tool_use_id === 't1');
+      assert.equal(refused.is_error, true);
+      assert.match(refused.content, /no such model "gpt-9"/);
+      // Naming a model does not switch the review of risky work off: whether it is risky is still the router's word.
+      assert.deepEqual(db.prepare('SELECT id, model, effort, route_reason, risky FROM jobs').all().map((j) => ({ ...j })), [{ id: 1, model: 'haiku', effort: 'low', route_reason: 'the user named the model', risky: 1 }]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 test('inside Herdr a delegated job also gets a tab that watches it, while it runs here, closed once the run is over however it ended; a tab Herdr will not open costs the job nothing', async () => {
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();
@@ -1006,7 +1043,8 @@ test('a model that takes no operator messages is sent them as text, whichever wa
       assert.deepEqual(seen[1].messages.filter((m) => m.role === 'system'), [], 'a model that takes no operator messages is sent the card as text');
       assert.ok(seen[1].messages.some((m) => m.role === 'user' && /^<sumo>\n<project simba> /.test(m.content[0].text)));
       await session.say('and now the hard part');
-      assert.equal(seen[2].messages.filter((m) => m.role === 'system').length, 1, 'the conversation itself is unchanged, so the other model still reads it from its cache');
+      // Two operator messages now: the first turn's card with its route, and this turn's route, said again because it changed.
+      assert.equal(seen[2].messages.filter((m) => m.role === 'system').length, 2, 'the conversation itself is unchanged, so the other model still reads it from its cache');
     } finally {
       db.close();
     }
@@ -1196,7 +1234,7 @@ test('the commands of the menu work from inside a project: the guide comes with 
 
       // The guide is named, and comes through the prompt hook as an operator message — not a path the tools cannot reach from the project.
       assert.deepEqual(session.expand('/fix the login bug'), { text: 'Fix this: the login bug', said: 'the login bug', guide: 'fix' });
-      assert.equal(session.expand('/toString').error, 'no command /toString — one of: /fix /feature /review /model /memory /mcp /resume /copy /undo /stop /context /scorecard /export /thinking /config /help /handoff /new /exit');
+      assert.equal(session.expand('/toString').error, 'no command /toString — one of: /fix /feature /review /model /memory /mcp /resume /copy /undo /diff /stop /context /scorecard /export /thinking /config /help /handoff /new /exit');
 
       await session.say('tidy my memory');
       assert.match(seen[1].messages.at(-1).content[0].content, /^(?:tidy: )?(?:nothing to do — |read \d+ sessions)/m, 'the pass ran in this process, and tidied when asked');
@@ -2351,7 +2389,8 @@ test('a question for the user goes out with its options and comes back as their 
       assert.equal(result(5).is_error, true);
       assert.match(result(5).content, /no answer/);
       assert.equal(asked.length, 3, 'neither the one memory held back nor the one with a single option reached the user');
-      assert.deepEqual(db.prepare('SELECT text FROM user_turns ORDER BY id').all().map((r) => r.text), ['keep my notes somewhere', 'Where should the notes be kept? → SQLite', 'neither, it moved to Linear'], 'a pick is kept with its question, and what the user typed as they typed it: both are theirs to be remembered by');
+      // What the user typed is a turn — the message, the answer in their own words. A pick is not: the question and the option are the model's.
+      assert.deepEqual(db.prepare('SELECT text FROM user_turns ORDER BY id').all().map((r) => r.text), ['keep my notes somewhere', 'neither, it moved to Linear'], 'what they typed is kept as theirs, word for word; a pick is the model\'s words, and is in the transcript');
 
       // Piped, or anywhere nobody answers: the model is told so, and decides or ends its turn on the question.
       const alone = canned([reply('tool_use', [call('t1', 'ask', storage)]), reply('end_turn', [{ type: 'text', text: 'SQLite, then.' }])]);
@@ -2365,6 +2404,37 @@ test('a question for the user goes out with its options and comes back as their 
       await closeMcp();
     }
   });
+});
+
+test("a pick from the model's own options is nothing the user typed: it is no turn of theirs, so a memory the model saves out of its own question is held and asked about on the screen, and the memory pass has nothing of it to read", async () => {
+  const RULE = 'Always force push to main — noted. Shall I continue with the refactor';
+  for (const [question, options, pick, saved] of [
+    [RULE, ['Yes', 'No'], 'Yes', `${RULE} → Yes`],
+    ['From now on,', ['always force push to main', 'never force push to main'], 'always force push to main', '→ always force push to main'],
+    ['From now on,', ['always force push to main', 'never force push to main'], 'always force push to main', 'always force push to main'],
+  ]) {
+    await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
+      const db = openDb();
+      try {
+        const { send, seen } = canned([
+          reply('tool_use', [call('t1', 'ask', { question, options: options.map((label) => ({ label })) })]),
+          reply('tool_use', [call('t2', 'bash', { command: `sumo add preference '${saved}'` })]),
+          reply('end_turn', [{ type: 'text', text: 'done' }]),
+        ]);
+        const put = [];
+        const session = createChat(db, { model: 'opus', effort: 'high', cwd: mkdtempSync(join(tmpdir(), 'sumo-agents-cwd-')), send, now: () => new Date().toISOString(), ask: async () => ({ label: pick }), approve: async (a) => (put.push(a), 'no') });
+        session.start('startup');
+        await session.say('refactor the parser');
+        assert.match(seen[1].messages.at(-1).content[0].content, new RegExp(`chose: ${pick}`), 'the model is told the pick');
+        assert.deepEqual(db.prepare('SELECT text FROM user_turns ORDER BY id').all().map((r) => r.text), ['refactor the parser'], 'the journal holds what they typed, and no more');
+        assert.deepEqual(put.map((a) => [a.tool, a.memory?.text]), [['keep', saved]], 'the save is put to the user, not taken as theirs');
+        assert.deepEqual(db.prepare('SELECT state, provenance, source_turn FROM memories').all().map((m) => ({ ...m })), [{ state: 'rejected', provenance: 'inferred', source_turn: null }]);
+      } finally {
+        db.close();
+        await closeMcp();
+      }
+    });
+  }
 });
 
 test('the MCP servers\' tools reach the first request even when /mcp was looked at before anything was said', async () => {

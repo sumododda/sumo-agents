@@ -706,10 +706,19 @@ export async function reportOf(doctorLines, { now = new Date() } = {}) {
   return redact(parts.join('\n')).text;
 }
 
-/** A whole number above zero, as `-n` and `--budget` take it; anything else is refused with `message`. */
+/** The largest count a command line takes: lines, days, tokens. Past it a number is a slip of the keys, or one SQLite and a date cannot hold. */
+const MOST = 1_000_000;
+/**
+ * A whole number above zero, as `-n` and `--budget` take it; anything else is refused with `message` — a usage error, so
+ * the exit says the command line was wrong. One past `MOST` is refused the same way, with the bound: 99999999999999999999
+ * is no integer a database or a calendar takes, and reached them as "datatype mismatch" and "Invalid time value".
+ */
 export function positiveInteger(raw, message) {
+  // Digits and nothing else: read as a number, "1e3", "0x10", " 5" and "+5" were each a count nobody typed.
+  if (!/^\d+$/.test(String(raw))) throw new UsageError(message);
   const n = Number(raw);
-  if (!(Number.isInteger(n) && n > 0)) throw new UsageError(message);
+  if (!(Number.isSafeInteger(n) && n > 0)) throw new UsageError(n > MOST ? `${message}, ${MOST.toLocaleString('en-US')} at most` : message);
+  if (n > MOST) throw new UsageError(`${message}, ${MOST.toLocaleString('en-US')} at most`);
   return n;
 }
 

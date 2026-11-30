@@ -163,7 +163,9 @@ test("the finish tool answers the same way: a worker's first DONE comes back wit
         seen.push(structuredClone(params));
         return replies.shift();
       };
-      const outcome = await runJob(db, job.id, { send });
+      // Once the job has closed itself nothing more is sent: what its last call was answered with is heard as the run hears it.
+      const answered = new Map();
+      const outcome = await runJob(db, job.id, { send, onResult: (made, result) => answered.set(made.id, result) });
 
       const checked = seen[1].messages.at(-1).content[0];
       assert.equal(checked.is_error, true, 'the job is still open: the call did not close it');
@@ -171,8 +173,9 @@ test("the finish tool answers the same way: a worker's first DONE comes back wit
       assert.match(checked.content, /## The task\n## Goal\nMake the thing return 2\./);
       assert.match(checked.content, /src\.js \| 2 \+-/);
       for (const line of CHECKLIST) assert.ok(checked.content.includes(line), line);
-      const closed = seen[2].messages.at(-1).content[0];
-      assert.equal(closed.is_error, false, closed.content);
+      const closed = answered.get('f2');
+      assert.equal(closed.isError, false, closed.content);
+      assert.equal(seen.length, 2, 'the job closed itself: no request follows');
       assert.match(closed.content, new RegExp(`^STATUS: DONE — j${job.id}$`, 'm'));
       assert.equal(outcome.job.status, 'done');
       assert.equal(getJob(db, job.id).status, 'done');

@@ -6,7 +6,7 @@ import { describeApiError, effortOn, laneOf, MODEL_IDS, modelId, modelName, offL
 import { converseCursor } from './cursor.mjs';
 import { getMeta, tx } from './db.mjs';
 import { handleEvent } from './hooks.mjs';
-import { ASK_TO_ACCEPT, brief, getJob, noteOutsideRead, planOf, readState, runLockFile, settle, takeInbox, toldToClose, treeOf } from './jobs.mjs';
+import { ASK_TO_ACCEPT, brief, getJob, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, takeInbox, toldToClose, treeOf } from './jobs.mjs';
 import { isJobTool, jobTools, runJobTool } from './jobtools.mjs';
 import { takeLock } from './lock.mjs';
 import { DECLINED, gateMcp, isMcpTool, mcpReady, runMcpTool, TOOL_SEARCH } from './mcp.mjs';
@@ -17,7 +17,7 @@ import { paths, REPO_ROOT } from './paths.mjs';
 import { getProject } from './projects.mjs';
 import { noteSessionOutside } from './sessions.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
-import { ASK_TOOL, BASH_TOOL, childEnv, EDITOR_TOOL, INTERRUPTED, killGroup, runTool } from './tools.mjs';
+import { ASK_TOOL, BASH_TOOL, childEnv, digest, EDITOR_TOOL, INTERRUPTED, killGroup, runTool } from './tools.mjs';
 import { changesSince, diffStat, verdictLines } from './verify.mjs';
 import { isWebCall, isWebResult, isWebTool, WEB_TOOLS, webResult } from './web.mjs';
 
@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT_MS = 600_000;
 const BETAS = ['context-management-2025-06-27'];
 /** What a tool call is answered with when the reply that made it ended before the call was whole. */
 const CUT_OFF = 'not run: the reply was cut off before this call was complete';
+/** Said once with those answers, and the conversation goes on: a call too long for one reply can be made in parts. */
+const CUT_SHORT = 'Your reply reached the output limit inside that call, so it was not run. Make it again, smaller: a long file in several edits, a long report shorter. A second reply cut off this way ends the run.';
 /**
  * A request sent again after the API or the connection gave way, not the request: how many times, and the wait between
  * tries, doubling from the base to the cap. Every try is the loop's — the client's own would be waited on with nothing
@@ -51,10 +53,25 @@ export const QUIET_RETRIES = 2;
 /** The same call with the same input and the same answer, over and over: said to the model at the third, and the run stopped at the fifth. */
 const REPEAT_NUDGE_AT = 3;
 const REPEAT_STOP_AT = 5;
+/**
+ * A wait is not a loop: a command that sleeps and looks again — at a build's log, a server coming up — gets the same answer
+ * until the thing it waits on is done, and so does a look at the log of something the conversation left running in the background.
+ * The shell's own message for a quiet command says to do exactly that. Such a call is told to wait longer in one go, and is
+ * stopped only here: at a minute a look that is forty minutes, and the budget and the clock hold it long before.
+ */
+const WAIT_STOP_AT = 40;
+/**
+ * `sleep N` or `wait` where a command stands: at the start of the command or of a line of it, after `;`, `&`, `|` or `(`, or
+ * after the `do`, `then` or `else` of a loop that waits (`until grep -q done log; do sleep 5; done`) — never the word in an
+ * argument (`grep wait x`, `echo sleep 5`).
+ */
+const WAITS = /(?:^|[;&|(\n]|(?:^|[;&|(\s])(?:do|then|else)\s)\s*(?:sleep\s+\S|wait(?:\s|;|&|$))/;
+/** A look at the log of something this conversation left running: `tail` or `cat` of a file where those logs are kept (`ctx.spill`), while one runs. */
+const readsLog = (command, ctx) => (ctx?.background?.size ?? 0) > 0 && Boolean(ctx.spill) && /(?:^|;|&&|\|\||\|)\s*(?:tail|cat)\s/.test(command) && command.includes(`${ctx.spill}/`);
 /** A round of two to four calls gone round with the same input and the same answers is a loop too: said and stopped at the same counts. */
 const ROUND_SIZES = [2, 3, 4];
 /** The calls kept to find a round in: the longest round, gone round as often as it takes to stop it. */
-const TRAIL_LENGTH = ROUND_SIZES.at(-1) * REPEAT_STOP_AT;
+const TRAIL_LENGTH = ROUND_SIZES.at(-1) * WAIT_STOP_AT;
 /** The editor's commands that change a file, and how many changes to one file in a run are enough before the model is told to step back. */
 const CHANGES = ['str_replace', 'insert', 'create'];
 const EDITS_NOTE_AFTER = 10;
@@ -279,6 +296,13 @@ const PLAN_AGAIN = (plan) => `Your plan, as your latest checklist note has it �
 
 /** Said once to a job that ended its turn with the job still open: it finished the work but never said so. */
 const UNCLOSED = 'You ended without closing the job. Call `finish` now — DONE or FAILED, with your report — or `ask` if you are blocked.';
+/** The stops sumo itself makes of a run that is going nowhere. The job is still open after one, and nobody would know how it stands. */
+const BRAKES = new Set(['loop', 'max_tokens', 'refusal', 'advisor', 'declined']);
+/** Said once to a job a brake stopped: it gets these last requests to close itself, as one near its turn limit does. */
+const BRAKED = (why) =>
+  `Sumo ${why}. This run is over; it has ${CLOSING_TURNS} requests left, to close the job and nothing else: call \`finish\` now — FAILED, with where things stand and what remains; DONE only if the work is finished and verified — or \`ask\` if only the user can unblock it.`;
+/** The call sumo makes for a worker before its first request: the baseline, taken in code instead of costing a turn. */
+const BASELINE_FIRST = { type: 'tool_use', id: 'sumo_baseline', name: 'baseline', input: {} };
 
 /**
  * A cache breakpoint rides on the last block of the last message that can carry one, so each turn reads everything
@@ -388,6 +412,7 @@ function contextOf(model, usage) {
   const last = usageOf(model, usage?.iterations?.findLast((entry) => entry.type === 'message') ?? usage);
   return last.inputTokens + last.outputTokens;
 }
+const waitedAgain = (count) => `\n[sumo: the same answer ${count} times in a row. If you are waiting on something, wait longer in one call — a longer \`sleep\` before you look — rather than look again at once; at ${WAIT_STOP_AT} the run is stopped.]`;
 const repeated = (count) => `\n[sumo: this is the same call with the same answer, ${count} times in a row — doing it again changes nothing. Do something else, or stop and say what blocks you.]`;
 const roundAgain = ({ size, rounds }) => `\n[sumo: these ${size} calls, with the same input and the same answers in the same order, ${rounds} times in a row — going round them again changes nothing. Do something else, or stop and say what blocks you.]`;
 const editedOften = (path, count) => `\n[sumo: this is change ${count} to ${path} in this run — step back: view the whole region you are changing, then make it right in one edit.]`;
@@ -433,6 +458,8 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
   const repeat = { key: null, count: 0 };
   /** The last calls made, by name and input, to find a round in; and how many times the editor changed each file. */
   const trail = [];
+  /** Beside each of them, whether it was a wait. */
+  const waited = [];
   const edited = new Map();
   /** How many times each error has come back from a failed command, and the last calls made, as the local model is shown them. */
   const errors = new Map();
@@ -450,18 +477,24 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
       // a few calls gone round with the same answers. A file changed again and again is said once, and the run goes on; so is the
       // same error back from failed commands, try after try, whatever else the commands did.
       let looping = false;
+      let waiting = false;
       for (const [i, call] of calls.entries()) {
-        const key = sameAs(call, results[i]);
+        // Kept as a digest: forty rounds of answers are not held whole to be compared.
+        const key = digest(sameAs(call, results[i]));
         const error = call.name === BASH_TOOL.name && results[i].is_error ? errorOf(results[i].content) : null;
+        const waits = call.name === BASH_TOOL.name && (WAITS.test(String(call.input?.command ?? '')) || readsLog(String(call.input?.command ?? ''), ctx));
         repeat.count = key === repeat.key ? repeat.count + 1 : 1;
         repeat.key = key;
-        if (repeat.count >= REPEAT_STOP_AT) looping = true;
-        else if (repeat.count >= REPEAT_NUDGE_AT) results[i] = { ...results[i], content: `${results[i].content}${repeated(repeat.count)}` };
+        if (repeat.count >= (waits ? WAIT_STOP_AT : REPEAT_STOP_AT)) [looping, waiting] = [true, waits];
+        else if (waits ? repeat.count === REPEAT_NUDGE_AT || repeat.count % 10 === 0 : repeat.count >= REPEAT_NUDGE_AT) results[i] = { ...results[i], content: `${results[i].content}${waits ? waitedAgain(repeat.count) : repeated(repeat.count)}` };
         trail.push(key);
-        if (trail.length > TRAIL_LENGTH) trail.shift();
+        waited.push(waits);
+        if (trail.length > TRAIL_LENGTH) [trail, waited].forEach((kept) => kept.shift());
         const round = roundOf(trail);
-        if (round && round.rounds >= REPEAT_STOP_AT) looping = true;
-        else if (round && round.rounds >= REPEAT_NUDGE_AT) results[i] = { ...results[i], content: `${results[i].content}${roundAgain(round)}` };
+        // A round with a wait in it — sleep, then look — is a wait too.
+        const patient = round !== null && waited.slice(-round.size).some(Boolean);
+        if (round && round.rounds >= (patient ? WAIT_STOP_AT : REPEAT_STOP_AT)) [looping, waiting] = [true, patient];
+        else if (round && (patient ? round.rounds === REPEAT_NUDGE_AT || round.rounds % 10 === 0 : round.rounds >= REPEAT_NUDGE_AT)) results[i] = { ...results[i], content: `${results[i].content}${patient ? waitedAgain(round.rounds) : roundAgain(round)}` };
         if (call.name === EDITOR_TOOL.name && CHANGES.includes(call.input?.command) && !results[i].is_error) {
           const path = resolve(ctx?.cwd ?? '', String(call.input.path));
           const count = (edited.get(path) ?? 0) + 1;
@@ -480,7 +513,7 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
       }
       // A model the user has said no to, again and again: each no is final, and three of them end the conversation.
       declined += results.filter((r) => r.content === DECLINED).length;
-      return { looping, declined: declined >= DECLINE_STOP_AT };
+      return { looping, waiting, declined: declined >= DECLINE_STOP_AT };
     },
     // Every so many requests a job's last calls are put to the local model — free, and never for longer than its cap; a yes rides on the last answer, with why.
     async circles(turns, results, signal) {
@@ -526,11 +559,18 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
  * handed them and answers why, or null. `remind` is asked, with the request
  * count, at each round of tool results, for a text to say after them — or nothing.
  * `toldLast` comes back true when the conversation was told it had three requests left.
+ * `closed` is asked after each round of tool calls whether what the conversation
+ * was for is over — a job that closed itself — and nothing more is sent once it
+ * is: the stop is `closed`. `maxTurns` is how many requests this run may make.
+ * With `resumeCut`, a reply cut off at the output limit inside a tool call is told
+ * so and the conversation goes on, once — a job has nobody there to say "go on".
  */
-export async function converse(db, params, { send = sendToApi, ctx, ledger, beforeTool = null, concurrent = null, onText = null, onThinking = null, onTool = null, onOutput = null, onResult = null, onTurn = null, onRetry = null, onCompact = null, inbox = null, signal = null, retry = RETRY, compact = null, budget = null, clock = null, circling = null, remind = null, now = () => new Date().toISOString() }) {
+export async function converse(db, params, { send = sendToApi, ctx, ledger, beforeTool = null, concurrent = null, onText = null, onThinking = null, onTool = null, onOutput = null, onResult = null, onTurn = null, onRetry = null, onCompact = null, inbox = null, signal = null, retry = RETRY, compact = null, budget = null, clock = null, circling = null, remind = null, closed = null, maxTurns = MAX_TURNS, resumeCut = false, now = () => new Date().toISOString() }) {
   const totals = { inputTokens: 0, outputTokens: 0, costUsd: 0, toolCalls: 0, contextTokens: 0 };
   let turns = 0;
   let stop = 'max_turns';
+  /** Whether a reply was already cut off inside a tool call and the conversation went on: once a run. */
+  let cutShort = false;
   /** What the API said with a refusal: the category, when it gave one. */
   let stopDetail = null;
   let text = '';
@@ -606,7 +646,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     }
   }
 
-  while (turns < MAX_TURNS) {
+  while (turns < maxTurns) {
     if (signal?.aborted) return interrupted();
     // A job that has spent its budget sends nothing more: the last round it made is answered, and the run ends there.
     if (overBudget()) {
@@ -697,7 +737,14 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     const calls = refused ? [] : response.content.filter((b) => b.type === 'tool_use');
     if (response.stop_reason !== 'tool_use') {
       // A reply cut off inside a tool call still carries the call; it is not run, and it is answered like any other.
-      if (calls.length > 0) params.messages.push({ role: 'user', content: calls.map((call) => ({ type: 'tool_result', tool_use_id: call.id, content: CUT_OFF, is_error: true })) });
+      const unrun = calls.map((call) => ({ type: 'tool_result', tool_use_id: call.id, content: CUT_OFF, is_error: true }));
+      // Cut off at the output limit, the model is told so and makes the call again, smaller — once: a second cut ends the run as the first used to.
+      if (resumeCut && calls.length > 0 && response.stop_reason === 'max_tokens' && !cutShort) {
+        cutShort = true;
+        params.messages.push({ role: 'user', content: [...unrun, { type: 'text', text: CUT_SHORT }] });
+        continue;
+      }
+      if (calls.length > 0) params.messages.push({ role: 'user', content: unrun });
       stop = response.stop_reason;
       break;
     }
@@ -706,6 +753,9 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     const answer = async (call) => {
       if (overTime()) return { type: 'tool_result', tool_use_id: call.id, content: 'not run: the job reached its time limit', is_error: true };
       if (signal?.aborted) return { type: 'tool_result', tool_use_id: call.id, content: 'not run: interrupted by the user', is_error: true };
+      // A call that follows `finish` or `ask` in the same reply: the job closed with the call before it, and an edit made now
+      // would change the tree a DONE was just verified on, or go on working while the user is asked.
+      if (closed?.()) return { type: 'tool_result', tool_use_id: call.id, content: 'not run: the job is closed — nothing runs after the `finish` or `ask` that closed it', is_error: true };
       onTool?.(call);
       let out;
       try {
@@ -727,11 +777,19 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
       stop = 'interrupted';
       break;
     }
+    // What the conversation was for is over — a job closed itself with `finish`, or stopped on a question with `ask`: nothing more is
+    // sent. A request more would only buy the model's goodbye, and after `ask` it went on working while the user was still being asked.
+    if (closed?.()) {
+      params.messages.push({ role: 'user', content: results });
+      stop = 'closed';
+      break;
+    }
     // The advisor asked again and again is the same, and its tool cannot be taken away: the model is told so once, and then stopped.
     const marked = watch.mark(calls, results);
     if (marked.looping || advisor.asked >= ADVISOR_STOP_AT || marked.declined) {
       params.messages.push({ role: 'user', content: results });
       stop = marked.looping ? 'loop' : marked.declined ? 'declined' : 'advisor';
+      if (marked.looping && marked.waiting) stopDetail = 'waiting';
       break;
     }
     await watch.circles(turns, results, signal);
@@ -830,6 +888,12 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
   // and with the job's own project in scope whether or not its card came up in the session.
   // A call on Cursor is handed its run's own signal, which also ends when that run does; on Claude, the job's.
   const gate = (call, { signal: until = signal } = {}) => {
+    // Where the branch stands is looked at before each call: a commit that lands while no shell command of the job's ran is somebody
+    // else's, and what it changed is not judged as the job's (`seeHead`, src/jobs.mjs).
+    if (job.agent === 'worker') {
+      const edits = call.name === EDITOR_TOOL.name && CHANGES.includes(call.input?.command) && typeof call.input?.path === 'string' ? [resolve(ctx.cwd, call.input.path)] : [];
+      seeHead(db, id, { shell: call.name === BASH_TOOL.name || ctx.background.size > 0, edits });
+    }
     if (isJobTool(call)) return runJobTool(call, { job, ctx, signal: until });
     if (isMcpTool(call.name)) return gateMcp(call, { approve, signal: until, job: id });
     if (call.name !== BASH_TOOL.name) return null;
@@ -860,8 +924,22 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     });
     const registry = await Promise.race([mcpReady(), stopped]);
     signal?.removeEventListener('abort', cancelSetup);
-    const params = jobParams({ job, text: brief(db, id), system: withServers(systemPrompt(), registry), mcp: registry?.tools(), advisor });
     onStart?.(job);
+    // A worker's baseline is taken here, before its first request, instead of costing it a turn to ask: the project's checks as they
+    // stand, run in the job's sandbox by the same command the `baseline` tool runs, and shown to whoever watches as that call. Its
+    // brief then carries what they found. One that cannot be taken — files already changed, as in a run picked up again — is said there too.
+    let baselined = '';
+    if (job.agent === 'worker') {
+      seeHead(db, id, { shell: false });
+      const record = readState(db, id);
+      if (record && !record.baseline && job.status === 'running' && !signal?.aborted) {
+        onTool?.(BASELINE_FIRST);
+        const taken = await runJobTool(BASELINE_FIRST, { job, ctx, signal });
+        onResult?.(BASELINE_FIRST, taken);
+        if (!(readState(db, id)?.baseline?.length > 0)) baselined = `\n\n## Baseline\n${taken.content}`;
+      }
+    }
+    const params = jobParams({ job, text: `${brief(db, id)}${baselined}`, system: withServers(systemPrompt(), registry), mcp: registry?.tools(), advisor });
     // A job that outgrows the context is summarized and goes on; its brief is on disk for whatever the summary left out, and what code
     // recorded of its work is said after the summary.
     const compact = { at: COMPACT_AT, instructions: COMPACT_INSTRUCTIONS, brief: `Your brief, whole, is printed by: sumo job brief ${id}`, state: () => jobWork(db, id, ctx.cwd) };
@@ -891,17 +969,35 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
       noteOutsideRead(db, id, 'web_search');
       noteSessionOutside(db, job.session_id, 'web_search');
     }
-    const run = () =>
+    // The job closes itself — `finish` — or stops on a question — `ask`: either way its status is no longer `running`, and the conversation ends there.
+    // A run started on a job still waiting for its answer goes on as it always did: only a change from how it began ends it.
+    const stillRunning = () => getJob(db, id).status === 'running';
+    const closed = () => {
+      const { status } = getJob(db, id);
+      return status !== 'running' && (status !== 'needs_input' || job.status === 'running');
+    };
+    const run = (maxTurns = MAX_TURNS) =>
       onCursor
-        ? converseCursor(db, params, { ctx, ledger, beforeTool: gate, onTool: told, onResult, signal, budget, clock, circling, remind, inbox: heard, now, sdk: cursorSdk })
-        : converse(db, params, { send, now, signal, onTool: told, onResult, onTurn, onThinking, onRetry, onCompact, compact, budget, clock, circling, remind, inbox: heard, beforeTool: gate, ctx, ledger });
-    let outcome = await run();
-    if (outcome.stop === 'end_turn' && getJob(db, id).status === 'running') {
-      params.messages.push({ role: 'user', content: [{ type: 'text', text: UNCLOSED }] });
+        ? converseCursor(db, params, { ctx, ledger, beforeTool: gate, onTool: told, onResult, signal, budget, clock, circling, remind, closed, inbox: heard, now, sdk: cursorSdk })
+        : converse(db, params, { send, now, signal, onTool: told, onResult, onTurn, onThinking, onRetry, onCompact, compact, budget, clock, circling, remind, closed, maxTurns, resumeCut: true, inbox: heard, beforeTool: gate, ctx, ledger });
+    /** The conversation gone on with `text` said to it, and both runs counted as one. On Claude the text joins the last answers, where there are any: two turns of the user's in a row say nothing more. */
+    const again = async (text, maxTurns) => {
+      const last = params.messages.at(-1);
+      if (!onCursor && last?.role === 'user' && Array.isArray(last.content)) last.content.push({ type: 'text', text });
+      else params.messages.push({ role: 'user', content: [{ type: 'text', text }] });
       if (budget) budget.spent = outcome.totals.costUsd;
-      const more = await run();
+      const more = await run(maxTurns);
       const totals = Object.fromEntries(Object.keys(more.totals).map((k) => [k, k === 'contextTokens' ? more.totals[k] : outcome.totals[k] + more.totals[k]]));
-      outcome = { ...more, turns: outcome.turns + more.turns, text: more.text || outcome.text, totals, toldLast: outcome.toldLast || more.toldLast };
+      return { ...more, turns: outcome.turns + more.turns, text: more.text || outcome.text, totals, toldLast: outcome.toldLast || more.toldLast };
+    };
+    let outcome = await run();
+    if (outcome.stop === 'end_turn' && stillRunning()) outcome = await again(UNCLOSED);
+    // A brake stopped it with the job still open: it is given what a job near its turn limit is given — a few requests to close itself,
+    // FAILED with a report — so the job does not stand `running` until somebody closes it by hand. Why it was stopped stays the run's stop.
+    if (BRAKES.has(outcome.stop) && stillRunning() && !signal?.aborted) {
+      const { stop, stopDetail } = outcome;
+      const last = await again(BRAKED(stopReason(stop, stopDetail)), CLOSING_TURNS);
+      outcome = ['error', 'interrupted', 'budget', 'time'].includes(last.stop) ? last : { ...last, stop, stopDetail };
     }
     if (deadline.signal.aborted && signal.reason === deadline.signal.reason) outcome.stop = 'time';
     // Kept for what follows the job: one told here to close near a limit is not retried past it (`followUp`, src/jobs.mjs).
@@ -909,7 +1005,10 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     // What it left running in the background goes before its worktree is settled: still running, it would write into a tree being
     // brought back and removed, or be there when the change lands in the project.
     for (const group of ctx.background) killGroup(group);
-    const settled = await settle(db, id, now?.());
+    // The run's last look at the branch: what is committed from here on, with the job at rest, is nobody's shell command.
+    if (job.agent === 'worker') seeHead(db, id, { shell: false });
+    // With whoever is there to ask: a change that holds guarded files is theirs to allow (`applyTree`, src/jobs.mjs).
+    const settled = await settle(db, id, now?.(), { approve: approve && ((ask) => approve({ ...ask, job: id })) });
     return { ...outcome, job: getJob(db, id), settled };
   } finally {
     clearTimeout(timer);
@@ -991,6 +1090,7 @@ export function stopReason(stop, detail = null) {
   if (stop === 'max_tokens') return 'stopped: a reply hit the output limit';
   if (stop === 'model_context_window_exceeded') return 'stopped: the conversation no longer fits in the model\'s context';
   if (stop === 'max_turns') return `stopped: ${MAX_TURNS} turns without an end`;
+  if (stop === 'loop' && detail === 'waiting') return `stopped: the same wait, with the same answer, was made ${WAIT_STOP_AT} times in a row`;
   if (stop === 'loop') return `stopped: the same call, or the same round of calls, was made ${REPEAT_STOP_AT} times in a row`;
   if (stop === 'budget') return 'stopped: the job reached its budget — Jobs › Budget, on the settings page (sumo config), sets it; 0 for none';
   if (stop === 'time') return 'stopped: the job reached its time limit — Jobs › Time limit, on the settings page (sumo config), sets it; 0 for none';

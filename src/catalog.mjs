@@ -330,13 +330,15 @@ export function setModel(db, name, on, now = new Date().toISOString()) {
 
 /**
  * One line per model, cheapest first: its name, its switch, the API id (or, for one known by its id, the name its maker gives
- * it) and the note — what `sumo models` prints.
+ * it) and the note — what `sumo models` prints. `env` is the shell's, for Cursor's key.
  */
-export function modelLines(db, names = allModels(db)) {
+export function modelLines(db, names = allModels(db), env = process.env) {
   const states = modelStates(db);
   const width = nameWidth(names);
   const what = (name) => (NAMED.includes(name) ? modelId(name) : (labelOf(name) ?? ''));
-  const after = (name) => `${laneOf(name) === 'cursor' ? ' · through Cursor' : ''}${listedPrice(name) ? '' : ' · no price known'}`;
+  // One of Cursor's left on by an earlier Discover does not run without the key: said, or it reads as a model routing may pick.
+  const keyless = (name) => laneOf(name) === 'cursor' && states[name].on && !cursorKeyIn(env);
+  const after = (name) => `${laneOf(name) === 'cursor' ? ' · through Cursor' : ''}${listedPrice(name) ? '' : ' · no price known'}${keyless(name) ? ' · no CURSOR_API_KEY in this shell: not run' : ''}`;
   return names.map((name) => `${name.padEnd(width)} ${states[name].on ? 'on ' : 'off'}  ${what(name).padEnd(26)} ${states[name].note}${after(name)}`);
 }
 
