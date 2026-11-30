@@ -23,7 +23,7 @@ test('the chat router is shown the project and the turn, answers a route, and a 
       const { project } = addProject(db, root, { slug: 'simba', now: '2026-09-30T12:00:00.000Z' });
 
       answer(routerAnswer, { kind: 'routine', surface: 'a few files', risky: false, model: 'sonnet', effort: 'medium', reason: 'an ordinary fix  with a clear spec' });
-      assert.deepEqual(await chooseChatRoute(db, { project, text: 'fix the date parser in the importer' }), { model: 'sonnet', effort: 'medium', reason: 'an ordinary fix with a clear spec' });
+      assert.deepEqual(await chooseChatRoute(db, { project, text: 'fix the date parser in the importer' }), { model: 'sonnet', effort: 'medium', reason: 'an ordinary fix with a clear spec; no scorecard: by the rule' });
       const saw = JSON.parse(readFileSync(routerSaw, 'utf8'));
       assert.equal(saw.model, 'local');
       assert.match(saw.system, /chat turn/);
@@ -31,11 +31,11 @@ test('the chat router is shown the project and the turn, answers a route, and a 
       assert.match(saw.prompt, /fix the date parser in the importer/);
 
       // No project: the turn alone.
-      assert.deepEqual(await chooseChatRoute(db, { project: null, text: 'what does this repo do?' }), { model: 'sonnet', effort: 'medium', reason: 'an ordinary fix with a clear spec' });
+      assert.deepEqual(await chooseChatRoute(db, { project: null, text: 'what does this repo do?' }), { model: 'sonnet', effort: 'medium', reason: 'an ordinary fix with a clear spec; no scorecard: by the rule' });
       assert.match(JSON.parse(readFileSync(routerSaw, 'utf8')).prompt, /project: none/);
 
       answer(routerAnswer, { kind: 'mechanical', surface: 'one spot', risky: false, model: 'haiku', effort: 'low', reason: 'a typo' });
-      assert.deepEqual(await chooseChatRoute(db, { project, text: 'typo in the readme' }), { model: 'haiku', effort: 'low', reason: 'a typo' });
+      assert.deepEqual(await chooseChatRoute(db, { project, text: 'typo in the readme' }), { model: 'haiku', effort: 'low', reason: 'a typo; no scorecard: by the rule' });
 
       answer(routerAnswer, { model: 'haiku', effort: 'none', reason: 'off the grammar' });
       await assert.rejects(chooseChatRoute(db, { project, text: 'x' }), /the router failed: the router answered outside its schema/);
@@ -59,7 +59,7 @@ test('a scout\'s job is put to the router as reading, a worker\'s and a reviewer
       const { project } = addProject(db, root, { slug: 'simba', now: '2026-09-30T12:00:00.000Z' });
       answer(routerAnswer, { kind: 'routine', surface: 'a few files', risky: false, model: 'sonnet', effort: 'medium', reason: 'a summary of what is there' });
       const saw = async (agent) => {
-        assert.deepEqual(await chooseRoute(db, { agent, project, title: 'Describe what simba does', task: 'Say what it does.' }), { model: 'sonnet', effort: 'medium', reason: 'router: a summary of what is there', risky: false });
+        assert.deepEqual(await chooseRoute(db, { agent, project, title: 'Describe what simba does', task: 'Say what it does.' }), { model: 'sonnet', effort: 'medium', reason: 'router: a summary of what is there; no scorecard: by the rule', risky: false });
         return JSON.parse(readFileSync(routerSaw, 'utf8'));
       };
       const scout = await saw('scout');

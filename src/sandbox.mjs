@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { paths } from './paths.mjs';
 
 /**
@@ -38,22 +38,142 @@ const real = (path) => {
   }
 };
 
+/**
+ * A place the user opened, by its real path — or, not there yet, below the real path of the deepest folder that is: a
+ * new folder opened for the session (`mkdir ~/app`, answered with the folder) is writable, and guarded by shape, before
+ * the command that makes it has run. Left out as a place not there is, the yes opened nothing and was asked for twice.
+ */
+function realOrNew(path) {
+  const rest = [];
+  for (let at = resolve(path); ; at = dirname(at)) {
+    const there = real(at);
+    if (there) return join(there, ...rest);
+    if (dirname(at) === at) return null;
+    rest.unshift(basename(at));
+  }
+}
+
+/** Each set of opened places, with what every place in it was when it was first seen: its real path then. */
+const pins = new WeakMap();
+
+/**
+ * The places the user opened for the session that are still what they said yes to, by the real path each had then.
+ * A place is pinned when it is opened (`pinOpened`, or the first time it is seen here): where it resolved at that moment
+ * is the only thing it ever stands for. One that resolves somewhere else now — itself replaced by a link, or a folder
+ * above it — is closed for good and taken out of the set: read afresh on every command, an opened `~/stuff` swapped for a
+ * link to the home made the whole home writable to the next command (an independent review, Nov 29 2026, wrote
+ * `~/Library/Preferences` that way). A file opened and written back by a rename is still that path, and stays.
+ */
+export function pinOpened(opened) {
+  if (!opened || typeof opened !== 'object') return [];
+  if (!pins.has(opened)) pins.set(opened, new Map());
+  const pinned = pins.get(opened);
+  const still = [];
+  for (const place of [...opened]) {
+    if (!pinned.has(place)) pinned.set(place, realOrNew(place));
+    const was = pinned.get(place);
+    if (was !== null && realOrNew(place) === was && !isLink(was)) still.push(was);
+    else {
+      pinned.set(place, null);
+      if (opened instanceof Set) opened.delete(place);
+    }
+  }
+  return [...new Set(still)];
+}
+
+const isLink = (path) => {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
 /** git's commands that look into a submodule's working tree — run in it, under its own config — unless told not to. */
 const LOOK_INTO_SUBMODULES = new Set(['status', 'diff', 'diff-index', 'diff-files']);
 
+/** git's commands that take the options that keep a diff git's own: no program a repository names to show one. */
+const SHOWS_DIFFS = new Set(['diff', 'show', 'log']);
+
+/**
+ * Why sumo runs no git in a folder, or null: the repository it is in says its config is somewhere it may not be. Read
+ * straight from the files, since asking git is running it. A repository's own `.git` directory has no `commondir`: with
+ * one, git takes its config, hooks and attributes from wherever the file says — a folder the shell wrote. A `.git` that
+ * is a file names a worktree's or a submodule's directory inside some repository's `.git`, nothing else; and a
+ * worktree's `commondir` leads back to that `.git`, nowhere else.
+ */
+export function gitMistrust(root) {
+  for (let dir = real(root) ?? resolve(root); ; dir = dirname(dir)) {
+    const dot = join(dir, '.git');
+    let stat;
+    try {
+      stat = statSync(dot);
+    } catch (cause) {
+      // A link that leads nowhere, or round to itself, is no repository git could use, and nothing sumo reads.
+      if (cause.code !== 'ENOENT' && cause.code !== 'ENOTDIR') return `${dot} cannot be looked at (${cause.code})`;
+      if (isLink(dot)) return `${dot} is a link to nothing`;
+      if (dirname(dir) === dir) return null;
+      continue;
+    }
+    if (stat.isDirectory()) return taken(join(dot, 'commondir')) ? `${join(dot, 'commondir')} says this repository's config is somewhere else, which only a worktree's own directory may say` : null;
+    const said = /^gitdir: (.+)$/m.exec(smallFile(dot) ?? '')?.[1]?.trim();
+    // Not a folder, and not a small file that names one: a FIFO, a device, megabytes. git would wait on it or choke; sumo runs none.
+    if (!said) return `${dot} is neither a git directory nor a file that names one`;
+    const gitDir = real(resolve(dir, said));
+    if (!gitDir) return `${dot} names a git directory that is not there`;
+    const inside = /^(.*\/\.git)\/(?:worktrees\/[^/]+|modules\/.+)$/i.exec(gitDir);
+    if (!inside) return `${dot} names ${gitDir} as its git directory, which is not a worktree's or a submodule's inside a repository's own`;
+    const common = join(gitDir, 'commondir');
+    if (!taken(common)) return null;
+    const leads = real(resolve(gitDir, (smallFile(common) ?? '\0').trim()));
+    return /\/worktrees\/[^/]+$/i.test(gitDir) && leads === inside[1] ? null : `${common} says this repository's config is in ${leads ?? 'a place that cannot be read'}, not in ${inside[1]}`;
+  }
+}
+/** Whether anything is at a path, whatever it is: a link to nothing, a FIFO. */
+const taken = (path) => {
+  try {
+    return Boolean(lstatSync(path));
+  } catch {
+    return false;
+  }
+};
+/** The longest a file that names a git directory is read: it holds one path. */
+const GIT_FILE_MAX = 4096;
+/**
+ * A small plain file's text, or null: looked at before it is opened, and never opened unless it is a regular file of a few
+ * kilobytes at most — a FIFO is waited on for ever, a device never ends (`.git` as a link to /dev/zero stopped the chat).
+ */
+function smallFile(path) {
+  try {
+    const stat = statSync(path);
+    return stat.isFile() && stat.size <= GIT_FILE_MAX ? readFileSync(path, 'utf8') : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A git command as sumo runs it for itself, outside the sandbox, in a folder the model's shell can write: nothing the
- * folder's git files name is run — no fsmonitor, no hook — and no submodule is gone into, whose config the shell could
- * have planted (a gitlink in the index and a repository beside it are all it takes). `.gitmodules` can set a
- * submodule's `ignore` over any config, so the commands that would look into one are told on their own command line,
- * which nothing in the folder overrides; the fsmonitor setting reaches the git a submodule would run all the same.
- * `git config` runs nothing, and is asked what the folder's config says: it is left to say it, hooks path and all.
+ * folder's git files name is run — no fsmonitor, no hook, no attributes file of its choosing, no external diff or
+ * textconv, no pager, ssh command, credential helper or `ext::` transport — and no submodule is gone into, whose config
+ * the shell could have planted (a gitlink in the index and a repository beside it are all it takes). `.gitmodules` can
+ * set a submodule's `ignore` over any config, so the commands that would look into one are told on their own command
+ * line, which nothing in the folder overrides; the fsmonitor setting reaches the git a submodule would run all the same.
+ * A filter or a merge driver cannot be blanked by name, so the flags are not the whole of it: given the folder (`root`),
+ * git is not run there at all when the repository says its config is elsewhere (`gitMistrust`) — it throws, and the
+ * caller has no git. `git config` runs nothing, and is asked what the folder's config says: it is left to say it.
  */
-export function ownGit(args) {
+export function ownGit(args, root = null) {
+  if (root !== null) {
+    const why = gitMistrust(root);
+    if (why) throw new Error(`git is not run in ${root}: ${why}`);
+  }
   const [command, ...rest] = args;
   if (command === 'config') return args;
   const blind = LOOK_INTO_SUBMODULES.has(command) && !rest.includes('--no-index') ? ['--ignore-submodules=dirty'] : [];
-  return ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=dirty', command, ...blind, ...rest];
+  const plain = SHOWS_DIFFS.has(command) ? ['--no-ext-diff', '--no-textconv'].filter((flag) => !rest.includes(flag)) : [];
+  const forced = ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.attributesFile=/dev/null', 'submodule.recurse=false', 'diff.ignoreSubmodules=dirty', 'diff.external=', 'core.sshCommand=false', 'core.pager=cat', 'credential.helper=', 'protocol.ext.allow=never'];
+  return [...forced.flatMap((setting) => ['-c', setting]), command, ...blind, ...plain, ...rest];
 }
 
 /** Each root's git common directory, asked of git once: a root does not turn into a worktree of another repository halfway through. */
@@ -64,7 +184,7 @@ function gitCommonDir(root) {
   if (!commonDirs.has(root)) {
     let dir = null;
     try {
-      const said = execFileSync('git', ownGit(['rev-parse', '--git-common-dir']), { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim();
+      const said = execFileSync('git', ownGit(['rev-parse', '--git-common-dir'], root), { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim();
       dir = said ? real(resolve(root, said)) : null;
     } catch {
       // Not in a repository, or no git: there is nothing outside the root to write history to.
@@ -85,7 +205,7 @@ function hooksPathOf(root) {
   if (!hooksPaths.has(root)) {
     let dir = null;
     try {
-      const ask = (...args) => execFileSync('git', ownGit(args), { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim();
+      const ask = (...args) => execFileSync('git', ownGit(args, root), { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim();
       const said = ask('config', '--type=path', '--get', 'core.hooksPath');
       if (said) {
         const path = resolve(ask('rev-parse', '--show-toplevel') || root, said);
@@ -102,30 +222,116 @@ function hooksPathOf(root) {
 /** The per-user cache folder macOS gives every program — clang's module cache and swift's are in it — asked of getconf once a process; null where there is none. */
 let userCacheDir;
 function darwinUserCache() {
-  if (userCacheDir === undefined) {
-    try {
-      userCacheDir = execFileSync('/usr/bin/getconf', ['DARWIN_USER_CACHE_DIR'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim() || null;
-    } catch {
-      userCacheDir = null;
-    }
-  }
+  if (userCacheDir === undefined) userCacheDir = darwinDir('DARWIN_USER_CACHE_DIR');
   return userCacheDir;
+}
+/**
+ * The per-user temporary folder macOS gives every program, whatever `TMPDIR` says: `mktemp` with no template and the
+ * compilers ask the system for it, not the environment. Asked of getconf once a process; null where there is none.
+ */
+let userTempDir;
+function darwinUserTemp() {
+  if (userTempDir === undefined) userTempDir = darwinDir('DARWIN_USER_TEMP_DIR');
+  return userTempDir;
+}
+function darwinDir(name) {
+  try {
+    return execFileSync('/usr/bin/getconf', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim().replace(/(.)\/+$/, '$1') || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Each place a command may write, by the path it is asked for, with the real path it had when it was first seen there — or null once it is closed. */
+const rootPins = new Map();
+/** The places closed since anyone last asked (`closedPlaces`), for the model to be told. */
+let closedNow = [];
+/** The folders directly in the home that hold programs' own settings and state: never opened for a session, never what a link stands for. */
+export const HOME_KEPT = /^(?:\..*|Library|Applications)$/i;
+
+/**
+ * Whether a link may stand for a place the shell writes — a cache kept on another disk does: not when it leads to the
+ * home or above it, to a guarded place, or into a dot-folder, `Library` or `Applications` of the home.
+ */
+function mayStandFor(target, home) {
+  const own = real(home) ?? home;
+  if (target === own || own.startsWith(`${target}/`) || target === '/') return false;
+  if (target.startsWith(`${own}/`) && HOME_KEPT.test(target.slice(own.length + 1).split('/')[0])) return false;
+  return guardedWhy(target, { home }) === null;
+}
+
+/**
+ * A place the shell may write, pinned: its real path when it was first seen there, and that path only for as long as
+ * the place still resolves to it. Looked up afresh on every command, a cache or the temporary folder moved aside and
+ * replaced by a link to the home made the home writable — to that command's successors, and to every chat after (an
+ * independent review, Nov 29 2026, wrote another repository's hook and `~/Library/Preferences` through `~/.npm`). So:
+ * resolved once; closed for good when it later leads elsewhere; and a place that is a link when first seen — `expected`
+ * is where it would be with no link in it — is taken only where a link may lead (`mayStandFor`). Absent, it is nothing
+ * yet, and is looked at again. Null when it is not, or no longer, a place to write.
+ */
+/** The places looked for and not found: one that turns up later as a link was not a link the user kept there. */
+const absentAtFirst = new Set();
+function pinned(place, { home, expected = null, within = [] } = {}) {
+  if (rootPins.has(place)) {
+    const was = rootPins.get(place);
+    if (was === null || real(place) === was) return was;
+    rootPins.set(place, null);
+    closedNow.push(place);
+    return null;
+  }
+  const now = real(place);
+  if (!now) {
+    if (expected !== null) absentAtFirst.add(place);
+    return null;
+  }
+  const linked = expected !== null && now !== expected;
+  // A link is taken only as one that was there when sumo first looked, that the shell could not have made — its own node
+  // lies in no place the shell writes — and that leads where a link may.
+  const made = linked && (absentAtFirst.has(place) || within.some((open) => inside(linkOn(place) ?? place, open)));
+  rootPins.set(place, linked && (made || !mayStandFor(now, home)) ? null : now);
+  return rootPins.get(place);
+}
+
+const inside = (path, place) => path === place || path.startsWith(`${place}/`);
+/** The first link on the way to a path, by where it stands; null when there is none. */
+function linkOn(path) {
+  const above = [];
+  for (let at = path; dirname(at) !== at; at = dirname(at)) above.unshift(at);
+  return above.find(isLink) ?? null;
+}
+
+/** The places closed since this was last asked, each once: what the model is told with the result of the command that found it so. */
+export function closedPlaces() {
+  const closed = [...new Set(closedNow)];
+  closedNow = [];
+  return closed;
 }
 
 /**
  * The places a sandboxed command may write, by their real paths — the sandbox sees through a link — each once: every
  * root given and the git directory it commits to, the temporary folders, the per-user cache macOS gives compilers, and
- * the tool caches that exist. A place that does not exist is left out. Never Sumo's home: what is in it is read later by
+ * the tool caches that exist. Each is pinned (`pinned`): the real path it had when first seen, never looked up again by
+ * name. A place that does not exist is left out, but for one the user opened (`realOrNew`). Never Sumo's home: what is in it is read later by
  * sumo, outside the sandbox — an /undo turn it restores, a backup it puts back, another job's inbox read as the user's
  * words — and the sumo commands the shell runs, run as sumo outside it, write there themselves. A root inside the home
  * (a scratch chore, a job's worktree) is that root's.
  */
-export function writablePlaces(roots, { home = homedir(), tmp = tmpdir(), userCache = darwinUserCache(), opened = [] } = {}) {
+export function writablePlaces(given, { home = homedir(), tmp = tmpdir(), userCache = darwinUserCache(), userTemp = darwinUserTemp(), opened = [] } = {}) {
   const places = [];
-  for (const root of roots.map(real).filter(Boolean)) places.push(root, gitCommonDir(root));
-  places.push(real(tmp), real('/private/tmp'), userCache && real(userCache), ...TOOL_CACHES.map((cache) => real(join(home, cache))));
+  const open = pinOpened(opened);
+  for (const root of given.map((place) => pinned(place)).filter(Boolean)) places.push(root, gitCommonDir(root));
+  const own = real(home) ?? home;
+  // A temporary folder is wherever the system put it, below the system's own links (`/var`): only one that is itself a link
+  // is somebody's doing. A cache is below the home, and a link anywhere on the way to it is.
+  for (const place of [tmp, '/private/tmp', userTemp, userCache].filter(Boolean)) places.push(pinned(place, { home, expected: isLink(place) ? '' : null }));
+  for (const cache of TOOL_CACHES) {
+    // A cache's name inside a folder the user opened (`~/go` opened, `~/go/pkg`) has no standing of its own: the folder's
+    // rules are its rules, and a link the shell makes there leads nowhere it could not already write.
+    if (open.some((place) => inside(join(own, cache), place) || inside(join(home, cache), place))) continue;
+    places.push(pinned(join(home, cache), { home, expected: join(own, cache), within: [...places.filter(Boolean), ...open] }));
+  }
   // What the user opened for the session at the editor's question — a file, or a directory with everything under it — the shell may write too.
-  places.push(...[...opened].map(real));
+  places.push(...open);
   return [...new Set(places.filter(Boolean))];
 }
 
@@ -197,6 +403,17 @@ export function guardedWhy(path, { roots = [], home = homedir(), sumo = paths().
 }
 
 /**
+ * Why a path, given from the top of a project, is one of the guarded names at any depth of it — in any case, as the disk
+ * reads it — or null. For what lands in a project without the sandbox or the editor having judged it: a job's change
+ * brought back from its worktree (`bringBack`, src/worktree.mjs). The one list (`GUARDED`), and git's own directory.
+ */
+export function guardedIn(path) {
+  const parts = String(path).toLowerCase().split('/');
+  if (parts.includes('.git')) return 'git runs what is in it, outside the sandbox';
+  return GUARDED_WHY.find(([name]) => parts.includes(name))?.[1] ?? null;
+}
+
+/**
  * Guarded names directly under a folder, by path there or not — a `.envrc` or `.claude/settings.json` the shell made
  * would be read later all the same — and, for one that is a link, where it leads too.
  */
@@ -252,6 +469,31 @@ export function readOnlyPlaces(roots) {
   return [...new Set(places)];
 }
 
+/**
+ * What git reads, in a git directory, to find its config or a program — each by name, kept from the shell there or not:
+ * `config` and `config.worktree`; `hooks`; `commondir`, which says where config, hooks and attributes are instead (a
+ * folder the shell wrote, once: an independent review, Nov 29 2026, had the user's `git status` run a planted fsmonitor
+ * through it); `gitdir`, a worktree's way back; and `info/attributes`, which picks the filter, diff and merge drivers a
+ * file is put through. Not here: `objects`, `refs`, `HEAD`, the index, `info/exclude`, `objects/info/alternates` — data,
+ * which names no program; and `rebase-merge`, whose todo can hold `exec` but which a rebase has to write.
+ */
+const GIT_OWN_MADE = '(config|config\\.worktree|hooks(/.*)?|info/attributes)';
+const GIT_OWN = '(config|config\\.worktree|commondir|gitdir|hooks(/.*)?|info/attributes)';
+
+/**
+ * In a git directory, what says where each worktree that is there keeps its config and where it is checked out:
+ * `worktrees/<name>/commondir` and `gitdir`. Rewritten, the user's `git status` in that worktree — a job's, or one of
+ * their own — reads a config the shell chose. By path, for the ones there when the command starts: git writes both when
+ * it makes a worktree, which the shell may still do.
+ */
+function worktreeLinks(gitDir) {
+  try {
+    return readdirSync(join(gitDir, 'worktrees')).flatMap((name) => [join(gitDir, 'worktrees', name, 'commondir'), join(gitDir, 'worktrees', name, 'gitdir')]);
+  } catch {
+    return [];
+  }
+}
+
 /** A path as a pattern that matches it alone. */
 const literally = (path) => path.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`);
 
@@ -265,7 +507,7 @@ const literally = (path) => path.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`)
  * write, with a repository inside it — sumo's own git never runs what such a one names (`ownGit`).
  */
 export function readOnlyPatterns(roots, { sumo = paths().home } = {}) {
-  const own = '(config|config\\.worktree|hooks(/.*)?)';
+  const own = GIT_OWN;
   const patterns = [];
   for (const root of roots.map(real).filter(Boolean)) {
     const r = literally(root);
@@ -273,12 +515,45 @@ export function readOnlyPatterns(roots, { sumo = paths().home } = {}) {
     // git runs later outside the sandbox — your prompt's `git status`, an editor — the same as a planted nested one.
     patterns.push(`^${r}/.+/\\.git$`, `^${r}/.+/\\.git/(.+/)?${own}$`, `^${r}/\\.git/${own}$`);
     const gitDir = real(join(root, '.git'));
+    // A root with no repository is not given one: a `.git` made there — a folder with a `commondir`, a file that names
+    // another — would be the user's repository from then on. (One that is there cannot be moved aside: `sandboxWrap`.)
+    if (!gitDir) patterns.push(`^${r}/\\.git$`);
     for (const dir of new Set([gitDir && isDirectory(gitDir) ? gitDir : join(root, '.git'), gitCommonDir(root)].filter(Boolean))) {
-      patterns.push(`^${literally(dir)}/(modules|worktrees)/(.+/)?${own}$`);
+      // The git directory's own — the root's, and the main checkout's that a worktree commits into — and its submodules' and worktrees'.
+      // A worktree's `commondir` and `gitdir` are git's to write when it makes one (`git worktree add`): those of the
+      // worktrees that are there are kept by path instead (`worktreeLinks`), each as a pattern of that one path.
+      patterns.push(`^${literally(dir)}/${own}$`, `^${literally(dir)}/modules/(.+/)?${own}$`, `^${literally(dir)}/worktrees/(.+/)?${GIT_OWN_MADE}$`, ...worktreeLinks(dir).map((file) => `^${literally(file)}$`));
     }
   }
   patterns.push(`^${literally(real(sumo) ?? sumo)}/memory\\.db\\.pre-v[0-9]+\\.bak$`);
   return [...new Set(patterns)];
+}
+
+/**
+ * What stays read-only inside a place the user opened for the session, by shape, at any depth: every repository's `.git`
+ * node, config and hooks, and every guarded name — a folder opened is often a parent of several projects, and each one's
+ * hooks, `.envrc` and editor settings are run later outside the sandbox as the project's own are. Without this an opened
+ * folder was the one place the shell could plant a hook (an independent review, Nov 29 2026, wrote
+ * `other/.git/hooks/pre-commit` there and had the user's next commit run it).
+ */
+export function openedPatterns(opened) {
+  const own = GIT_OWN;
+  const names = Object.values(GUARDED).flat().map(literally).join('|');
+  const patterns = [];
+  for (const place of pinOpened(opened)) {
+    const o = literally(place);
+    patterns.push(`^${o}/(.+/)?\\.git$`, `^${o}/(.+/)?\\.git/(.+/)?${own}$`, `^${o}/(.+/)?(${names})(/.*)?$`);
+  }
+  return patterns;
+}
+
+/**
+ * Why a path inside a place opened for the session is still changed only when the user says so, or null: it is one of
+ * the names the shell is kept from there (`openedPatterns`), matched as the disk matches them, in any case. The editor
+ * asks about it each time: opened with the folder, a `.envrc` or `.vscode/tasks.json` two folders down was written unasked.
+ */
+export function openedWhy(path, opened) {
+  return openedPatterns(opened).some((pattern) => new RegExp(pattern, 'i').test(path)) ? 'something else reads it later, outside the sandbox — a shell, a tool, an editor or git — and a folder opened for the session opens none of those' : null;
 }
 
 /** Every directory above a path, up to and without the root of the disk. */
@@ -294,10 +569,10 @@ function ancestors(path) {
  * them, carved out with require-not as Codex does, nor to a path of a shape kept read-only (`patterns`, regexes, given as
  * parameters too); and to the devices every shell writes to. No directory above a path
  * kept read-only can be moved or removed: renamed aside, what is under it would be out of the carve-out, and could be
- * written and moved back. With the network off, nothing past this machine is reached; loopback — a dev server, a
+ * written and moved back. Nor a folder opened for the session (`fixed`). With the network off, nothing past this machine is reached; loopback — a dev server, a
  * test's own — and local sockets stay open. The shell and its command follow it.
  */
-export function sandboxWrap(writable, { readOnly = [], patterns = [], network = true } = {}) {
+export function sandboxWrap(writable, { readOnly = [], patterns = [], network = true, fixed = [], rooted = [] } = {}) {
   const places = writable.map((_, i) => `(subpath (param "W${i}"))`).join(' ');
   const kept = [
     ...readOnly.map((_, i) => `(require-not (literal (param "R${i}"))) (require-not (subpath (param "R${i}")))`),
@@ -313,7 +588,12 @@ export function sandboxWrap(writable, { readOnly = [], patterns = [], network = 
   if (!network) rules.push('(deny network-outbound (remote ip))', '(allow network-outbound (remote ip "localhost:*"))');
   // Last, so no allowance after it opens the unlink a rename is made of.
   if (above.length > 0) rules.push(`(deny file-write-unlink (require-all (vnode-type DIRECTORY) (require-any ${above.map((_, i) => `(literal (param "A${i}"))`).join(' ')})))`);
-  const params = [...writable.map((place, i) => `-DW${i}=${place}`), ...readOnly.map((place, i) => `-DR${i}=${place}`), ...patterns.map((pattern, i) => `-DP${i}=${pattern}`), ...above.map((place, i) => `-DA${i}=${place}`)];
+  // Nor can a folder opened for the session (`fixed`) be removed or moved aside: a link put in its place would stand for it.
+  if (fixed.length > 0) rules.push(`(deny file-write-unlink (require-all (vnode-type DIRECTORY) (require-any ${fixed.map((_, i) => `(literal (param "F${i}"))`).join(' ')})))`);
+  // Nor the root of any place it may write (`rooted`: the project, a cache, the temporary folder), whatever stands there: moved
+  // aside, a link in its place would be what the next chat finds and takes for it.
+  if (rooted.length > 0) rules.push(`(deny file-write-unlink (require-any ${rooted.map((_, i) => `(literal (param "N${i}"))`).join(' ')}))`);
+  const params = [...writable.map((place, i) => `-DW${i}=${place}`), ...readOnly.map((place, i) => `-DR${i}=${place}`), ...patterns.map((pattern, i) => `-DP${i}=${pattern}`), ...above.map((place, i) => `-DA${i}=${place}`), ...fixed.map((place, i) => `-DF${i}=${place}`), ...rooted.map((place, i) => `-DN${i}=${place}`)];
   return [SANDBOX_EXEC, '-p', rules.join('\n'), ...params, '--'];
 }
 

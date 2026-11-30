@@ -38,8 +38,9 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   registered project, the chat works there from the start.
 - Say how you like things done. "Always run the linter before you commit" is remembered in your words and
   loaded next time. Nothing is kept as a guess: what cannot be found in your own words is not filed. What the
-  model saved without your saying it, or learned while reading the web or an MCP server, is asked in sessions
-  about that project, for two weeks; after that it waits on the memory page (`/memory`).
+  model saved without your saying it, or learned while reading the web or an MCP server, is put to you on the
+  screen the moment it is held, whole (`Keep this in memory?`: `y` keeps it as yours, `n` rejects it); left
+  unanswered it is asked in sessions about that project, for two weeks, then waits on the memory page (`/memory`).
 - Everything you say and every answer is kept whole in a journal on this machine, and `sumo search` looks in
   memories first, then in those conversations. Memory looks after itself, in one background pass on the local
   model: when a conversation is over it files what you stated, in your words; once a week it also goes over
@@ -58,16 +59,22 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   failed, a test run that passed in one row (`✓ 14 passed`). Your messages stand behind a bar, a question to
   approve in a yellow frame. `chat.screen still` stops the colours flowing through the working line.
 - Ctrl-R searches what you sent before. `/context` shows how full the context is, the session's turns and calls, and what it has cost.
-  `/export` writes the conversation to a Markdown file.
+  `/export` writes the conversation to a Markdown file, never over one that is there.
 
 ## Good to know
 
-- Destructive commands (`rm -rf ~`, `git reset --hard`, dropping a table) and commands that print secrets
-  are refused in code before they run. `! <command>` runs one yourself.
+- A command that destroys something (`rm -rf ~`, `git reset --hard`, `git clean -f`, dropping a table) is held in
+  code before it runs and put to you with why: `Run this command?`, yes or no for that one run. With nobody to
+  ask, it is refused. A command that prints a secret is refused, whoever is there. `! <command>` runs one yourself.
 - On macOS the agent's shell runs in a sandbox: it writes only in the project (or scratch), the temporary folders
   and the tool caches — never in Sumo's home, nor in git's hooks or config, nor a repository it makes (`git init`,
-  or a nested one). A plain `sumo …` command it runs is run as Sumo itself, where what only you may change is refused. A write the
-  sandbox blocks is put to you once to run outside it. Shell › Network, on the settings page, keeps it off the network.
+  or a nested one). A plain `sumo …` command it runs, or several joined by `&&` or `;`, is run as Sumo itself, where what only
+  you may change is refused; one that is piped, follows a `cd` or has something the shell expands is not run, and the model is
+  told how to spell it. A write the sandbox blocks is put to you with the folder it wanted: `y` runs that one command outside
+  the sandbox, `d` opens the folder for the rest of the session and runs it again inside the sandbox. The folder is offered only for a path the command itself named, below your home. Never offered: your home
+  or anything above it, a dot-folder, the Library or Applications in it, a folder that holds the project, git's own files, your shell's and tools' files, a folder on the PATH, Sumo's home.
+  Inside an opened folder every `.git`, repository config and hooks and guarded name stay read-only. Shell › Network, on
+  the settings page, keeps it off the network.
 - An MCP server that takes only a registered app's login, as Slack's official one does, is reached through
   Claude Code's: `claude mcp add --transport http --scope user slack https://mcp.slack.com/mcp`, `claude mcp login slack`,
   then add it on the settings page with Claude Code's login, or bring it in from Claude Code's list there. Sumo
@@ -88,11 +95,19 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 - A worker's first DONE is answered with its task as a numbered checklist beside its change, one answer per
   item; the second runs your checks.
   A failed first attempt is retried once on the next model up, and risky work is reviewed, without asking.
-  A second worker on a git project works in a worktree of its own. If no check runs, or a failing suite’s results cannot be compared with its baseline, the worker stays open. After inspecting the logs, you can record a manual acceptance with `sumo job finish <id> --status DONE --accept "<reason>"` and the report on stdin.
+  A second worker on a git project works in a worktree of its own. A test file, secret file or key changed only by commits that landed while none of its commands ran is not
+  waved through as yours: the DONE is left for you to accept, with the files and the commits named. A project that declares no test is checked by its toolchain's (Swift, Elixir, Gradle, Maven, .NET, RSpec, Zig,
+  Go, Cargo, pytest), else by the command under `## Check` in the brief. A long check is named on the job's row
+  (`checks: make check (3m12s)`). If no check runs, or a failing suite’s results cannot be compared with its baseline, the worker stays open. After inspecting the logs, you can record a manual acceptance with `sumo job finish <id> --status DONE --accept "<reason>"` and the report on stdin.
 - A job's run stops at $10 or 60 minutes (`jobs.budget`, `jobs.minutes`). `sumo cost` shows where the money went,
   and why the cache was written again when it was.
 - `/undo` restores the last editor turn. A file changed since it was written, by you or a formatter, is named and the
   turn kept; `/undo` again lets that turn go, keeps your file, and goes on to the turn before.
+  `/diff` shows what the editor has changed since the session began, a changed region at a time, however many turns
+  ago; neither sees what the shell changed.
+- `sumo completion zsh` prints a zsh completion for every command, its subcommands and options:
+  `sumo completion zsh > ~/.zfunc/_sumo` (with `~/.zfunc` on `$fpath`), or `source <(sumo completion zsh)` in `~/.zshrc`.
+- `!command` in the chat runs a command yourself; one that fails is shown red with its exit code, and the model reads it.
 - Only your words become memory. Web pages, files and tool output are never filed as yours.
 - The local model, Qwen3-4B through llama.cpp, sorts jobs for routing and writes memory for $0 and sleeps when idle.
 - Routing reads a scorecard of published benchmarks, written by a model: `/scorecard` in the chat has the strongest Claude model
@@ -103,9 +118,14 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   A model switched off is left off the scorecard and out of the local router's rule.
   The local model sorts the work; code picks the cheapest model and effort, Claude's or Cursor's, that scores high enough, at the
   effort the work's size asks for. Harder, larger or risky work never gets a lower-scoring route than easier work of its kind, and a
-  retry climbs above the route that failed. A route is priced by what your own jobs of that kind cost, from the ledger, else by the
-  benchmarks. `sumo models` shows the scores and every route says why; `/scorecard` shows each search, page and write as it
-  happens, then the table. Without a scorecard the router picks Claude's models by its old rule.
+  retry climbs above the route that failed, by a margin. A route is priced by what its finished jobs cost over the ones it got
+  done, from the ledger, else by the benchmarks. A route your project's last five jobs of that kind went badly on is passed over
+  while another clears the bar. `sumo models` shows the scores and every route says why; `sumo route explain <kind> <surface> [--risky]`
+  prints the route code would pick for work sorted so, with no router asked and no job made; `/scorecard` shows each search, page and write as it
+  happens, then the table. Without a scorecard the router picks Claude's models by its old rule, and the route's reason and `sumo models` say so.
+  On auto a chat keeps its route: it goes up at once and comes down only after three lower picks in a row (or when a switch
+  costs next to nothing), and a turn of a few words is still put to the router but only moves the route up, never down (`kept: follow-up` on the status row; kept too if the router fails). To have a job
+  run on a model, name it: "have haiku list the yaml files"; the router still says whether the work is risky, so it is reviewed all the same.
 - With `CURSOR_API_KEY` exported, Discover (on the settings page) lists every model Cursor has for the key and tries each once:
   the ones your plan runs are switched on, the ones it refuses stay off with Cursor's reason. Composer 2.5 and Grok 4.7 are
   `composer` and `grok`; every other is `cursor/` and Cursor's id (`/model cursor/grok-4.6`). Chat › Model, the jobs'
@@ -127,6 +147,9 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   memory, lists each turn and reply that will go, and asks you to type its id (`--yes` in a script). A conversation
   that only mentions part of it stays: `sumo search "<words>" --turns` finds it, and `sumo forget --purge t12` erases
   that one turn or reply (`r3`) the same way.
+- `sumo pin <id>` puts a memory first where room is short (its project's card, the block a session starts with);
+  `sumo unpin <id>` lets it go. Adding a sentence memory already holds adds nothing and names the one there. Every
+  day memory shows, and `--since` and `--before`, are your own days, as the machine's clock has them.
 - `NO_COLOR=1` turns colour off everywhere, the chat screen included; the cursor in the box and the changed part of an
   edit stay in reverse video, which is not colour. `sumo version` (or `--version`) says which sumo this is; in the standalone binary only `sumo version` does, since Bun answers `--version` itself.
 

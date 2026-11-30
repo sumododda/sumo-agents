@@ -222,7 +222,7 @@ export async function tryCursorModel(db, name, { sdk = null, now = () => new Dat
  * started outlives it: a call still at work when it ends is cut off and answered before this returns. `sdk` stands in for
  * @cursor/sdk in tests.
  */
-export async function converseCursor(db, params, { ctx, ledger, beforeTool = null, concurrent = null, onText = null, onTool = null, onResult = null, onOutput = null, onUsage = null, inbox = null, signal = null, budget = null, clock = null, circling = null, remind = null, now = () => new Date().toISOString(), sdk = null } = {}) {
+export async function converseCursor(db, params, { ctx, ledger, beforeTool = null, concurrent = null, onText = null, onTool = null, onResult = null, onOutput = null, onUsage = null, inbox = null, signal = null, budget = null, clock = null, circling = null, remind = null, closed = null, now = () => new Date().toISOString(), sdk = null } = {}) {
   const { Agent, emptyFs } = sdk ?? (await loadCursorSdk());
   const apiKey = cursorKeyIn() ? process.env.CURSOR_API_KEY.trim() : null;
   const totals = { inputTokens: 0, outputTokens: 0, costUsd: 0, toolCalls: 0, contextTokens: 0 };
@@ -246,6 +246,8 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   const overTime = () => clock !== null && Date.parse(now()) - clock.from >= clock.ms;
   let turns = 0;
   let stop = null;
+  /** With a `loop` stop, `waiting` when what went round was a wait: it is stopped later, and said so (`stopReason`, src/loop.mjs). */
+  let stopDetail = null;
   let stopped = null;
   let run = null;
   /** The request a result was last watched at: the local model's look and the plan come once a request, not once a call. */
@@ -273,8 +275,13 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     const results = [{ type: 'tool_result', tool_use_id: call.id, content: out.content, is_error: Boolean(out.isError) }];
     const marked = watch.mark([call], results);
     let after = [];
-    if (marked.looping || marked.declined) cancel(marked.looping ? 'loop' : 'declined');
-    else {
+    // What the run was for is over — a job closed itself with `finish`, or stopped on a question with `ask` (`closed`, as on Claude):
+    // the run is cancelled where it stands, and this call's answer still joins the conversation below.
+    if (closed?.()) cancel('closed');
+    else if (marked.looping || marked.declined) {
+      if (marked.looping && marked.waiting) stopDetail ??= 'waiting';
+      cancel(marked.looping ? 'loop' : 'declined');
+    } else {
       const fresh = turns !== watchedAt;
       watchedAt = turns;
       if (fresh) await watch.circles(turns, results, runSignal);
@@ -429,10 +436,10 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
       params.messages.push({ role: 'assistant', content: [{ type: 'text', text: reply }] });
       agents.set(params, { agentId: agent.agentId, last: params.messages.at(-1), workspace: ctx.cwd });
     }
-    return { turns, stop: stop ?? 'end_turn', error: null, text: reply, totals, toldLast: watch.toldLast };
+    return { turns, stop: stop ?? 'end_turn', stopDetail, error: null, text: reply, totals, toldLast: watch.toldLast };
   } catch (cause) {
     await drain();
-    if (stop) return { turns, stop, error: null, text, totals, toldLast: watch.toldLast };
+    if (stop) return { turns, stop, stopDetail, error: null, text, totals, toldLast: watch.toldLast };
     const why = describeCursorError(cause);
     log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns + 1}: ${why}`);
     return { turns, stop: 'error', error: why, text, totals, toldLast: watch.toldLast };

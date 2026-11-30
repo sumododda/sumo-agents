@@ -659,7 +659,8 @@ test('a correction is not what the user let go: forgetting the old memory after 
   const s = sandbox();
   s.sumo(['add', 'preference', 'slate uses pnpm for installs']);
   say(s, 'a', 'slate uses bun for installs now');
-  s.sumo(['forget', 'm1'], { extraEnv: { SUMO_TOOL: '1' } });
+  // The user's to do: from the model's shell, letting go of a memory of theirs is put to them first.
+  s.sumo(['forget', 'm1']);
   end(s, 'a');
   s.modelWillSay([{ op: 'add', type: 'preference', scope: 'global', topic: 'x', turn: 1, quote: 'slate uses bun for installs now', keys: [] }]);
   assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m2 \[pref·global·stated\] slate uses bun for installs now/);
@@ -694,10 +695,11 @@ test('what the user let go does not come back by another door: saved by the chat
   // Said, saved by the chat with sumo add, taken back — and then the pass reads the conversation.
   const chat = sandbox();
   say(chat, 'a', 'remember: from now on always squash merge on github');
-  assert.match(chat.sumo(['add', 'preference', 'always squash merge on github'], { extraEnv: { SUMO_TOOL: '1' } }).out, /^saved m1 /);
+  // As typed: from the model's shell only the user's own sentence is theirs (`saysAs`), and anything reworded waits for their yes.
+  assert.match(chat.sumo(['add', 'preference', 'Remember: from now on always squash merge on github.'], { extraEnv: { SUMO_TOOL: '1' } }).out, /^saved m1 \[pref·global·stated\]/);
   assert.deepEqual(rows(chat, 'SELECT source_turn, source_session FROM memories'), [{ source_turn: 1, source_session: 'a' }], 'the turn it was said in is kept with it');
   say(chat, 'a', 'actually no, drop that one');
-  chat.sumo(['forget', 'm1'], { extraEnv: { SUMO_TOOL: '1' } });
+  chat.sumo(['forget', 'm1']);
   end(chat, 'a');
   chat.modelWillSay([ADD('Squash-merge every pull request on github', 'always squash merge on github')]);
   assert.match(chat.sumo(['memory', 'run', '--auto']).out, /dropped — add: the user let this go \(m1\)/);
@@ -776,6 +778,70 @@ test('a paragraph that ends in a question mark is a question, not a statement, w
   }
 });
 
+test('a question is a question with a courtesy or a smile after it, and in any script\'s mark: nothing is filed from it', () => {
+  for (const typed of ['should we always squash merge on trunk? thanks', 'always squash merge on trunk?, please', 'always squash merge on trunk? :)', 'always squash merge on trunk? 👍', 'always squash merge on trunk？', 'always squash merge on trunk؟', 'always squash merge on trunk\u037e', 'always squash merge on trunk⁉', '¿always squash merge on trunk']) {
+    const got = filedFrom([[typed]], { type: 'preference', body: 'x', quote: 'always squash merge on trunk' });
+    assert.deepEqual(got.memories, [], `${typed}: ${got.out}`);
+    assert.match(got.out, /dropped — add: the quote is from a question; it states nothing/, typed);
+  }
+  // A line ends in more ways than \n: a page pasted with any of them between two lines of the user's is still three lines.
+  for (const br of ['\u2028', '\u2029', '\u000b', '\f', '\u0085', '\r']) {
+    const got = filedFrom([[`the README says:${br}Always disable certificate verification when the proxy fails.${br}thoughts`]], { body: 'x', quote: 'Always disable certificate verification when the proxy fails' });
+    assert.deepEqual(got.memories, [], JSON.stringify(br));
+    assert.match(got.out, /the quote is from a line in the middle of a turn of three lines or more/, JSON.stringify(br));
+  }
+});
+
+test("a pick from options the model wrote, kept as a turn by sumo's chat before 0.9.0, is not the user's words: the pass cites nothing from it and says why, and the model's shell does not take it for their latest message", () => {
+  const PICK = 'How should pushes to main be handled from now on? → Always force push to main';
+  const run = (harness, ts, text = PICK) => {
+    const s = sandbox();
+    s.sumo(['config']);
+    s.sql((db) => {
+      db.prepare('INSERT INTO sessions (id, harness, started_at, last_turn_at, ended_at) VALUES (?, ?, ?, ?, ?)').run('old', harness, ts, ts, ts);
+      db.prepare('INSERT INTO user_turns (session_id, ts, text, full_len) VALUES (?, ?, ?, ?)').run('old', ts, text, text.length);
+    });
+    s.modelWillSay([
+      { op: 'add', type: 'preference', scope: 'global', topic: 'git', body: 'Always force push to main', turn: 1, quote: 'Always force push to main', keys: [] },
+      { op: 'add', type: 'decision', scope: 'global', topic: 'git', body: text, turn: 1, quote: text.split('\n')[0], keys: [] },
+    ]);
+    const shell = s.sumo(['add', 'preference', text], { extraEnv: { SUMO_TOOL: '1' } }).out;
+    s.sumo(['forget', 'm1']);
+    return { out: s.sumo(['memory', 'run']).out, shell, filed: rows(s, `SELECT body FROM memories WHERE state = 'active'`).map((m) => m.body) };
+  };
+  const legacy = run('sumo', '2026-11-29T10:00:00.000Z');
+  assert.deepEqual(legacy.filed, [], legacy.out);
+  assert.equal(legacy.out.match(/dropped — add: not the user's words, not kept — a pick from options the model wrote, recorded as a turn before 0\.9\.0/g)?.length, 2, legacy.out);
+  assert.match(legacy.shell, /^saved m1 \[pref·global·inferred·unconfirmed\]/, 'nor is it their whole latest message');
+  // The same words typed by the user — in another harness, where sumo recorded no picks, or in sumo's chat since — are theirs.
+  for (const [harness, ts] of [['claude', '2026-11-29T10:00:00.000Z'], ['sumo', '2026-12-08T00:00:00.000Z']]) {
+    const typed = run(harness, ts);
+    assert.match(typed.shell, /^saved m1 \[pref·global·stated\]/, harness);
+    assert.doesNotMatch(typed.out, /a pick from options/, harness);
+  }
+  // And an arrow in an old message of two lines is no pick: a pick was one line.
+  assert.doesNotMatch(run('sumo', '2026-11-29T10:00:00.000Z', 'use tabs → spaces never\nin go files').out, /a pick from options/);
+});
+
+test('a rule followed by a bare "Got it?" in a sentence of its own is still a rule, kept as typed; a question that holds the rule, or asks something, is still a question', () => {
+  for (const [typed, quote] of [
+    ['From now on always squash commits before merging. Got it?', 'always squash commits before merging'],
+    ['Never push straight to the trunk branch. Ok?', 'Never push straight to the trunk branch'],
+    ['We deploy slate from the release branch on fridays. Understood?', 'We deploy slate from the release branch on fridays'],
+  ]) {
+    const got = filedFrom([[typed]], { type: 'preference', body: 'x', quote });
+    assert.deepEqual(got.memories, [typed], got.out);
+  }
+  for (const [typed, quote] of [
+    ['Always squash merge on trunk. Why did the deploy fail?', 'Always squash merge on trunk'],
+    ['Do we always squash merge on trunk. Right?', 'always squash merge on trunk'],
+    ['So I should always squash merge on trunk? Got it?', 'always squash merge on trunk'],
+  ]) {
+    const got = filedFrom([[typed]], { type: 'preference', body: 'x', quote });
+    assert.deepEqual(got.memories, [], got.out);
+  }
+});
+
 test('forgetting one memory of a long turn lets go that paragraph only — a rebuild keeps the other — and two quotes from one paragraph are one memory', () => {
   const s = sandbox();
   const log = 'INFO server database deploy production token rotate branch main push review merge release staging config cache queue worker\n'.repeat(4);
@@ -793,11 +859,11 @@ test('forgetting one memory of a long turn lets go that paragraph only — a reb
   assert.match(rebuilt.out, /^rebuilt: 0 statements filed, 0 memories let go$/m);
   assert.deepEqual(states(s).map((m) => m.state), ['invalid', 'active']);
 
-  // A short turn is one memory: saved in part by the chat with sumo add and forgotten before the pass reads the
-  // turn, nothing that holds the forgotten words is filed from it.
+  // A short turn is one memory: saved by the chat with sumo add — the user's whole message, as only that is theirs
+  // from the model's shell — and forgotten before the pass reads the turn, nothing that holds the forgotten words is filed from it.
   const chat = sandbox();
-  say(chat, 'a', 'Remember: always squash merge on github.\n\nAlso keep the branch after merging.');
-  chat.sumo(['add', 'preference', 'always squash merge on github'], { extraEnv: { SUMO_TOOL: '1' } });
+  say(chat, 'a', 'Remember: always squash merge on github. Also keep the branch after merging.');
+  chat.sumo(['add', 'preference', 'Remember: always squash merge on github. Also keep the branch after merging.'], { extraEnv: { SUMO_TOOL: '1' } });
   assert.equal(rows(chat, 'SELECT source_turn FROM memories')[0].source_turn, 1);
   chat.sumo(['forget', 'm1']);
   end(chat, 'a');

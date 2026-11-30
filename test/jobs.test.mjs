@@ -161,7 +161,8 @@ test('a chore in scratch: the brief says how scratch is used, a person accepts i
   s.routerWillSay('sonnet', 'medium');
   s.hook('session-start', { session_id: 'sess-a', cwd: '/x', transcript_path: null, source: 'startup' });
 
-  const created = s.sumo(['job', 'new', '--project', 'scratch', '--title', 'rename the scans'], { input: TASK });
+  // A chore with no command that proves it: the brief says so, and there is nothing to run.
+  const created = s.sumo(['job', 'new', '--project', 'scratch', '--title', 'rename the scans'], { input: '## Goal\nRename the scans by date.\n## Check\nnone: look over the names.\n' });
   assert.equal(created.code, 0, created.err);
   const brief = readFileSync(join(s.home, 'jobs', '1', 'brief.md'), 'utf8');
   assert.match(brief, /Work only inside: .*\/home\/scratch /);

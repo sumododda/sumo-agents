@@ -4,7 +4,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, re
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createContext, createElement as h, useContext, useEffect, useReducer, useRef } from 'react';
-import { compactLine, contextReport, routeLine, routeOf } from './chat.mjs';
+import { compactLine, contextReport, NO_CHANGES, routeLine, routeOf } from './chat.mjs';
 import { contextBand } from './sessions.mjs';
 import { liveFile } from './jobs.mjs';
 import { stopReason } from './loop.mjs';
@@ -15,10 +15,10 @@ import { redact } from './redact.mjs';
 import { ownGit } from './sandbox.mjs';
 import { keyName, settingsPage, SettingsView } from './settings.mjs';
 import { elapsed } from './text.mjs';
-import { cleanPaste, editor, keysOf, matchFiles, menuOf, paste, press, under } from './editor.mjs';
+import { bare, boxRows, cleanPaste, editor, keysOf, matchFiles, menuOf, paste, press, under } from './editor.mjs';
 import { clipboardImage, copyText, droppedImages } from './images.mjs';
 import { ASK_TOOL, BASH_TOOL, DELEGATE_TOOL, EDITOR_TOOL } from './tools.mjs';
-import { colourEnabled, createRenderer, explained, flow, fold, glyphs, inline, linked, logoLines, markdownOf, messageAt, pathFrom, pickMessage, renderBlock, safeForTerminal, spinnerMessages, statOf, styles, sunset, tilde, toolView, transcript, untab, VERSION, visible, withoutColourCodes, withSpan, wrap } from './tty.mjs';
+import { changedRegions, codeBlocks, colourEnabled, createRenderer, explained, flow, fold, glyphs, inline, linked, logoLines, markdownOf, messageAt, pathFrom, pickMessage, renderBlock, safeForTerminal, spinnerMessages, statOf, styles, sunset, tilde, toolView, transcript, untab, VERSION, visible, withoutColourCodes, withSpan, wrap } from './tty.mjs';
 
 /**
  * The chat on a real terminal. What is finished scrolls away above — what
@@ -50,6 +50,8 @@ const Marks = createContext(glyphs(false));
 const useMarks = () => useContext(Marks);
 /** The name at the top of the chat, two rows of blocks. */
 const WORDMARK = ['█▀▀ █ █ █▀▄▀█ █▀█', '▄▄█ █▄█ █ ▀ █ █▄█'];
+/** The narrowest window the block letters fit in: the letters, the gap, and ten columns of the route beside them. */
+const LETTERS_FIT = WORDMARK[0].length + 3 + 10;
 const FLOW_STEP_MS = 100;
 const TONES = { plain: {}, dim: { dimColor: true }, error: { color: 'red' }, add: { color: 'green' }, del: { color: 'red' }, ask: { color: 'yellow' } };
 const LEAVE_WINDOW_MS = 2000;
@@ -109,6 +111,53 @@ const LIVE_DRAW_MS = 100;
 /** The most rows of the box, and of a message once sent, that are drawn: a long paste must not push the screen past the window. */
 const INPUT_ROWS = 10;
 const ECHO_LINES = 10;
+/**
+ * What a reader never sees as itself, in a paste — the same characters redact.mjs calls hidden (`HIDDEN` there), less
+ * what changes how the words read: the joiner and non-joiner, the selectors an emoji is built of, the format characters
+ * that are drawn (Unicode's prepended concatenation marks: the Arabic number and year signs, the Syriac abbreviation
+ * mark), and a flag's tag letters — `cleanPaste` has taken out every tag letter that is not a flag's before this. an escape sequence whole, but only one that is short and properly ended, so
+ * one left open takes itself out and never the words after it; then control characters but the tab and the line's end, and
+ * the invisible format and filler characters.
+ */
+const UNSEEN = /\x1b\[[0-?]{0,32}[ -/]{0,8}[@-~]|\x1b\][^\x07\x1b\n]{0,256}(?:\x07|\x1b\\)|(?![\u200c\u200d\u180b-\u180d\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}\u0600-\u0605\u06dd\u070f\u0890\u0891\u08e2\u{110bd}\u{110cd}\u{e0020}-\u{e007f}])[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/**
+ * A paste as every place that takes one reads it — the box, a refusal's reason, the settings page: its line ends made one
+ * kind (a line or paragraph separator is a line's end too), and without what nobody sees; how many were taken out is said.
+ */
+function pasted(text) {
+  const seen = cleanPaste(String(text).replace(/\r\n?|[\u2028\u2029]/g, '\n'));
+  const unseen = seen.text.match(UNSEEN)?.length ?? 0;
+  return { text: unseen ? seen.text.replace(UNSEEN, '') : seen.text, removed: seen.removed + unseen };
+}
+/** A long paste as it stands in the box. */
+const MARKER = /\[Pasted text #(\d+)[^\]\n]*\]/g;
+/** Why a `!` line was not run, and a `/` line not taken: said on the status row, the text left in the box. */
+const NOT_RUN = 'nothing was run — a ! command is one line you can see whole';
+const NOT_TAKEN = 'nothing was sent — a / command begins with a line you can see';
+const NOT_RUN_LOST = 'nothing was run — hidden characters were taken out of this line';
+const NOT_RUN_HIDDEN = 'nothing was run — a ! command holds no hidden characters';
+const NOT_RUN_UNREAD = 'nothing was run — this line holds a character that could not be read';
+/** A command whose Enter came in the read that brought the text was not read before it was sent: Enter again runs it. */
+const NOT_RUN_AGAIN = 'nothing was run — press Enter again to run it';
+const NOT_SENT_AGAIN = 'nothing was sent — press Enter to send it';
+/** A read that is an Enter and nothing else: pressed by itself, after what is in the box was drawn. */
+const OWN_ENTER = /^(?:\r\n?|\n|\x1b\[13(?:;\d+(?::\d+)?)?u|\x1bOM)$/;
+const PASTE_START = '\x1b[200~';
+const PASTE_END = '\x1b[201~';
+/** What makes two different lines look alike and no shell command needs: joiners, variation selectors, tag letters. Kept in prose, refused in a `!` line. */
+const JOINERS = /[\u200c\u200d\u180b-\u180d\u180f\ufe00-\ufe0f\u{e0000}-\u{e01ef}]/u;
+/**
+ * A text at least as wide, letter for letter, as anything a terminal draws of it: every character outside plain ASCII
+ * as two columns, each code point by itself. Whether a command is all in sight is judged on this — the box's own count
+ * of columns (`visible`) follows the terminal as well as it can, and where it is a column short of what Ink draws, a
+ * row is out of sight that the count says is there. Counted too wide, a long command in another script is refused;
+ * counted too narrow, one runs that nobody read.
+ */
+const widest = (text) => text.replace(/[^\x20-\x7e\t\n]/gu, 'WW');
+/** An image attached, as it stands in the box. */
+const IMAGE_MARKER = /\[Image #\d+\]/;
+const tookOut = (removed) => `${removed} hidden character${removed === 1 ? '' : 's'} taken out of the paste`;
 /** A paste longer than this stands in the box as a marker — `[Pasted text #1 +120 lines]` — and goes whole with the message. */
 const PASTE_LINES = 12;
 const PASTE_CHARS = 2000;
@@ -144,15 +193,24 @@ const inTerminal = (program, file) =>
 /** The files of the project at `cwd` as git knows them, the untracked ones it does not ignore included; none where there is no repository. */
 const gitFiles = (cwd) =>
   new Promise((resolve) => {
-    execFile('git', ownGit(['ls-files', '-co', '--exclude-standard']), { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, out) => resolve(error ? [] : out.split('\n').filter(Boolean)));
+    let own;
+    try {
+      own = ownGit(['ls-files', '-co', '--exclude-standard'], cwd);
+    } catch {
+      // A repository that says its config is elsewhere is given no git of sumo's: no files are offered there.
+      return resolve([]);
+    }
+    execFile('git', own, { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, out) => resolve(error ? [] : out.split('\n').filter(Boolean)));
   });
 
 /**
  * A saved conversation as the entries the screen draws, for a session picked up again: the last `turns` things the user
  * said, each with what was answered and done after it. The memory block, the operator's words and a job's report are the
- * model's to read, not the user's to see again; a message read mid-turn is shown as what was said.
+ * model's to read, not the user's to see again; a message read mid-turn is shown as what was said. What a command sent in
+ * the user's name is shown as the command (`typed` turns the sentence back into it), and a `!` line as the line and what
+ * it printed: nothing is drawn as the user's words that the user did not type.
  */
-export function replayOf(messages, turns = REPLAY_TURNS) {
+export function replayOf(messages, turns = REPLAY_TURNS, typed = (text) => text) {
   const entries = [];
   const starts = [];
   const calls = new Map();
@@ -171,9 +229,12 @@ export function replayOf(messages, turns = REPLAY_TURNS) {
         entries.push({ kind: 'tool', call: calls.get(b.tool_use_id), result: { content, isError: Boolean(b.is_error) } });
       } else if (b.type === 'text') {
         const said = /^The user says, while you work: ([\s\S]*)$/.exec(b.text)?.[1].replace(/\n<sumo>[\s\S]*$/, '') ?? b.text;
-        if (/^<sumo[->]|^An automated event|^\[Image #\d+\]$/.test(said)) continue;
+        // A job's report is an event the model read (`<event>`; in a session saved before 0.8, operator text), never a turn of the user's.
+        if (/^<sumo[->]|^<event>|^An automated event|^\[Image #\d+\]$/.test(said)) continue;
         starts.push(entries.length);
-        entries.push({ kind: 'user', text: said });
+        const ran = /^I ran `([\s\S]*?)` myself:\n([\s\S]*)$/.exec(b.text);
+        if (ran) entries.push({ kind: 'user', text: `!${ran[1]}` }, { kind: 'shell', result: { content: ran[2] === '(no output)' ? '' : ran[2], isError: /(?:^|\n)\(exit \S+\)$/.test(ran[2]) } });
+        else entries.push({ kind: 'user', text: typed(said) });
       }
     }
   }
@@ -183,39 +244,72 @@ export function replayOf(messages, turns = REPLAY_TURNS) {
 }
 
 /**
+ * The sentence a command sends in the user's name, turned back into the command: `Fix this: the total` was typed as
+ * `/fix the total`. Read off the session's own commands, so a new one needs nothing here.
+ */
+function typedBy(session) {
+  const heads = session.commands.flatMap((c) => {
+    const sent = session.expand(`/${c.name} \x00`).text;
+    return sent?.endsWith('\x00') ? [[sent.slice(0, -1), c.name]] : [];
+  });
+  return (text) => {
+    const [head, name] = heads.find(([sentence]) => text.startsWith(sentence)) ?? [];
+    return name ? `/${name} ${text.slice(head.length)}` : text;
+  };
+}
+
+/**
  * Where `/export` writes: the path given — from the project, or from home with `~` — and into a folder given, a file of its
- * own; with none, the home's exports folder, named by the day and the session.
+ * own; with none, the home's exports folder, named by the day and the session. `own` says the name is Sumo's: that file is
+ * this session's export and is written again; a file the user named is never written over.
  */
 function exportPath(given, cwd, sessionId = null) {
   const named = `${new Date().toISOString().slice(0, 10)}-${String(sessionId ?? 'session').slice(0, 8)}.md`;
-  if (!given) return join(paths().home, 'exports', named);
+  if (!given) return { file: join(paths().home, 'exports', named), own: true };
   const path = given.replace(/^~(?=$|\/)/, homedir());
   const full = isAbsolute(path) ? path : resolve(cwd, path);
-  return existsSync(full) && statSync(full).isDirectory() ? join(full, named) : full;
+  return existsSync(full) && statSync(full).isDirectory() ? { file: join(full, named), own: true } : { file: full, own: false };
 }
 
-/** What Up recalls across sessions: the last lines typed, one a line, in the home. */
+/**
+ * What Up recalls across sessions: the last messages typed, one a line, in the home. A message of one line is the line
+ * itself, as the file has always held it; one of several lines is written as a JSON string, so it comes back on its lines.
+ */
 const HISTORY_KEPT = 50;
 const historyFile = () => join(paths().home, 'history');
+const historyLine = (entry) => (entry.includes('\n') || entry.startsWith('"') ? JSON.stringify(entry) : entry);
+function historyEntry(line) {
+  if (!line.startsWith('"')) return line;
+  try {
+    const entry = JSON.parse(line);
+    return typeof entry === 'string' ? entry : line;
+  } catch {
+    // A line that only begins with a quote is the line that was typed.
+    return line;
+  }
+}
 function readHistory() {
   try {
-    return readFileSync(historyFile(), 'utf8').split('\n').filter(Boolean).slice(-HISTORY_KEPT);
+    return readFileSync(historyFile(), 'utf8').split('\n').filter(Boolean).slice(-HISTORY_KEPT).map(historyEntry);
   } catch {
     return [];
   }
 }
 /**
- * A line typed joins the file; a line that repeats the last is not written twice; the file never holds more than the kept count.
+ * A message typed joins the file, as it stood in the box — a long paste as its marker, never the paste; one that repeats the
+ * last is not written twice; the file never holds more than the kept count.
  * It is what the user typed, so it is for its owner only — and it is a convenience: a file that cannot be written costs the recall, never the turn.
  */
-function keepHistory(line) {
-  const one = line.replace(/\n/g, ' ');
-  const lines = readHistory();
-  if (lines.at(-1) === one) return;
-  lines.push(one);
+function keepHistory(entry) {
+  // A paste's marker means nothing in a later session — or, worse, that session's own first paste: such a line is recalled
+  // in the chat it was typed in (the box keeps its own history) and is not kept past it.
+  if (/\[Pasted text #\d+[^\]\n]*\]/.test(entry)) return;
+  const entries = readHistory();
+  if (entries.at(-1) === entry) return;
+  entries.push(entry);
   try {
     mkdirSync(paths().home, { recursive: true, mode: 0o700 });
-    writeFileSync(historyFile(), `${lines.slice(-HISTORY_KEPT).join('\n')}\n`, { mode: 0o600 });
+    writeFileSync(historyFile(), `${entries.slice(-HISTORY_KEPT).map(historyLine).join('\n')}\n`, { mode: 0o600 });
     // The mode is given only to a file being made: one made before it was set is made private here.
     chmodSync(historyFile(), 0o600);
   } catch {
@@ -402,10 +496,25 @@ function JobAtWork({ id, job, alone = false, picked = false, open = false }) {
     { wrap: 'truncate' },
     h(Text, picked || open ? { color: ACCENT } : { color: jobColour(id) }, mark),
     h(Text, { dimColor: !picked }, lead),
-    h(Text, { dimColor: true }, 'working'),
+    // A check the job waits on is named, with how long it has run: minutes of `make check` once read as a job that was stuck.
+    h(Text, { dimColor: true }, job.doing?.() ?? 'working'),
     !alone && job.where ? h(Text, { dimColor: true }, ` · ${job.where.replace(/^follow it: /, '')}`) : null,
   );
 }
+
+/** The commands that only touch the screen: see `onScreenOnly`. */
+const SCREEN_ONLY = new Set(['copy', 'context', 'thinking', 'help', 'config']);
+// The ones answered while a turn works. Not the settings page: it changes the route of the chat it was opened from, and a
+// route changed while a turn works lands inside that turn — an effort between a call and its result.
+const AT_ONCE = new Set(['copy', 'context', 'thinking', 'help']);
+
+/** The most changed regions of one file `/diff` draws; the rest are counted. */
+const REGIONS_SHOWN = 12;
+/** A size to one decimal, always: beside a bound it is past, rounded up, so the two never read the same. */
+const megabytes = (bytes, round = Math.round) => `${(round((bytes / 1024 / 1024) * 10) / 10).toFixed(1)} MB`;
+
+/** A file being named at the cursor, as the box's own menu reads it: `@` and what is typed of the path. */
+const MENTION = /(^|\s)@([\w./~-]*)$/;
 
 /** The chat itself, as the first of the rows under the box: the place Enter comes back to from a job's record. */
 const MAIN = 'main';
@@ -484,7 +593,13 @@ function editLines(ask, cwd = null) {
  */
 function answersTo(ask) {
   // Every kind can be refused with the user's words: r opens a line for them, and the model reads them as what to do instead.
-  if (ask.unsandboxed) return 'y yes · n no · r no, say why';
+  // A memory held for the user is kept or not; a command the guard held back runs this once or not: neither is ever "always".
+  if (ask.memory) return 'y keep · n no · r no, say why';
+  // A memory of the user's own that the model's shell would let go, or put another in the place of: theirs to say, once.
+  if (ask.retires) return `y ${ask.retires.by ? 'replace' : 'forget'} · n no · r no, say why`;
+  if (ask.danger) return 'y yes · n no · r no, say why';
+  // A run the sandbox blocked for want of one folder can have that folder opened for the session instead.
+  if (ask.unsandboxed) return ask.directory ? `y once, outside the sandbox · d allow ${asText(basename(ask.directory))}/ for the session · n no · r no, say why` : 'y yes · n no · r no, say why';
   if (ask.guarded) return 'y once · n no · r no, say why';
   // The folder by its name: the path just above it in the question is the file's, in that folder.
   if (ask.path) return `y once · a this file, session${ask.directory ? ` · d all of ${asText(basename(ask.directory))}/, session` : ''} · n no · r no, say why`;
@@ -497,7 +612,7 @@ const answerOf = (ask, key) => (answersTo(ask).split(' · ').some((said) => said
 const explainKeys = (ask, aside = false) =>
   `${answersTo(ask)
     .split(' · ')
-    .map((said) => ({ 'y yes': 'y runs it once outside the sandbox', 'y once': ask.path ? 'y changes it once' : 'y allows it once', 'a always': 'a always', 'a this file, session': 'a this file, session', d: `d all of ${asText(basename(ask.directory ?? ''))}/, session`, 'n no': 'n refuses it', 'r no, say why': 'r with why' })[said.startsWith('d ') ? 'd' : said] ?? said)
+    .map((said) => ({ 'y yes': ask.danger ? 'y runs it this once' : 'y runs it once outside the sandbox', 'y once, outside the sandbox': 'y runs it once outside the sandbox', 'y keep': 'y keeps it', 'y forget': 'y forgets it', 'y replace': 'y replaces it', 'y once': ask.path ? 'y changes it once' : 'y allows it once', 'n no': ask.memory ? 'n rejects it' : ask.retires ? 'n keeps it as it is' : 'n refuses it', 'r no, say why': 'r with why' })[said] ?? said)
     .join(' · ')} · esc ${aside ? 'refuses it' : 'interrupts the turn'}`;
 
 /** How long a run of spaces may be before the question counts it instead of drawing it: blank rows hide what follows them. */
@@ -506,16 +621,21 @@ const SPACES_COUNTED = 16;
 const spacesCounted = (line) => line.replace(new RegExp(`[ \\t]{${SPACES_COUNTED},}`, 'g'), (run) => ` ⟨${run.length} spaces⟩ `);
 
 /** A call waiting on the user's word: who asks, what would run with what — the whole input, not its first line — and the keys that answer. */
-function Ask({ ask, aside = false, waiting = 1, why = null, explain = false, columns, cwd = null, rows = null }) {
+function Ask({ ask, aside = false, waiting = 1, why = null, explain = false, columns, cwd = null, rows = null, onUnseen = null }) {
   const who = ask.job ? `j${ask.job}: ` : '';
   // A command the sandbox blocked is asked as itself: the command, to run once outside the sandbox — yes or no, never always.
-  const command = ask.unsandboxed ? asText(ask.input?.command) : null;
+  // So is one the guard held back: the command, to run this once — yes or no.
+  const retires = ask.retires ?? null;
+  const command = !retires && (ask.unsandboxed || ask.danger) ? asText(ask.input?.command) : null;
+  // A memory held for the user is asked as what it says, whole: drawn as text, as a command is. So is one of their own the
+  // model's shell would retire — as the database holds it, and under it what would stand in its place.
+  const memory = ask.memory ? asText(ask.memory.text) : retires ? asText(retires.by ? `${retires.memory.text}\n\nreplaced by m${retires.by.id} · ${retires.by.type}:\n${retires.by.text}` : retires.memory.text) : null;
   // A change outside the project, or to a guarded file, is asked as the change: once; outside and not guarded, this file or its directory for the session.
   const edit = ask.path ? editLines(ask, cwd) : null;
-  const whole = command ?? edit?.join('\n') ?? JSON.stringify(ask.input ?? {});
+  const whole = command ?? memory ?? edit?.join('\n') ?? JSON.stringify(ask.input ?? {});
   // Short enough for a line, it is the one line; longer, it is laid out, every field whole, up to the cut.
   const short = whole.length <= INPUT_SHOWN && !whole.includes('\n');
-  const laid = short ? [whole] : command !== null ? command.split('\n') : edit ?? JSON.stringify(ask.input ?? {}, null, 2).split('\n');
+  const laid = short ? [whole] : (command ?? memory) !== null ? (command ?? memory).split('\n') : edit ?? JSON.stringify(ask.input ?? {}, null, 2).split('\n');
   // Up to the cap, every character: a line longer than what is left is shown as far as it goes, and what the cap left out
   // is counted in characters — a single line can hold what matters past any count of lines.
   const kept = [];
@@ -534,13 +654,13 @@ function Ask({ ask, aside = false, waiting = 1, why = null, explain = false, col
     }
   }
   // A server names its own tools: the title draws them as text, as it draws the input.
-  const title = asText(command !== null ? `${who}Run this once outside the sandbox?` : ask.guarded ? `${who}Change this guarded file? ${ask.guarded}` : edit ? `${who}Change this file outside the project?` : `${who}Allow ${ask.server} · ${ask.tool}?`);
+  const title = asText(retires ? `${who}${retires.by ? 'Replace' : 'Forget'} this memory? m${retires.memory.id} · ${retires.memory.type}` : memory !== null ? `${who}Keep this in memory? m${ask.memory.id} · ${ask.memory.type}` : ask.danger ? `${who}Run this command?` : command !== null ? `${who}Run this once outside the sandbox?` : ask.guarded ? `${who}Change this guarded file? ${ask.guarded}` : edit ? `${who}Change this file outside the project?` : `${who}Allow ${ask.server} · ${ask.tool}?`);
   // Esc stops the turn the call is part of; for a job at work in the background there is no such turn, and Esc refuses the call.
   // Several jobs can ask at once: the ones behind this are counted, so none waits unseen.
   // Saying why, the keys are the line's: Enter refuses with the words, Esc goes back to the question.
   // A key that answers nothing has every key explained here, in the panel's own colour, where nothing is cut to fit.
   // Esc is named as the working line names it, wherever it stops the turn.
-  const keys = why !== null ? `enter refuses with this · esc back to the question${waiting > 1 ? ` · ${waiting - 1} more waiting` : ''}` : explain ? `${explainKeys(ask, aside)}${waiting > 1 ? ` · ${waiting - 1} more waiting` : ''}` : `${answersTo(ask)} · esc ${aside ? 'no' : 'to interrupt'}${waiting > 1 ? ` · ${waiting - 1} more waiting` : ''}`;
+  const keys = why !== null ? `enter refuses with this · esc back to the question${waiting > 1 ? ` · ${waiting - 1} more waiting` : ''}` : explain === 'unseen' ? `y works once all of it is in sight — widen the window, or scroll up to read it · n ${ask.memory ? 'rejects it' : 'keeps it as it is'} · esc ${aside ? 'refuses it' : 'interrupts the turn'}` : explain ? `${explainKeys(ask, aside)}${waiting > 1 ? ` · ${waiting - 1} more waiting` : ''}` : `${answersTo(ask)} · esc ${aside ? 'no' : 'to interrupt'}${waiting > 1 ? ` · ${waiting - 1} more waiting` : ''}`;
   // A panel of its own, framed in yellow, set apart from the work: why it asks, faint; what would run, whole and set in; the
   // keys that answer. Plain, it has no frame: a frame is read out as a row of lines.
   const g = useMarks();
@@ -548,7 +668,11 @@ function Ask({ ask, aside = false, waiting = 1, why = null, explain = false, col
   // Everything in it is folded here, at the width it is drawn at, so the rows it takes are known before it is drawn.
   const width = Math.max(20, columns - (framed ? 4 : 0));
   const titled = wrap(`${g.warn} ${title}`, width);
-  const refused = ask.unsandboxed && ask.blocked ? fold(asText(`the sandbox refused: ${ask.blocked}`), width - 2) : [];
+  // Why it is asked, faint under the question: where a memory came from, why a command was held back, what the sandbox
+  // refused — and the folder `d` would open, by its whole path, so what is opened is what was read.
+  const because = retires ? `the model's shell asked: ${retires.command}` : memory !== null ? ask.memory.from : ask.danger ? `held back: ${ask.danger}` : ask.unsandboxed && ask.blocked ? `the sandbox refused: ${ask.blocked}` : null;
+  const opens = ask.unsandboxed && ask.directory ? `d opens ${tilde(ask.directory)} for the session` : null;
+  const refused = [because, opens].filter(Boolean).flatMap((said) => fold(asText(said), width - 2));
   const input = whole === '{}' ? null : kept.flatMap((line) => fold(spacesCounted(untab(line)) || ' ', Math.max(10, width - 4)));
   const keyed = keyRows(keys, width);
   const reason = why !== null ? fold(`${asText(why)}▌`, Math.max(10, width - 9)) : [];
@@ -574,23 +698,102 @@ function Ask({ ask, aside = false, waiting = 1, why = null, explain = false, col
       shown = input.slice(0, room);
     }
   }
+  /**
+   * A memory asked about is judged on the screen, so all of it has to be there before yes can mean it: what would stand
+   * in its place first, then the memory it replaces, each folded here and each with its own count of what the rows had
+   * no room for. A window too short for the panel gives up, in turn, the blank rows, why it is asked, and all but two of
+   * the keys — the question itself is the last thing to leave. What is not shown is counted in `ask.unseen`: while it is
+   * not nothing, `y` answers nothing, and the whole of it is put in the scrollback above (`onUnseen`).
+   */
+  const parts = retires
+    ? retires.by
+      ? [
+          { head: `m${retires.by.id} · ${retires.by.type}, to stand in its place:`, text: retires.by.text },
+          { head: `m${retires.memory.id} · ${retires.memory.type}, which it replaces:`, text: retires.memory.text },
+        ]
+      : [{ head: null, text: retires.memory.text }]
+    : ask.memory
+      ? [{ head: null, text: ask.memory.text }]
+      : null;
+  let partRows = null;
+  let refusedShown = refused;
+  let keyedShown = keyed;
+  if (parts) {
+    const inner = Math.max(10, width - 4);
+    const folded = parts.map((part) => ({ head: part.head ? fold(part.head, inner) : [], rows: asText(part.text).split('\n').flatMap((line) => fold(spacesCounted(untab(line)) || ' ', inner)) }));
+    const more = (n) => fold(`… ${n.toLocaleString('en-US')} more character${n === 1 ? '' : 's'}, shown above`, inner);
+    const lost = (part, take) => part.rows.slice(take).reduce((sum, row) => sum + row.trim().length, 0);
+    const needs = (takes) => folded.reduce((sum, part, i) => sum + part.head.length + takes[i] + (takes[i] < part.rows.length ? more(lost(part, takes[i])).length : 0), 0) + folded.length - 1;
+    const every = folded.map((part) => part.rows.length);
+    const keyCount = (list) => list.reduce((sum, row) => sum + wrap(row, width - 1).split('\n').length, 0);
+    // With rows out of sight only no and Esc answer: named in one row, where the window has no room for more.
+    const fewKeys = keyRows(why !== null || explain ? keys : `n no · esc ${aside ? 'no' : 'to interrupt'}`, width);
+    const base = 1 + (framed ? 2 : 0) + titled.split('\n').length + (reason.length > 0 ? reason.length + 1 : 0);
+    const layouts = [
+      { around: 1, because: refused, keys: keyed },
+      { around: 0, because: refused, keys: keyed },
+      { around: 0, because: [], keys: keyed },
+      { around: 0, because: [], keys: fewKeys },
+    ];
+    const roomOf = (layout) => (rows === null ? Infinity : rows - base - layout.because.length - 2 * layout.around - keyCount(layout.keys));
+    const layout = layouts.find((one) => needs(every) <= roomOf(one)) ?? layouts.at(-1);
+    let takes = every;
+    if (needs(every) > roomOf(layout)) {
+      // Each part gets its share of the rows there are, and says what it had to leave out; with no row to give, nothing of it is drawn.
+      const room = roomOf(layout);
+      takes = folded.map(() => 0);
+      for (let grown = true; grown; ) {
+        grown = false;
+        for (const i of folded.keys()) {
+          const next = takes.with(i, takes[i] + 1);
+          if (takes[i] < folded[i].rows.length && needs(next) <= room) {
+            takes = next;
+            grown = true;
+          }
+        }
+      }
+    }
+    const short = needs(takes) > roomOf(layout);
+    ask.unseen = folded.reduce((sum, part, i) => sum + lost(part, takes[i]), 0);
+    partRows = short
+      ? []
+      : folded.flatMap((part, i) => [
+          ...(i > 0 ? [{ text: ' ' }] : []),
+          ...part.head.map((text) => ({ text, dim: true })),
+          ...part.rows.slice(0, takes[i]).map((text) => ({ text })),
+          ...(takes[i] < part.rows.length ? more(lost(part, takes[i])).map((text) => ({ text, dim: true })) : []),
+        ]);
+    around = partRows.length > 0 ? layout.around : 0;
+    refusedShown = layout.because;
+    keyedShown = layout.keys;
+  }
+  // Out of what was drawn, once it is drawn: the whole of a memory the panel could not hold goes to the scrollback.
+  useEffect(() => {
+    if (parts && ask.unseen > 0 && !ask.aboved) {
+      ask.aboved = true;
+      onUnseen?.(parts.map((part) => `${part.head ?? `m${(retires?.memory ?? ask.memory).id} · ${(retires?.memory ?? ask.memory).type}, whole:`}\n${asText(part.text)}`).join('\n\n'));
+    }
+  });
   return h(
     Box,
     { marginTop: 1, flexDirection: 'column', ...(framed ? { borderStyle: 'round', borderColor: 'yellow', paddingX: 1 } : {}), width: Math.max(20, columns) },
     h(Text, { color: 'yellow', bold: true }, titled),
-    // Why a run outside is asked: what the sandbox refused, faint, under the question.
-    ...refused.map((row, i) => h(Text, { key: `refused-${i}`, dimColor: true, wrap: 'truncate' }, `  ${row}`)),
+    ...refusedShown.map((row, i) => h(Text, { key: `refused-${i}`, dimColor: true, wrap: 'truncate' }, `  ${row}`)),
     // Folded, never cut at the edge: what would run past the window's width is what the question is for. Set in, as what came back from a step is.
     h(
       Box,
       { flexDirection: 'column', paddingLeft: 4, marginY: around },
-      ...(input === null ? [h(Text, { key: 'none', dimColor: true }, '(no input)')] : shown.map((row, i) => h(Text, { key: i, wrap: 'truncate' }, row || ' '))),
-      ...(hidden > 0 ? noted(hidden).map((row, i) => h(Text, { key: `noted-${i}`, dimColor: true, wrap: 'truncate' }, row)) : []),
+      ...(partRows !== null
+        ? partRows.map((row, i) => h(Text, { key: i, dimColor: Boolean(row.dim), wrap: 'truncate' }, row.text || ' '))
+        : [
+            ...(input === null ? [h(Text, { key: 'none', dimColor: true }, '(no input)')] : shown.map((row, i) => h(Text, { key: i, wrap: 'truncate' }, row || ' '))),
+            ...(hidden > 0 ? noted(hidden).map((row, i) => h(Text, { key: `noted-${i}`, dimColor: true, wrap: 'truncate' }, row)) : []),
+          ]),
     ),
     why !== null ? h(Box, { marginBottom: 1 }, h(Box, { flexShrink: 0 }, h(Text, { color: 'yellow' }, 'why not? ')), h(Text, null, reason.join('\n'))) : null,
     // The keys go to as many rows as they need, broken only between keys — at full weight, the key itself bold: they are
     // what the panel asks the user to read and press.
-    ...keyed.map((row, i) => h(Text, { key: `keys-${i}`, ...(explain && why === null ? { color: 'yellow' } : {}), wrap: 'wrap' }, ...keysBold(row))),
+    ...keyedShown.map((row, i) => h(Text, { key: `keys-${i}`, ...(explain && why === null ? { color: 'yellow' } : {}), wrap: 'wrap' }, ...keysBold(row))),
   );
 }
 
@@ -616,8 +819,25 @@ export function keyRows(said, width) {
 }
 
 /** A mark, and words that go on under themselves, never under the mark: the rows of a question and its options. */
-function Hung({ mark, width, color, children }) {
-  return h(Box, null, h(Box, { flexShrink: 0 }, h(Text, { color }, mark)), h(Box, { width: Math.max(10, width - mark.length) }, h(Text, { color }, ...[children].flat())));
+function Hung({ mark, width, color, text, faint = '' }) {
+  // Folded here, at the spaces: left to Ink, a row its words fill exactly sends the space after them to the next row's first column.
+  const rows = wrap(`${text}${faint}`, Math.max(10, width - mark.length)).split('\n');
+  // The letters not yet drawn that are the words themselves; what follows them is the faint part.
+  let own = text.length;
+  return h(
+    Box,
+    null,
+    h(Box, { flexShrink: 0 }, h(Text, { color }, mark)),
+    h(
+      Box,
+      { flexDirection: 'column' },
+      ...rows.map((row, i) => {
+        const full = row.slice(0, Math.max(0, own));
+        own -= row.length + 1;
+        return h(Text, { key: i, color }, full, row.length > full.length ? h(Text, { dimColor: true }, row.slice(full.length)) : null);
+      }),
+    ),
+  );
 }
 
 /** A question of the model's: its options, the one the arrows are on, and the keys that answer — a pick, or words typed in the box. */
@@ -626,8 +846,8 @@ function Question({ ask, columns }) {
   return h(
     Box,
     { marginTop: 1, flexDirection: 'column' },
-    h(Hung, { mark: '? ', width: columns, color: 'yellow' }, ask.question),
-    ...ask.options.map((option, i) => h(Hung, { key: i, mark: `  ${i === ask.at ? g.pick : ' '} ${i + 1}. `, width: columns, color: i === ask.at ? ACCENT : undefined }, option.label, option.detail ? h(Text, { dimColor: true }, ` — ${option.detail}`) : null)),
+    h(Hung, { mark: '? ', width: columns, color: 'yellow', text: String(ask.question) }),
+    ...ask.options.map((option, i) => h(Hung, { key: i, mark: `  ${i === ask.at ? g.pick : ' '} ${i + 1}. `, width: columns, color: i === ask.at ? ACCENT : undefined, text: String(option.label), faint: option.detail ? ` — ${option.detail}` : '' })),
     // Broken only between keys, as a panel's are: never `esc` at the end of a row and `to interrupt` on the next.
     ...keyRows(`↑↓ choose · enter picks · 1–${ask.options.length} picks that one · or type your own answer · esc to interrupt`, Math.max(20, columns - 2)).map((row, i) => h(Box, { key: `keys-${i}`, paddingLeft: 2 }, h(Text, { dimColor: true }, row))),
   );
@@ -666,7 +886,8 @@ function Item({ item, columns, s }) {
   // A blank line of a reply right before is the row between them: never two in a row.
   const gap = item.afterBlank ? 0 : 1;
   // Plain, the name is said, not drawn in blocks: a reader would spell out every one of them.
-  if (item.kind === 'header' && s.plain) {
+  // — and in a window too narrow for the letters with the route beside them, they would run past its edge.
+  if (item.kind === 'header' && (s.plain || columns < LETTERS_FIT)) {
     return h(
       Box,
       { flexDirection: 'column', marginTop: 1 },
@@ -720,12 +941,20 @@ function Item({ item, columns, s }) {
   if (item.kind === 'help') {
     const wide = Math.max(...item.rows.filter(Boolean).map((row) => row.key.length)) + 2;
     const room = Math.max(10, columns - 2 - wide);
+    // In a window too narrow for the two side by side, what it does stands under it, set in.
+    if (columns - 2 - wide < HELP_BESIDE) {
+      const under = Math.max(10, columns - 5);
+      return h(Box, { marginTop: 1, flexDirection: 'column', paddingLeft: 2 }, ...item.rows.map((row, i) => (row ? h(Box, { key: i, flexDirection: 'column' }, h(Text, { color: ACCENT, wrap: 'truncate-end' }, row.key), h(Box, { paddingLeft: 2 }, h(Text, { dimColor: true }, wrap(row.does, under)))) : h(Text, { key: i }, ' '))));
+    }
     return h(Box, { marginTop: 1, flexDirection: 'column', paddingLeft: 2 }, ...item.rows.map((row, i) => (row ? h(Box, { key: i }, h(Box, { width: wide, flexShrink: 0 }, h(Text, { color: ACCENT }, row.key)), h(Box, { width: room }, h(Text, { dimColor: true }, wrap(row.does, room)))) : h(Text, { key: i }, ' '))));
   }
   // What the model thought before it answered: how long, here; the thought itself is in the pager.
   if (item.kind === 'thought') return h(Box, { marginTop: gap }, h(Text, { dimColor: true }, `${s.g.thought} Thought for ${elapsed(item.ms)}`));
   return h(Box, { flexDirection: 'column' }, ...linesUnder(item.text.split('\n').map((text) => ({ text, tone: 'dim' })), columns, s));
 }
+
+/** The fewest columns /help's descriptions need beside the commands; with less, each stands under its command. */
+const HELP_BESIDE = 24;
 
 /** The fewest characters of its words the working line keeps before what follows them gives way as well. */
 const WORDS_KEPT = 12;
@@ -811,12 +1040,9 @@ export function planOf(text) {
  * is not touched: this is only what is shown of it.
  */
 export function inView({ text, cursor }, width, max) {
-  const rows = [];
-  let at = 0;
-  for (const line of text.split('\n')) {
-    for (let i = 0; i === 0 || i < line.length; i += width) rows.push([at + i, at + Math.min(line.length, i + width)]);
-    at += line.length + 1;
-  }
+  // The rows as the screen folds them, by the columns they take: a wide character is two, and none is cut in half.
+  // The cursor past the last character is a cell of its own: after a row that is full, it is a row more.
+  const rows = boxRows(cursor === text.length ? `${text} ` : text, width);
   if (rows.length <= max) return { text, cursor, above: 0, below: 0 };
   const on = Math.max(0, rows.findLastIndex(([from]) => from <= cursor));
   const first = Math.min(Math.max(0, on - (max - 2)), rows.length - max);
@@ -824,17 +1050,20 @@ export function inView({ text, cursor }, width, max) {
   return { text: text.slice(rows[first][0], rows[last][1]), cursor: cursor - rows[first][0], above: first, below: rows.length - 1 - last };
 }
 
+/** The columns the box has for the text: the window less the prompt and, where it is framed, the frame and its margin. */
+const boxColumns = (columns, framed) => Math.max(10, columns - (framed ? 6 : 2));
+
 /** The box to type in, the cursor drawn where the next key lands; of a text too long for it, the rows around the cursor. */
-function Input({ state, width, rows, placeholder = '' }) {
-  const seen = inView(state, Math.max(10, width - 6), Math.max(3, Math.min(INPUT_ROWS, rows - 12)));
+function Input({ state, width, room, placeholder = '' }) {
+  // Plain, the box is its prompt alone: a frame is read out as a row of lines.
+  const framed = useMarks().tool === '⏺';
+  const seen = inView(state, boxColumns(width, framed), Math.max(1, room));
   const { text, cursor } = seen;
   const on = under(seen);
   // A cursor on a line end, or past the last character, is drawn as a space of its own.
   const shown = on === '' || on === '\n' ? ' ' : on;
   const after = on === '\n' ? text.slice(cursor) : text.slice(cursor + on.length);
   const hidden = (n) => (n > 0 ? h(Text, { dimColor: true }, `… +${n} line${n === 1 ? '' : 's'}`) : null);
-  // Plain, the box is its prompt alone: a frame is read out as a row of lines.
-  const framed = useMarks().tool === '⏺';
   return h(
     Box,
     { ...(framed ? { borderStyle: 'round', borderColor: 'gray', paddingX: 1 } : {}), width },
@@ -864,13 +1093,15 @@ function clauseFit(text, room) {
   return space > 0 ? `${text.slice(0, space)} …` : text.slice(0, Math.max(0, room - 1));
 }
 
-function Menu({ menu, pick, columns = 80 }) {
+function Menu({ menu, pick, columns = 80, rows = 24 }) {
   const g = useMarks();
   const wide = Math.max(...menu.map((c) => c.label.length)) + 2;
   // The row's room for the description: the window less its margins, the mark and the name.
   const room = Math.max(10, columns - 4 - 2 - wide);
-  const first = Math.min(Math.max(0, pick - MENU_ROWS + 1), Math.max(0, menu.length - MENU_ROWS));
-  const shown = menu.slice(first, first + MENU_ROWS);
+  // In a short window the menu is as many rows as leave the box over it in sight: the box, the two rows that count the rest, a row spare.
+  const most = Math.max(1, Math.min(MENU_ROWS, rows - 6));
+  const first = Math.min(Math.max(0, pick - most + 1), Math.max(0, menu.length - most));
+  const shown = menu.slice(first, first + most);
   const below = menu.length - first - shown.length;
   return h(
     Box,
@@ -881,6 +1112,9 @@ function Menu({ menu, pick, columns = 80 }) {
     below > 0 ? h(Text, { dimColor: true }, `  ↓ ${below} more`) : null,
   );
 }
+
+/** A failure of the chat's own — a file it could not write, a session it could not find — as it came: `explained`'s advice is for a request the API failed. */
+const ownFailure = (message) => ({ text: `error: ${String(message ?? '').replace(/\s+/g, ' ').trim()}` });
 
 /** A sum of money for a margin: nothing until it is a cent. */
 const dollars = (cost) => (cost >= 0.005 ? `$${cost.toFixed(2)}` : '');
@@ -907,31 +1141,36 @@ const KEYS = [
 const KEY_WIDTH = Math.max(...KEYS.map(([key]) => key.length)) + 2;
 
 /** `?` on an empty box: the keys, in as many columns as the window holds, until the next key. */
-function Keys({ columns }) {
+function Keys({ columns, rows: tall = 24 }) {
   const per = columns >= 96 ? 3 : columns >= 64 ? 2 : 1;
   const width = Math.floor((columns - 4) / per);
-  const rows = [];
-  for (let i = 0; i < KEYS.length; i += per) rows.push(KEYS.slice(i, i + per));
+  const closes = (more) => keyRows(`${more > 0 ? `${more} more in /help` : '/help has the commands too'} · any key closes this`, columns - 4);
+  const all = [];
+  for (let i = 0; i < KEYS.length; i += per) all.push(KEYS.slice(i, i + per));
+  // In a short window, the keys there is room for under the box, from the first; the rest are counted, and /help has them.
+  const room = Math.max(1, tall - 4 - closes(KEYS.length).length);
+  const rows = all.length + closes(0).length <= tall - 4 ? all : all.slice(0, room);
+  const more = KEYS.length - rows.flat().length;
   return h(
     Box,
     { flexDirection: 'column', paddingX: 2 },
     ...rows.map((row, r) => h(Box, { key: r }, ...row.map(([key, does], i) => h(Box, { key: i, width }, h(Text, { wrap: 'truncate-end' }, h(Text, { color: ACCENT }, key.padEnd(KEY_WIDTH)), h(Text, { dimColor: true }, does)))))),
     // Broken only between its parts, as a question's keys are.
-    ...keyRows('/help has the commands too · any key closes this', columns - 4).map((row, i) => h(Text, { key: `more-${i}`, dimColor: true }, row)),
+    ...closes(more).map((row, i) => h(Text, { key: `more-${i}`, dimColor: true }, row)),
   );
 }
 
 /** Ctrl-R at work: what has been typed to find, and how to go on; the box shows what it found. */
-function Search({ search }) {
+function Search({ search, columns = 80 }) {
+  const found = `search: ${search.query}`;
+  const keys = search.failed ? ' — nothing you sent holds that' : !search.query ? 'type what to find in what you sent · esc puts your draft back' : `${search.end ? ' — nothing further back' : ' · ctrl-r further back'} · enter keeps it · esc puts your draft back`;
+  // Broken only between its keys, as a question's are: never `esc puts your draft ba…` at the window's edge.
+  // — and a part longer than the row goes on under itself, at the spaces.
+  const rows = keyRows(`${found}${keys}`, Math.max(20, columns - 4)).flatMap((row) => wrap(row, Math.max(20, columns - 4)).split('\n'));
   return h(
     Box,
-    { paddingX: 2 },
-    h(
-      Text,
-      { wrap: 'truncate-end' },
-      h(Text, { color: search.failed ? 'red' : ACCENT }, `search: ${search.query}`),
-      h(Text, { dimColor: true }, search.failed ? ' — nothing you sent holds that' : !search.query ? 'type what to find in what you sent · esc puts your draft back' : `${search.end ? ' — nothing further back' : ' · ctrl-r further back'} · enter keeps it · esc puts your draft back`),
-    ),
+    { paddingX: 2, flexDirection: 'column' },
+    ...rows.map((row, i) => h(Text, { key: i, wrap: 'truncate-end' }, i === 0 ? h(Text, { color: search.failed ? 'red' : ACCENT }, row.slice(0, found.length)) : null, h(Text, { dimColor: true }, i === 0 ? row.slice(found.length) : row))),
   );
 }
 
@@ -968,7 +1207,12 @@ function Status({ session, leaving, notice, jobs, aside = [], pick = null, open 
   // The route in its parts: the size coloured by how far it has grown, the cost yellow once the session has passed its budget.
   const routed = h(Text, null, h(Text, { dimColor: true }, routeLine(session)), size ? h(Text, contextTone(tokens), size) : null, cost ? h(Text, overBudget ? { color: 'yellow' } : { dimColor: true }, cost) : null);
   const room = columns - 4 - route.length - 2;
-  const said = leaving || notice;
+  // A message waiting is said too: how to take it back is what the row is for while it waits.
+  const said = leaving || notice || waiting;
+  // What the line has to say just now — why a key did nothing, that Ctrl-C again leaves — is not what gives way: in a
+  // window too narrow for it beside the route but wide enough for it alone, the route does, for as long as it is said.
+  // And where the route leaves no room worth cutting it to, it has the row too, as much of it as fits.
+  if (said && hint.length > room && (hint.length <= columns - 4 || room < 12)) return h(Box, { paddingX: 2 }, h(Text, { dimColor: true, wrap: 'truncate-end' }, fitHint(hint, columns - 4) || hint));
   const placed = place && place.length + 3 <= room - (said ? hint.length + 2 : 0) ? place : '';
   const hinted = room - (placed ? placed.length + 3 : 0) >= 12 ? fitHint(hint, room - (placed ? placed.length + 3 : 0)) : '';
   // With jobs at work the keys are what is needed, and they are long: they follow the jobs, from the left, and give way in a
@@ -1003,8 +1247,7 @@ const HELP_KEYS = [
   ['ctrl-g', 'write the message in your editor'],
   ['ctrl-v', 'paste an image'],
   ['ctrl-z', 'suspend to the shell; fg brings it back'],
-  ['@ file', 'name a file of the project'],
-  ['! command', 'run a command yourself'],
+  ['@ file · ! command', 'name a file of the project · run a command yourself'],
   ['@j<id> message', 'talk to a job at work'],
 ];
 
@@ -1041,7 +1284,12 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   const { exit, suspendTerminal, waitUntilRenderFlush } = useApp();
   const { stdout, write } = useStdout();
   const { columns, rows } = useWindowSize();
-  const [, redraw] = useReducer((n) => n + 1, 0);
+  const [, drawAgain] = useReducer((n) => n + 1, 0);
+  // Nothing is drawn before the box is clean: see `cleanBox`.
+  const redraw = () => {
+    cleanBox();
+    drawAgain();
+  };
   // Addresses in a reply open on a click; the pager gets none of that, since a pager may draw its codes as text.
   const s = styles(colourEnabled(stdout), { links: true, plain });
   const paged = styles(colourEnabled(stdout), { plain });
@@ -1062,7 +1310,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   // `turn`, what the turn in hand has done; `talking`, that the model — not a `!` command — is what the screen is working on;
   // `pick`, the job under the box that Down has stepped onto; `open`, the one whose record is shown; `settings`, the
   // settings page while /config has it open.
-  st.current ??= { log: [], items: [], unmeasured: [], used: 0, next: 0, epoch: 0, raw: '', ed: editor(readHistory()), images: [], pastes: [], keys: false, notice: null, queue: [], started: new Map(), known: new Map(), working: null, talking: false, tokens: 0, thought: '', thinking: null, showThinking: true, heard: 0, running: new Map(), live: new Map(), drawSoon: null, jobs: new Map(), pick: null, open: null, asks: [], why: null, reply: null, fresh: true, leaving: null, gone: false, title: null, turn: null, where: session.where(), spent: session.spent(), files: { cwd: null, at: 0, list: [] }, away: false, settings: null };
+  st.current ??= { log: [], items: [], unmeasured: [], used: 0, next: 0, epoch: 0, raw: '', ed: editor(readHistory()), images: [], pastes: [], keys: false, notice: null, queue: [], started: new Map(), known: new Map(), working: null, talking: false, tokens: 0, thought: '', thinking: null, showThinking: true, heard: 0, running: new Map(), live: new Map(), drawSoon: null, jobs: new Map(), pick: null, open: null, asks: [], why: null, reply: null, fresh: true, leaving: null, gone: false, title: null, turn: null, where: session.where(), spent: session.spent(), files: { cwd: null, at: 0, list: [] }, away: false, settings: null, pasteLed: false, boxLost: false };
   const state = st.current;
   state.columns = columns;
   state.rows = rows;
@@ -1210,7 +1458,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   if (state.log.length === 0) {
     state.log.push(header(block));
     // A chat opened on a saved session shows where it stopped and says which, under the header, where a fresh one shows the block's warnings.
-    if (opening) state.log.push(...replayOf(session.params.messages), { kind: 'note', text: opening });
+    if (opening) state.log.push(...replayOf(session.params.messages, REPLAY_TURNS, typedBy(session)), { kind: 'note', text: opening });
     placeLog();
   }
 
@@ -1334,10 +1582,11 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   };
 
   /** A key that answers nothing on a waiting call: for a moment the panel says what each key does, in place of its keys. */
-  const explainKeysOf = (ask) => {
+  const explainKeysOf = (ask, what = true) => {
     clearTimeout(state.explain?.timer);
     state.explain = {
       ask,
+      what,
       timer: setTimeout(() => {
         state.explain = null;
         redraw();
@@ -1371,22 +1620,71 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       .filter((n) => state.images[n - 1])
       .map((n) => ({ label: `[Image #${n}]`, ...state.images[n - 1] }));
 
+  /**
+   * The commands that only touch the screen — they read the log, change what is drawn, or open the settings page — and so
+   * wait for nothing: typed while the model works, each is answered at once.
+   */
+  async function onScreenOnly(line, control, args) {
+    record({ kind: 'user', text: line });
+    if (control === 'copy') {
+      // A number goes further back: /copy 2 is the reply before the last, /copy code 2 the code block before the last.
+      const asked = /^(code)?\s*(\d+)?$/.exec(args);
+      // What /copy cannot take, or has nothing to take, is no failure: it is said as a note.
+      if (!asked || (asked[2] && Number(asked[2]) === 0)) return record({ kind: 'note', text: `/copy takes nothing, "code", a number, or both — /copy 2 is the reply before the last — not "${args}"` });
+      const [, code, n] = asked;
+      const back = Number(n ?? 1);
+      // The reply as the model wrote it, not as the screen drew it: no indent, no line broken to fit the window.
+      const replies = state.log.filter((entry) => entry.kind === 'reply' && !entry.own);
+      // A block as it was written, too: without the indent of the list item it stands in.
+      const blocks = replies.flatMap((entry) => codeBlocks(entry.raw));
+      const text = (code ? blocks.at(-back) : replies.at(-back)?.raw)?.replace(/\n+$/, '');
+      const which = code ? (back === 1 ? 'the last code block' : `code block ${back} from the end`) : back === 1 ? 'the last reply' : `reply ${back} from the end`;
+      if (!text) return record({ kind: 'note', text: back > 1 ? `no ${which} — there ${(code ? blocks : replies).length === 1 ? 'is' : 'are'} ${(code ? blocks : replies).length}` : code ? 'no code block in the conversation yet' : 'no reply to copy yet' });
+      // Where no clipboard command takes it, the terminal is asked to (OSC 52).
+      const taken = await copy(text);
+      if (!taken) tell(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`);
+      const lines = text.split('\n').length;
+      return record({ kind: 'note', text: `copied ${which} — ${lines} line${lines === 1 ? '' : 's'}${taken ? '' : ", through the terminal's clipboard"}` });
+    }
+    if (control === 'context') return record({ kind: 'reply', raw: contextReport({ contextTokens: session.contextTokens, rows: session.usage(), ...session.counts }), own: true });
+    if (control === 'thinking') {
+      if (args !== 'on' && args !== 'off') return record({ kind: 'note', text: `thinking is ${state.showThinking ? 'shown' : 'hidden'} under the working line — /thinking on or /thinking off` });
+      state.showThinking = args === 'on';
+      return record({ kind: 'note', text: state.showThinking ? 'the model\'s thinking is shown under the working line' : 'the model\'s thinking is hidden — the pager (ctrl-o) still has it' });
+    }
+    // The chat's own words, not the model's: not drawn as a reply, and not what /copy takes.
+    if (control === 'help') return record({ kind: 'help', rows: helpRows(session.commands) });
+    // The settings page, in the box's place until Esc: what it changes is saved as it changes, and said once when it closes.
+    const left = () => `${routeLine(session)}   ${state.where.name}${state.where.branch ? ` (${state.where.branch})` : ''}`;
+    state.settings = settingsPage({ live: { route: (to) => session.route(to), current: () => ({ model: session.model, effort: session.effort }), servers: () => session.mcpServers(), left }, cwd: state.where.cwd, onChange: redraw });
+    return undefined;
+  }
+
   /** One thing the user sent, start to finish; whatever goes wrong inside is shown, never thrown at the terminal. */
-  async function turn(line, images) {
+  async function turn(line, images, words = false) {
+    // What the status row was saying — why a key did nothing, what a paste lost — was about the box before this: the row is the turn's now.
+    if (state.notice) {
+      clearTimeout(state.notice.timer);
+      state.notice = null;
+    }
+    // Whether the model has been asked for anything: a failure before that is the chat's own, and is said as it came.
+    let asking = false;
     try {
       // A session that starts over cannot take a job's report with it: the job is waited for, or stopped, first.
-      const { control: wanted, args: given } = line.startsWith('!') ? {} : session.expand(line);
+      const { control: wanted, args: given } = words || line.startsWith('!') ? {} : session.expand(line);
       if ((wanted === 'new' || (wanted === 'resume' && given)) && session.running().length > 0) {
         record({ kind: 'user', text: line });
         return record({ kind: 'error', text: `${session.running().map((id) => `j${id}`).join(', ')} still at work in the background — wait for the report, or /stop first` });
       }
-      if (line.startsWith('!')) {
+      if (!words && line.startsWith('!')) {
         record({ kind: 'user', text: line });
+        if (!line.slice(1).trim()) return record({ kind: 'note', text: 'nothing to run — the command goes after the !' });
         state.working = pickMessage(messages);
         redraw();
-        return record({ kind: 'shell', result: { content: await session.shell(line.slice(1).trim()), isError: false } });
+        const ran = await session.shellRun(line.slice(1).trim());
+        return record({ kind: 'shell', result: { content: ran.output, isError: ran.failed } });
       }
-      const { text, said, guide, control, args, error } = session.expand(line);
+      const { text, said, guide, control, args, error } = words ? { text: line } : session.expand(line);
       // A command mistyped is no failure: what was typed, and the command it was nearest to.
       if (error) {
         record({ kind: 'user', text: line });
@@ -1400,12 +1698,16 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
           record({ kind: 'user', text: line });
           state.working = 'writing the hand-off';
           state.talking = true;
+          // No turn reads what is typed meanwhile: it waits, and is sent in the session the hand-off starts.
+          state.handing = true;
+          asking = true;
           redraw();
           try {
             handed = await session.handoff();
           } finally {
             state.working = null;
             state.talking = false;
+            state.handing = false;
           }
         } else {
           session.end();
@@ -1437,51 +1739,26 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
         state.spent = session.spent();
         // Where it stopped, drawn again: the last few turns, so what is picked up is in front of the user and not only the model.
         // In the log before the window is drawn again, as for /new.
-        state.log = [header(''), ...replayOf(session.params.messages), { kind: 'note', text: said }];
+        state.log = [header(''), ...replayOf(session.params.messages, REPLAY_TURNS, typedBy(session)), { kind: 'note', text: said }];
         return refresh(scrolledClear(state.rows));
       }
-      if (control === 'copy') {
-        record({ kind: 'user', text: line });
-        // A number goes further back: /copy 2 is the reply before the last, /copy code 2 the code block before the last.
-        const asked = /^(code)?\s*(\d+)?$/.exec(args);
-        // What /copy cannot take, or has nothing to take, is no failure: it is said as a note.
-        if (!asked || asked[2] === '0') return record({ kind: 'note', text: `/copy takes nothing, "code", a number, or both — /copy 2 is the reply before the last — not "${args}"` });
-        const [, code, n] = asked;
-        const back = Number(n ?? 1);
-        // The reply as the model wrote it, not as the screen drew it: no indent, no line broken to fit the window.
-        const replies = state.log.filter((entry) => entry.kind === 'reply' && !entry.own);
-        const blocks = replies.flatMap((entry) => [...entry.raw.matchAll(/^[ \t]*```[^\n]*\n([\s\S]*?)^[ \t]*```[ \t]*$/gm)].map((m) => m[1]));
-        const text = (code ? blocks.at(-back) : replies.at(-back)?.raw)?.replace(/\n+$/, '');
-        const which = code ? (back === 1 ? 'the last code block' : `code block ${back} from the end`) : back === 1 ? 'the last reply' : `reply ${back} from the end`;
-        if (!text) return record({ kind: 'note', text: back > 1 ? `no ${which} — there ${(code ? blocks : replies).length === 1 ? 'is' : 'are'} ${(code ? blocks : replies).length}` : code ? 'no code block in the conversation yet' : 'no reply to copy yet' });
-        // Where no clipboard command takes it, the terminal is asked to (OSC 52).
-        const taken = await copy(text);
-        if (!taken) tell(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`);
-        const lines = text.split('\n').length;
-        return record({ kind: 'note', text: `copied ${which} — ${lines} line${lines === 1 ? '' : 's'}${taken ? '' : ", through the terminal's clipboard"}` });
-      }
-      if (control === 'context') {
-        record({ kind: 'user', text: line });
-        return record({ kind: 'reply', raw: contextReport({ contextTokens: session.contextTokens, rows: session.usage(), ...session.counts }), own: true });
-      }
-      if (control === 'thinking') {
-        record({ kind: 'user', text: line });
-        if (args !== 'on' && args !== 'off') return record({ kind: 'note', text: `thinking is ${state.showThinking ? 'shown' : 'hidden'} under the working line — /thinking on or /thinking off` });
-        state.showThinking = args === 'on';
-        return record({ kind: 'note', text: state.showThinking ? 'the model\'s thinking is shown under the working line' : 'the model\'s thinking is hidden — the pager (ctrl-o) still has it' });
-      }
+      if (SCREEN_ONLY.has(control)) return await onScreenOnly(line, control, args);
       if (control === 'export') {
         record({ kind: 'user', text: line });
-        const file = exportPath(args, state.where.cwd, session.sessionId);
-        mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-        writeFileSync(file, markdownOf(state.log, { cwd: state.where.cwd, title: `Sumo — ${state.where.name}` }), { mode: 0o600 });
+        const { file, own } = exportPath(args, state.where.cwd, session.sessionId);
         // Named as the calls name files: from the project when it went there.
-        return record({ kind: 'note', text: `the conversation is in ${pathFrom(file, state.where.cwd)}` });
-      }
-      // The chat's own words, not the model's: not drawn as a reply, and not what /copy takes.
-      if (control === 'help') {
-        record({ kind: 'user', text: line });
-        return record({ kind: 'help', rows: helpRows(session.commands) });
+        const named = pathFrom(file, state.where.cwd);
+        let folder = false;
+        try {
+          mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+          folder = true;
+          // A file the user named is made, never written over (`wx`): the conversation must not cost them a README.
+          writeFileSync(file, markdownOf(state.log, { cwd: state.where.cwd, title: `Sumo — ${state.where.name}` }), { mode: 0o600, flag: own ? 'w' : 'wx' });
+        } catch (cause) {
+          if (folder && cause.code === 'EEXIST') return record({ kind: 'note', text: `${named} is already there, and /export writes over nothing — give it another name, or a folder to put it in` });
+          return record({ kind: 'error', text: `error: the conversation could not be written to ${named}: ${cause.message} — give /export another path` });
+        }
+        return record({ kind: 'note', text: `the conversation is in ${named}` });
       }
       // The route said as the status row says it, and how to change it.
       if (control === 'model') {
@@ -1489,17 +1766,11 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
         session.route(args);
         return record({ kind: 'note', text: args ? `${routeLine(session)} from the next message` : `${routeLine(session)} · /model <model> <effort> changes it` });
       }
-      // The settings page, in the box's place until Esc: what it changes is saved as it changes, and said once when it closes.
-      if (control === 'config') {
-        record({ kind: 'user', text: line });
-        const left = () => `${routeLine(session)}   ${state.where.name}${state.where.branch ? ` (${state.where.branch})` : ''}`;
-        state.settings = settingsPage({ live: { route: (to) => session.route(to), current: () => ({ model: session.model, effort: session.effort }), servers: () => session.mcpServers(), left }, cwd: state.where.cwd, onChange: redraw });
-        return;
-      }
       // The writer's searches, pages and writes, each a step as a turn's calls are; Esc stops it; then what was saved, as a table.
       if (control === 'scorecard') {
         record({ kind: 'user', text: line });
         state.working = pickMessage(messages);
+        asking = true;
         redraw();
         const since = new Map();
         const report = await session.scorecard({
@@ -1508,16 +1779,46 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
         });
         return record({ kind: 'reply', raw: report, own: true });
       }
+      if (control === 'diff') {
+        record({ kind: 'user', text: line });
+        const changed = session.changes();
+        if (changed.length === 0) return record({ kind: 'note', text: NO_CHANGES });
+        // Each file as edits of the editor's are drawn: one the session made by its top, one that is gone as what went, one
+        // it changed a region at a time — what went and what came there, at the line it is on now.
+        const edit = (path, n, input, result) => record({ kind: 'tool', call: { id: `diff-${n}`, name: EDITOR_TOOL.name, input: { path, ...input } }, result: { content: '', ...result } });
+        let n = 0;
+        for (const { path, before, now, over, past } of changed) {
+          const name = pathFrom(path, state.where.cwd);
+          // A start that was not kept is said with the bound that kept it out: the file's own size, or what the session held by then.
+          if (over !== undefined && past.bound === 'session') record({ kind: 'note', text: `${name} (${megabytes(over)}) is not shown: this session already held ${megabytes(past.held)} of files' starts when it was first changed, and /diff keeps ${megabytes(past.most)} at most` });
+          else if (over !== undefined) record({ kind: 'note', text: `${name} was ${megabytes(over, Math.ceil)} when this session first changed it — past the ${megabytes(past.most)} /diff keeps one file's start at, so there is nothing to show it against` });
+          else if (before === null) edit(path, n++, { command: 'create', file_text: now }, {});
+          else if (now === null) {
+            // Gone: every line it had is what went — or, past what is walked, that it was long.
+            const gone = changedRegions(before, '');
+            edit(path, n++, { command: 'str_replace' }, gone.regions === null ? { deleted: true, said: `more than ${gone.over} lines, all gone` } : gone.regions.length === 0 ? { deleted: true, said: 'it was empty' } : { deleted: true, edit: gone.regions[0] });
+          } else {
+            const { regions, over: most, added, removed } = changedRegions(before, now);
+            // Past the cap nothing was counted, so no count is said: only that it is past it.
+            if (regions === null) edit(path, n++, { command: 'str_replace' }, { said: `more than ${most} lines changed, too many to show` });
+            else if (regions.length === 0) record({ kind: 'note', text: `${name}: only the ends of its lines changed` });
+            for (const region of (regions ?? []).slice(0, REGIONS_SHOWN)) edit(path, n++, { command: 'str_replace' }, { edit: region });
+            if ((regions?.length ?? 0) > REGIONS_SHOWN) record({ kind: 'note', text: `${name}: ${regions.length - REGIONS_SHOWN} more changed regions not shown — +${added} −${removed} in all` });
+          }
+        }
+        return undefined;
+      }
       if (control === 'memory' || control === 'mcp' || control === 'undo') {
         record({ kind: 'user', text: line });
         const text = control === 'undo' ? session.undo() : control === 'mcp' ? (await session.mcp()).join('\n') : await session.memoryPage();
         return record({ kind: 'note', text });
       }
       record({ kind: 'user', text: line });
+      asking = true;
       await modelTurn(() => session.say(text, said, images, { guide }));
     } catch (cause) {
       closeReply();
-      record({ kind: 'error', ...explained(cause.message) });
+      record({ kind: 'error', ...(asking ? explained(cause.message) : ownFailure(cause.message)) });
     } finally {
       endTurn();
     }
@@ -1594,7 +1895,13 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       if (state.queue.length > 0) {
         const next = state.queue.shift();
         redraw();
-        await turn(next.line, next.images);
+        // Judged again as it leaves the queue: a `!` of more than a line is not run, whatever queued it — it goes back to the box.
+        if (!next.words && next.line.startsWith('!') && next.line.trimEnd().includes('\n')) {
+          takeBack([next]);
+          notify(NOT_RUN);
+          break;
+        }
+        await turn(next.line, next.images, next.words);
       } else if (session.waiting() > 0) await wakeTurn();
       else break;
     }
@@ -1613,10 +1920,22 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   }
 
   /** What was typed: now if nothing is running, after the turn in hand if something is. */
-  async function submit(typed) {
+  async function submit(typed, words = false) {
     // A long paste stood in the box as a marker; what is sent is the paste itself.
-    const line = typed.replace(/\[Pasted text #(\d+)[^\]\n]*\]/g, (marker, n) => state.pastes[n - 1] ?? marker);
-    keepHistory(line);
+    const line = withPastes(typed);
+    keepHistory(typed);
+    // A line that began with a paste (`words`) is a message whatever its first letter: no command, no word to a job.
+    if (words) {
+      const images = picturesIn(line);
+      if (state.working) {
+        const steer = state.talking && !state.handing && images.length === 0;
+        if (steer) session.steer(line);
+        state.queue.push({ line, images, steer, words });
+        return redraw();
+      }
+      await turn(line, images, words);
+      return drain();
+    }
     const asked = line.startsWith('/') ? session.expand(line) : {};
     if (asked.control === 'stop') return stopJob(line, asked.args);
     // For a job, not for the chat: `@j31 …` reaches that job wherever it runs, a bare `@…` the one running here.
@@ -1635,16 +1954,100 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       }
     }
     const images = picturesIn(line);
+    if (state.working && asked.control === 'quit') return leave();
+    if (state.working && AT_ONCE.has(asked.control)) {
+      // A command that only touches the screen has nothing to wait for: it is answered now, with the turn still at work.
+      try {
+        await onScreenOnly(line, asked.control, asked.args);
+      } catch (cause) {
+        record({ kind: 'error', ...ownFailure(cause.message) });
+      }
+      return redraw();
+    }
     if (state.working) {
       // Words for the model at work are read with its next request, in this turn; a command, a picture, or anything typed
-      // while a `!` command runs waits for the turn to end. Either way it stands above the box until it is read or sent.
-      const steer = state.talking && images.length === 0 && !/^[/!]/.test(line);
+      // while a `!` command runs — or while a hand-off is written, which is no turn that reads them — waits for the turn to
+      // end. Either way it stands above the box until it is read or sent.
+      const steer = state.talking && !state.handing && images.length === 0 && !/^[/!]/.test(line);
       if (steer) session.steer(line);
       state.queue.push({ line, images, steer });
       return redraw();
     }
     await turn(line, images);
     await drain();
+  }
+
+  /**
+   * Whether the box begins with a paste nobody read whole: one standing as a marker, one of more than a line, one longer
+   * than the box shows, or one that lost hidden characters. Such a text is a message whatever its first letter — a note
+   * that happens to begin with `!!!` is not fourteen commands to run — while `/model opus` pasted on one line, shown whole
+   * and read before Enter, is what it would be typed. `pasteLed` is the live box's alone: it holds until the box empties
+   * or something is typed before the paste, and a key that cuts the paste short does not end it. It is never kept with a
+   * text and never looked up by one — a text recalled from the history, found by a search or taken back from the queue is
+   * judged as it is shown, and typing never sets it.
+   */
+  const ledByPaste = () => state.pasteLed && Boolean(state.ed.text);
+  /** The commands the box offers and reads: none while it begins with a paste that was not read whole. */
+  const commandsNow = () => (ledByPaste() ? [] : session.commands);
+  /** The text with each long paste in place of its marker: what is sent. */
+  const withPastes = (typed) => typed.replace(MARKER, (marker, n) => state.pastes[n - 1] ?? marker);
+  /** What the window shows of the box, with the rows it has no room for above and below — counted as they are drawn. */
+  /**
+   * The rows the window gives the box's text, by the layout it is drawn in: the window less the row under the frame,
+   * the frame's bottom edge, and every row under the box — the status row or what stands in its place (a menu, the search, the keys) and
+   * the jobs listed there. The box is windowed to this, and a command is judged in sight against this: one number, so
+   * what is drawn and what is judged cannot drift. It can be nothing: then no row of a command is in sight.
+   */
+  const boxRoom = () => {
+    const offered = menuOf(state.ed, commandsNow(), files).length;
+    const under = offered > 0 ? Math.min(offered, MENU_ROWS) + 2 : state.ed.search ? 2 : state.keys ? KEYS.length + 2 : 1;
+    // The row the cursor rests on under the frame, and the frame's bottom edge: its top edge may scroll away, the text may not.
+    return Math.min(INPUT_ROWS, state.rows - 1 - (plain ? 0 : 1) - under - rowsUnderBox().length);
+  };
+  const boxShown = (ed) => inView(ed, boxColumns(state.columns, !plain), Math.max(1, boxRoom()));
+  /**
+   * Why what is in the box (`ed`), about to be sent as `typed`, is not taken as the command its first letter says — or
+   * null. What runs is what is on the screen at Enter; nothing remembers where a text came from — typed, pasted, recalled,
+   * found by a search, yanked, written in the editor, taken back from the queue. A `!` line runs only when the box holds
+   * one line and no other, no marker of a paste or an image, and shows every row of it; a `/` command only when its name
+   * stands in sight and not inside a marker — what follows it, pasted or of many lines, is its words.
+   */
+  const notTaken = (typed, ed) => {
+    const line = withPastes(typed);
+    const [bang, slash] = [line.startsWith('!'), line.startsWith('/')];
+    if (!bang && !slash) return null;
+    // Nothing unseen is in a command: the doors clean what enters, and this is asked again here, so a door not thought
+    // of cannot reopen it. A `!` line that lost anything on its way in is not what was sent to the box either.
+    if (pasted(ed.text).removed > 0 || (bang && state.boxLost)) return bang ? NOT_RUN_LOST : NOT_TAKEN;
+    if (bang && JOINERS.test(ed.text)) return NOT_RUN_HIDDEN;
+    // What a raw byte that is no letter becomes: it was on the screen, and it is never what a command was meant to hold.
+    if (bang && ed.text.includes('\ufffd')) return NOT_RUN_UNREAD;
+    // A window with no row for the box shows none of the line.
+    if (boxRoom() < 1) return bang ? NOT_RUN : NOT_TAKEN;
+    // In sight is judged on the text at its widest: never by fewer rows than the screen draws.
+    const wide = widest(ed.text);
+    const shown = boxShown({ text: wide, cursor: wide.length });
+    if (bang) return ed.text.includes('\n') || typed.search(MARKER) !== -1 || IMAGE_MARKER.test(typed) || shown.above > 0 || shown.below > 0 ? NOT_RUN : null;
+    return /^\/\S*\[(?:Pasted text|Image) #\d/.test(typed) || shown.above > 0 ? NOT_TAKEN : null;
+  };
+  /**
+   * The one door: whatever is in the box — typed, pasted, written in the editor, recalled, yanked, completed, taken back —
+   * is cleaned as a paste is before it is drawn or judged, so a control string a terminal would swallow, or a character
+   * nobody sees, is never in a text the user is shown as whole. What was taken out is said, and the line remembers it lost
+   * something (`boxLost`) until it is emptied.
+   */
+  function cleanBox() {
+    const { text, cursor } = state.ed;
+    if (!text) {
+      state.boxLost = false;
+      return;
+    }
+    const clean = pasted(text);
+    if (clean.text === text) return;
+    state.ed = { ...state.ed, text: clean.text, cursor: pasted(text.slice(0, cursor)).text.length };
+    if (clean.removed === 0) return;
+    if (clean.text.trim()) state.boxLost = true;
+    notify(`${clean.removed} hidden character${clean.removed === 1 ? '' : 's'} taken out of the line`);
   }
 
   /**
@@ -1656,10 +2059,11 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     if (from === 0 && state.jobs.size > 0) return [];
     const at = state.where.cwd;
     if (state.files.cwd !== at || Date.now() - state.files.at > FILES_FRESH_MS) {
-      state.files = { cwd: at, at: Date.now(), list: state.files.cwd === at ? state.files.list : [] };
+      state.files = { cwd: at, at: Date.now(), list: state.files.cwd === at ? state.files.list : [], listed: state.files.cwd === at && state.files.listed };
       listFiles(at).then((list) => {
         if (state.files.cwd !== at) return;
         state.files.list = list;
+        state.files.listed = true;
         redraw();
       });
     }
@@ -1782,6 +2186,9 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     state.queue = state.queue.filter((entry) => !entries.includes(entry));
     const text = [...entries.map((entry) => entry.line), state.ed.text].filter(Boolean).join('\n');
     state.ed = { ...editor(state.ed.history, state.ed.kill), text, cursor: text.length };
+    // Back in the box it is what it was: words that began with a paste are words still.
+    // Back in the box it is a text like any other, judged as it is shown.
+    state.pasteLed = false;
   };
 
   useEffect(() => {
@@ -1897,7 +2304,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     const onJob = ({ job, call = null, tab = null }) => {
       const where = tab?.pane ? 'working in its Herdr tab' : tab?.error ? `no Herdr tab (${tab.error}) — sumo job watch ${job.id}` : `follow it: sumo job watch ${job.id}`;
       const info = { id: job.id, agent: job.agent, title: job.title, route: routeOf(job), where };
-      state.jobs.set(job.id, { parent: call, calls: 0, since: Date.now(), agent: job.agent, title: job.title, route: info.route, where });
+      state.jobs.set(job.id, { parent: call, calls: 0, since: Date.now(), agent: job.agent, title: job.title, route: info.route, where, doing: () => session.jobActivity?.(job.id) ?? null });
       state.known.set(job.id, info);
       // Started by a call still on the screen: it is told under that call, at work and once the call is answered.
       if (call && state.running.has(call)) {
@@ -1934,7 +2341,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     const onApprove = (ask) => {
       state.asks.push(ask);
       ask.signal?.addEventListener('abort', () => settle(ask, 'no'), { once: true });
-      alert(`${state.where.name}: ${ask.unsandboxed ? 'a command waits to run outside the sandbox' : ask.path ? 'a change to a file waits for your answer' : `${ask.server} · ${ask.tool} waits for your answer`}`);
+      alert(`${state.where.name}: ${ask.memory ? 'a memory waits for your answer' : ask.retires ? 'a memory of yours waits for your yes or no' : ask.danger ? 'a command waits for your yes' : ask.unsandboxed ? 'a command waits to run outside the sandbox' : ask.path ? 'a change to a file waits for your answer' : `${ask.server} · ${ask.tool} waits for your answer`}`);
       redraw();
     };
     // A question of the model's: shown with its options, the first one picked, until a pick or a typed answer settles it.
@@ -2008,7 +2415,32 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   useInput((input, key) => {
     // The terminal's answer to Ink's keyboard-protocol query, when it comes after Ink stopped waiting for it.
     if (/^\[\?\d+u$/.test(input)) return;
+    // Lines that come in one read with more after a line's end are a paste from a terminal that does not mark one: its
+    // line ends are not Enters. A line typed fast through its Enter ends with it, and is typed.
+    if (!key.ctrl && !key.meta && input.length > 1 && /[\r\n][^\r\n]/.test(input)) return onPaste(input);
     for (const [one, oneKey] of keysOf(input, key)) {
+      // A paste leads the box it was pasted into, and no other: emptied, or holding another entry of the history — recalled
+      // with an arrow, found by a search — the box begins with nothing pasted.
+      const [at, searching] = [state.ed.at, Boolean(state.ed.search)];
+      try {
+        // An Enter is its own when the read was that Enter alone; where reads cannot be seen, when it came as one key.
+        oneKeyDown(one, oneKey, { own: front.read === undefined ? input.length <= 1 : front.ownEnter, pasteRead: Boolean(front.pasteRead) });
+      } finally {
+        if (!state.ed.text || state.ed.at !== at || searching || state.ed.search) [state.pasteLed, state.boxLost] = [false, false];
+        // Cleaned after every key, not only before the next draw: a line and its Enter can come in one read.
+        cleanBox();
+      }
+    }
+    redraw();
+  });
+  /** One key, as the screen takes it. Returns when the key is done with. */
+  function oneKeyDown(one, oneKey, came = { own: true, pasteRead: false }) {
+    {
+      // Ctrl-C again leaves only when it is the next key: any other key calls the leaving off, so a Ctrl-C a moment later clears or asks again.
+      if (state.leaving && !(oneKey.ctrl && one === 'c')) {
+        clearTimeout(state.leaving);
+        state.leaving = null;
+      }
       // The settings page takes every key while it is open — Esc and Ctrl-C close it — unless a question waits: that comes first.
       if (state.settings && state.asks.length === 0) {
         if (state.settings.key(keyName(one, oneKey))) {
@@ -2016,32 +2448,32 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
           state.settings = null;
           if (changed.length > 0) record({ kind: 'note', text: `settings: ${changed.join(' · ')}` });
         }
-        continue;
+        return;
       }
       // Ctrl-R looking back through what was sent takes every key, Esc and Ctrl-C too: they put the draft back, and stop nothing.
       if (state.ed.search) {
-        state.ed = press(state.ed, one, oneKey, session.commands, files).state;
-        continue;
+        state.ed = press(state.ed, one, oneKey, commandsNow(), files).state;
+        return;
       }
       // The keys, shown for `?` on an empty box until the next key — which goes on to do what it does, but Esc, which only closes them.
       if (state.keys) {
         state.keys = false;
-        if (oneKey.escape || one === '?') continue;
+        if (oneKey.escape || one === '?') return;
       } else if (one === '?' && !state.ed.text && !oneKey.ctrl && !oneKey.meta && state.asks.length === 0 && state.pick === null) {
         state.keys = true;
-        continue;
+        return;
       }
       // A question of the model's: on an empty box the arrows move the pick and Enter takes it, or a number picks that option.
       // Anything else is the box's, and Enter there sends what was typed as the answer; Esc and Ctrl-C go on to stop the turn.
       const asked = state.asks[0]?.options ? state.asks[0] : null;
       if (asked && !state.ed.text && /^[1-9]$/.test(one) && Number(one) <= asked.options.length && !oneKey.ctrl && !oneKey.meta) {
         settle(asked, { label: asked.options[Number(one) - 1].label });
-        continue;
+        return;
       }
       if (asked && !state.ed.text && (oneKey.upArrow || oneKey.downArrow || (oneKey.return && !oneKey.shift && !oneKey.meta))) {
         if (oneKey.return) settle(asked, { label: asked.options[asked.at].label });
         else asked.at = Math.max(0, Math.min(asked.options.length - 1, asked.at + (oneKey.downArrow ? 1 : -1)));
-        continue;
+        return;
       }
       // Saying why a call is refused: the keys write the line, Enter refuses with it, Esc goes back to the question. Ctrl-C still stops.
       if (state.why && state.why.ask === state.asks[0] && !(oneKey.ctrl && (one === 'c' || one === 'd'))) {
@@ -2050,7 +2482,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
         else if (oneKey.backspace || oneKey.delete) state.why.text = state.why.text.slice(0, -1);
         else if (!oneKey.ctrl && !oneKey.meta && one) state.why.text += one.replace(/[\r\n]+/g, ' ');
         redraw();
-        continue;
+        return;
       }
       // A call standing takes the key: an answer, or Esc and Ctrl-C, which go on to stop the turn; nothing lands in the box.
       if (!asked && state.asks.length > 0 && !oneKey.escape && !(oneKey.ctrl && (one === 'c' || one === 'd'))) {
@@ -2059,14 +2491,17 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
         if (answer === 'why') {
           state.why = { ask: state.asks[0], text: '' };
           redraw();
+        } else if (answer === 'once' && (state.asks[0].memory || state.asks[0].retires) && state.asks[0].unseen > 0) {
+          // Never a yes to text that is not on the screen: the key says what it waits for, and answers nothing.
+          explainKeysOf(state.asks[0], 'unseen');
         } else if (answer) settle(state.asks[0], answer);
         else explainKeysOf(state.asks[0]);
-        continue;
+        return;
       }
       // A question from a job in the background: Esc refuses that one call, and stops nothing.
       if (oneKey.escape && state.asks.length > 0 && session.running().includes(state.asks[0].job)) {
         settle(state.asks[0], 'no');
-        continue;
+        return;
       }
       // The rows under the box — the chat itself, then its jobs: Down past the box's last line steps onto them, and Up back off
       // them; Enter opens the job stepped on, or on the chat's row comes back to the chat. Esc steps off, and then closes the
@@ -2077,15 +2512,15 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
         const to = oneKey.downArrow ? listed[Math.min(at + 1, listed.length - 1)] : oneKey.upArrow && at > 0 ? listed[at - 1] : null;
         if (oneKey.return) state.open = state.pick === MAIN ? null : state.pick;
         state.pick = to ?? null;
-        if (oneKey.downArrow || oneKey.upArrow || oneKey.return || oneKey.escape) continue;
-      } else if (oneKey.escape && state.open !== null && menuOf(state.ed, session.commands, files).length === 0) {
+        if (oneKey.downArrow || oneKey.upArrow || oneKey.return || oneKey.escape) return;
+      } else if (oneKey.escape && state.open !== null && menuOf(state.ed, commandsNow(), files).length === 0) {
         state.open = null;
-        continue;
+        return;
       }
       if (oneKey.escape || (oneKey.ctrl && one === 'c')) {
         // What is nearest goes first: Ctrl-C clears what is typed, Esc closes the menu, and only then is the turn stopped.
         // A menu of files is shut without a word of the message lost; a command half typed is all there is to lose.
-        const open = oneKey.escape ? menuOf(state.ed, session.commands, files) : [];
+        const open = oneKey.escape ? menuOf(state.ed, commandsNow(), files) : [];
         // What Ctrl-C clears is not lost: Up brings it back, and so does Ctrl-Y.
         if (oneKey.ctrl && state.ed.text) state.ed = editor([...state.ed.history, state.ed.text], state.ed.text);
         else if (open.length > 0) state.ed = open[0].file ? { ...state.ed, shut: state.ed.text } : editor(state.ed.history, state.ed.kill);
@@ -2093,36 +2528,39 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
           // Stopping the turn stops what was waiting on it too: it comes back to the box, to be sent again or not.
           takeBack([...state.queue]);
           session.interrupt();
-        } else if (oneKey.escape) continue;
-        else if (state.leaving) leave();
+        } else if (oneKey.escape) {
+          // Esc with nothing to close or stop is said, not swallowed: the key was heard, and this is how to leave.
+          notify('nothing to interrupt · ctrl-c twice leaves');
+          return;
+        } else if (state.leaving) leave();
         else {
           state.leaving = setTimeout(() => {
             state.leaving = null;
             redraw();
           }, LEAVE_WINDOW_MS);
         }
-        continue;
+        return;
       }
       if (oneKey.ctrl && one === 'd' && !state.ed.text) {
         leave();
-        continue;
+        return;
       }
       if (oneKey.ctrl && one === 'o') {
         openPager();
-        continue;
+        return;
       }
       // Ctrl-L: everything drawn again, for a screen something else wrote over.
       if (oneKey.ctrl && one === 'l') {
         refresh();
-        continue;
+        return;
       }
       if (oneKey.ctrl && one === 'z') {
         suspend();
-        continue;
+        return;
       }
       if (oneKey.ctrl && one === 'g') {
         openEditor();
-        continue;
+        return;
       }
       // Cmd-V pastes only text from a terminal; an image on the clipboard is fetched here.
       if (oneKey.ctrl && one === 'v') {
@@ -2133,37 +2571,60 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
             redraw();
           })
           .catch((cause) => notify(cause.message));
-        continue;
+        return;
       }
       // Up on an empty box takes back the last thing waiting, before the model reads it or the turn's end sends it.
       if (oneKey.upArrow && !state.ed.text && state.queue.length > 0) {
         takeBack([state.queue.at(-1)]);
-        continue;
+        return;
       }
-      const pressed = press(state.ed, one, oneKey, session.commands, files);
+      const led = ledByPaste();
+      const pressed = press(state.ed, one, oneKey, commandsNow(), files, boxColumns(state.columns, !plain));
+      // A line that is not the command its first letter says is not run and not sent: it stays in the box, with why.
+      // A command is run by an Enter of its own. One that arrived with the text — a macro, a paste the terminal did not
+      // mark, a line cut off by the size of a read — was not pressed after reading it: the text stays, and Enter again
+      // runs it. An Enter in the read that ended a paste sends nothing at all: it came with the paste, not after it.
+      if (pressed.submit !== undefined && !asked) {
+        const command = !led && /^[!/]/.test(withPastes(pressed.submit));
+        if (came.pasteRead || (command && !came.own)) {
+          notify(command ? NOT_RUN_AGAIN : NOT_SENT_AGAIN);
+          return;
+        }
+      }
+      const refused = pressed.submit !== undefined && !asked && !led ? notTaken(pressed.submit, state.ed) : null;
+      if (refused) {
+        notify(refused);
+        return;
+      }
+      // Something typed before a paste that led: the box begins with what was typed.
+      if (state.pasteLed && pressed.state.text.length > state.ed.text.length && state.ed.text.slice(0, state.ed.cursor).trim() === '') state.pasteLed = false;
       // Down that moved nothing — the last line of the text, nothing newer to recall — has left the box for the jobs under it.
       // The first step is onto the row that is not on the screen already: a job from the chat, the chat from a job's record.
       if (oneKey.downArrow && pressed.state === state.ed && listed.length > 0) state.pick = state.open === null ? listed[1] : MAIN;
       state.ed = pressed.state;
       if (pressed.submit !== undefined && asked) settle(asked, { text: pressed.submit });
-      else if (pressed.submit !== undefined) submit(pressed.submit);
+      else if (pressed.submit !== undefined) submit(pressed.submit, led);
     }
-    redraw();
-  });
+  }
   // A file dropped on the terminal arrives pasted as its path: an image's path becomes the image.
-  usePaste((text) => {
+  const onPaste = (text) => {
     // On the settings page a paste is a field's: a server's command or address, mostly.
     if (state.settings && state.asks.length === 0) {
-      state.settings.paste(cleanPaste(text).text);
+      const { text: clean, removed } = pasted(text);
+      state.settings.paste(clean, removed > 0 ? tookOut(removed) : null);
       redraw();
       return;
     }
     // Saying why a call is refused, a paste is part of the reason — on one line — and never lands in the box behind it.
     if (state.why && state.why.ask === state.asks[0]) {
-      state.why.text += cleanPaste(text).text.replace(/\s+/g, ' ');
+      const { text: clean, removed } = pasted(text);
+      state.why.text += clean.replace(/\s+/g, ' ');
+      if (removed > 0) notify(tookOut(removed));
       redraw();
       return;
     }
+    // A call waits on a key: a paste answers nothing, and is not left in the box behind the question to be sent later, unread.
+    if (state.asks.length > 0 && !state.asks[0].options) return explainKeysOf(state.asks[0]);
     let images;
     try {
       images = droppedImages(text);
@@ -2172,21 +2633,38 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     }
     if (images) for (const image of images) attach(image);
     else {
+      if (!state.ed.text) state.pasteLed = false;
+      const first = state.ed.text.slice(0, state.ed.cursor).trim() === '';
       // What nobody can see in a paste — a direction override, a hidden tag — never reaches the model unseen.
-      const { text: clean, removed } = cleanPaste(text);
-      if (removed > 0) notify(`${removed} hidden character${removed === 1 ? '' : 's'} taken out of the paste`);
-      const lines = clean.replace(/\r\n?/g, '\n').split('\n').length;
+      // — nor what a terminal would act on instead of showing: a colour, a title, a bell copied with a program's output.
+      const { text: whole, removed } = pasted(text);
+      if (removed > 0) notify(tookOut(removed));
+      // One line copied with its end is one line: the end is left out, so the box shows a line and not a line over an empty row.
+      const clean = whole.replace(/\n+$/, '').includes('\n') ? whole : whole.replace(/\n+$/, '');
+      const lines = clean.split('\n').length;
       if (lines > PASTE_LINES || clean.length > PASTE_CHARS) {
         // A long paste stands as a marker the box can hold; it goes whole with the message, and Backspace takes it out whole.
-        state.pastes.push(clean.replace(/\r\n?/g, '\n'));
+        state.pastes.push(clean);
         state.ed = paste(state.ed, `[Pasted text #${state.pastes.length} ${lines > 1 ? `+${lines} lines` : `${clean.length} chars`}] `);
       } else state.ed = paste(state.ed, clean);
+      // One line, shown whole, with nothing taken out of it, was read before Enter: it is what it would be typed. A marker,
+      // more than a line, or a line that lost what nobody saw is not all there for the eye, and is words.
+      // — and so is a line longer than the box shows. A paste that came to nothing but space leads nothing and hid nothing.
+      const wide = widest(state.ed.text);
+      const shown = boxShown({ text: wide, cursor: wide.length });
+      if (clean.trim() && removed > 0) state.boxLost = true;
+      const unread = lines > PASTE_LINES || clean.length > PASTE_CHARS || clean.includes('\n') || removed > 0 || shown.above > 0 || shown.below > 0;
+      if (clean.trim() && first && unread) state.pasteLed = true;
     }
     redraw();
-  });
+  };
+  usePaste(onPaste);
 
   if (state.closed) return h(Box, { flexDirection: 'column' }, h(Static, { key: state.epoch, items: state.items }, (item) => h(Item, { key: item.id, item, columns, s })));
-  const menu = menuOf(state.ed, session.commands, files);
+  const menu = menuOf(state.ed, commandsNow(), files);
+  // An @ that offers nothing says why, once git has answered: no files here at all, or none by that name — not a key that did nothing.
+  const naming = menu.length === 0 && state.files.listed && state.files.cwd === state.where.cwd && state.ed.shut !== state.ed.text && state.ed.at === state.ed.history.length ? MENTION.exec(state.ed.text.slice(0, state.ed.cursor)) : null;
+  const unnamed = !naming || (naming.index + naming[1].length === 0 && state.jobs.size > 0) ? undefined : state.files.list.length === 0 ? 'no files to name: git lists none' : `no file matches @${naming[2]}`;
   const tail = state.reply?.tail ?? '';
   // The jobs the turn waits on: the ones whose call is still out. A job in the background holds nothing up.
   const atWork = [...state.jobs].filter(([, job]) => state.running.has(job.parent)).map(([id]) => `j${id}`);
@@ -2228,7 +2706,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     h(Box, { flexDirection: 'column' }, ...steps.map((step) => h(Tool, step))),
     // The silence that is said is the model's: while a command, a job or a question is in hand, the wait is not on it.
     state.working ? h(Working, { afterBlank: blankBefore && reads.length === 0 && !tail && steps.length === 0, messages, first: state.working, tokens: state.tokens, thought: state.showThinking ? state.thought : '', quietAfterMs, motion, retry: state.retry, plan: state.plan, heard: state.talking && state.running.size === 0 && state.jobs.size === 0 && state.asks.length === 0 ? state.heard : 0, waiting: state.asks.length > 0 }) : null,
-    state.asks.length > 0 ? (state.asks[0].options ? h(Question, { ask: state.asks[0], columns }) : h(Ask, { ask: state.asks[0], aside: session.running().includes(state.asks[0].job), waiting: state.asks.length, why: state.why?.ask === state.asks[0] ? state.why.text : null, explain: state.explain?.ask === state.asks[0], columns, cwd: state.where.cwd, rows: asked })) : null,
+    state.asks.length > 0 ? (state.asks[0].options ? h(Question, { ask: state.asks[0], columns }) : h(Ask, { ask: state.asks[0], aside: session.running().includes(state.asks[0].job), waiting: state.asks.length, why: state.why?.ask === state.asks[0] ? state.why.text : null, explain: state.explain?.ask === state.asks[0] ? state.explain.what : false, columns, cwd: state.where.cwd, rows: asked, onUnseen: (text) => setImmediate(() => record({ kind: 'note', text: text.split('\n').flatMap((line) => fold(line, Math.max(10, columns - 6))).join('\n') })) })) : null,
     // The record of the job that is open, under everything the turn is doing: its end, as it grows.
     state.open !== null ? h(JobOpen, { id: state.open, job: state.jobs.get(state.open), rows }) : null,
     // The logo and what to try are the empty room's: once something has been said, the room is the conversation's.
@@ -2242,11 +2720,11 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
           // A message for the model is read with its next request — which, while it waits on a delegated job, is when that job reports.
           ...state.queue.map(({ line, steer }, i) => h(Text, { key: i, dimColor: true, wrap: 'truncate' }, `  ${steer ? reading : 'queued'}: ${line.split('\n')[0]}${line.includes('\n') ? ' …' : ''}`)),
           // While a call waits on the user's word every key is the answer's: no box stands there to type into.
-          state.asks.length > 0 && !state.asks[0].options ? null : h(Input, { state: state.ed, width: columns, rows, placeholder: said ? '' : 'Ask anything' }),
+          state.asks.length > 0 && !state.asks[0].options ? null : h(Input, { state: state.ed, width: columns, room: boxRoom(), placeholder: said ? '' : 'Ask anything' }),
           // The jobs at work in the background, under the box, and the chat over them: they go on whether or not there is a turn.
           ...rowsUnderBox().map((id) => (id === MAIN ? h(MainAtWork, { key: MAIN, working: Boolean(state.working), picked: state.pick === MAIN, shown: state.open === null }) : h(JobAtWork, { key: `j${id}`, id, job: state.jobs.get(id), alone: true, picked: id === state.pick, open: id === state.open }))),
           // While a call waits on the user's word there is no box, and so nothing of the box's under it: the status row alone.
-          menu.length > 0 && !approving ? h(Menu, { menu, pick: state.ed.pick, columns }) : state.ed.search && !approving ? h(Search, { search: state.ed.search }) : state.keys && !approving ? h(Keys, { columns }) : h(Status, { session, leaving: Boolean(state.leaving), notice: state.notice?.text, jobs: [...state.jobs.keys()], aside: session.running(), pick: state.pick, open: state.open, where: state.where, spent: state.spent, overBudget: state.overBudget, waiting: state.queue.length > 0, columns }),
+          menu.length > 0 && !approving ? h(Menu, { menu, pick: bare(state.ed) ? -1 : state.ed.pick, columns, rows }) : state.ed.search && !approving ? h(Search, { search: state.ed.search, columns }) : state.keys && !approving ? h(Keys, { columns, rows }) : h(Status, { session, leaving: Boolean(state.leaving), notice: state.notice?.text ?? unnamed, jobs: [...state.jobs.keys()], aside: session.running(), pick: state.pick, open: state.open, where: state.where, spent: state.spent, overBudget: state.overBudget, waiting: state.queue.length > 0, columns }),
         ),
   );
 }
@@ -2298,6 +2776,7 @@ export function runUi({ session, events, resume = null, stdin = process.stdin, s
   if (typeof stdin.read === 'function') {
     const read = stdin.read.bind(stdin);
     let kitty = false;
+    let pasting = false;
     let held = '';
     let ready = null;
     let timer = null;
@@ -2325,6 +2804,24 @@ export function runUi({ session, events, resume = null, stdin = process.stdin, s
         front.now = report[2] === 'I';
         return '';
       });
+      // A paste is what stands between its first mark and the last end mark of the read: a mark inside it is the paste's
+      // own text trying to end it early, and is taken out — what followed it would have been read as keys, Enter and all.
+      const marked = pasting || text.includes(PASTE_START) || text.includes(PASTE_END);
+      if (marked) {
+        const from = pasting ? 0 : text.indexOf(PASTE_START);
+        const last = text.lastIndexOf(PASTE_END);
+        const unmarked = (part) => part.replaceAll(PASTE_START, '').replaceAll(PASTE_END, '');
+        if (from === -1) text = unmarked(text);
+        else if (last > from || (pasting && last !== -1)) {
+          text = `${text.slice(0, from)}${pasting ? '' : PASTE_START}${unmarked(text.slice(pasting ? 0 : from + PASTE_START.length, last))}${PASTE_END}${unmarked(text.slice(last + PASTE_END.length))}`;
+          pasting = false;
+        } else {
+          text = `${text.slice(0, from)}${pasting ? '' : PASTE_START}${unmarked(text.slice(pasting ? 0 : from + PASTE_START.length))}`;
+          pasting = true;
+        }
+      }
+      // What the screen needs to know of the read its keys came in: whether it was an Enter by itself, and whether a paste was in it.
+      Object.assign(front, { read: true, ownEnter: OWN_ENTER.test(text), pasteRead: marked });
       const tail = /\x1b\[?$/.exec(text);
       if (tail && (kitty || tail[0] !== '\x1b')) {
         // Held for its rest; given on as it came if none comes.
@@ -2347,7 +2844,23 @@ export function runUi({ session, events, resume = null, stdin = process.stdin, s
   // 200 bytes; on a slow or remote terminal the whole frame drawn again on every key is what flickers. Each line is
   // erased before it is written, not after (eraseFirst), and a line stepped over steps down even at the foot (nextLineScrolls).
   const write = stdout.write.bind(stdout);
-  stdout.write = (chunk, ...rest) => write(nextLineScrolls(eraseFirst(chunk)), ...rest);
+  // A terminal that went away — its window closed — fails every write after it (EIO, EPIPE), the last of them Ink's own
+  // as it lets go of the screen: with nobody left to draw for, that is no crash. Let go here, both ways it comes: thrown by
+  // the write, or said by the stream. Anything else is thrown as it always was.
+  const terminalGone = (cause) => cause?.code === 'EIO' || cause?.code === 'EPIPE';
+  stdout.on('error', (cause) => {
+    if (!terminalGone(cause)) throw cause;
+  });
+  stdout.write = (chunk, ...rest) => {
+    try {
+      return write(nextLineScrolls(eraseFirst(chunk)), ...rest);
+    } catch (cause) {
+      if (!terminalGone(cause)) throw cause;
+      // Whoever waits on the write — Ink, to say it has exited — is told it is over.
+      rest.find((arg) => typeof arg === 'function')?.();
+      return false;
+    }
+  };
   // At a terminal the screen is interactive, whatever the environment says: Ink reads a CI variable as a cue to draw only
   // the last frame, and a shell that exports one (a CI runner, some setups) would get a chat that never shows its work.
   return render(h(Marks.Provider, { value: glyphs(plain) }, app), { stdin, stdout, debug, exitOnCtrlC: false, kittyKeyboard: { mode: 'auto' }, incrementalRendering: true, interactive: Boolean(stdout.isTTY) });

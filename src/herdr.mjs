@@ -37,7 +37,11 @@ export function openWatchTab(herdr, { job, project, env = process.env, onFail = 
   const workspace = env.HERDR_WORKSPACE_ID ? ['--workspace', env.HERDR_WORKSPACE_ID] : [];
   const made = herdr(['tab', 'create', ...workspace, '--cwd', project.path, '--label', `${agentLabel(job)} · ${job.title}`, '--no-focus']);
   const tab = parse(made);
-  if (tab.error) throw new Error(tab.error);
+  if (tab.error) {
+    // A tab Herdr made but answered for without its pane is still a tab: closed here, or nothing ever would.
+    if (tab.tab) closeTab(herdr, tab.tab);
+    throw new Error(tab.error);
+  }
   // Marked as the tab's own, so the watcher may close it behind the run; the home goes with the command,
   // or a chat on another home would be watched from the default one.
   // The launcher setup made, where there is one; else this very sumo, node and entry by their full paths — a clone not set up yet still has a watcher.
@@ -49,8 +53,26 @@ export function openWatchTab(herdr, { job, project, env = process.env, onFail = 
   return tab;
 }
 
-/** Closes a tab sumo opened; one already gone is no matter. */
-export const closeTab = (herdr, tab) => herdr(['tab', 'close', tab]);
+/** How many times a close is asked of a Herdr that does not answer — busy with other tabs, or past the time one command is given. */
+const CLOSE_TRIES = 3;
+
+/**
+ * Closes a tab sumo opened; one already gone is no matter. Herdr's answer is read: a close it did not take — no answer in
+ * time, an error that is not "no such tab" — is asked again, since nothing else will close the tab once the job is over.
+ * True once it is closed or gone.
+ */
+export function closeTab(herdr, tab) {
+  for (let attempt = 0; attempt < CLOSE_TRIES; attempt++) {
+    const run = herdr(['tab', 'close', tab]);
+    if (!run?.error && run?.status === 0) return true;
+    try {
+      if (/not_found/.test(JSON.parse(run.stderr || run.stdout).error?.code ?? '')) return true;
+    } catch {
+      // Not an answer: asked again.
+    }
+  }
+  return false;
+}
 
 const POLL_MS = 250;
 /**
@@ -140,7 +162,7 @@ function parse(run) {
     if (answer.error) return { error: answer.error.message ?? answer.error.code ?? 'Herdr refused' };
     const pane = answer.result?.root_pane?.pane_id;
     const tab = answer.result?.tab?.tab_id ?? answer.result?.root_pane?.tab_id;
-    return pane && tab ? { pane, tab } : { error: 'Herdr answered without a pane and tab id' };
+    return pane && tab ? { pane, tab } : { error: 'Herdr answered without a pane and tab id', tab: tab ?? null };
   } catch {
     return { error: `Herdr did not answer in JSON: ${String(run.stderr || run.stdout).trim().slice(0, 200)}` };
   }

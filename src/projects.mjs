@@ -15,8 +15,12 @@ import { STOPWORDS } from './text.mjs';
  */
 const ORDINARY = new Set(
   `api app apps web site docs doc test tests main server client core lib src demo tmp temp blog backend frontend
-   service services tools utils common shared data config scripts infra mobile desktop admin dashboard scratch`.split(/\s+/),
+   service services tools utils common shared data config scripts infra mobile desktop admin dashboard scratch
+   job jobs resume memory memories session sessions search chat model models project projects task tasks hook hooks
+   agent agents workflow workflows status setup plan review`.split(/\s+/),
 );
+/** Whether a name is too ordinary a word to mean a project in a sentence — sumo's own nouns among them: "resume the jobs" names none. */
+export const ordinary = (name) => ORDINARY.has(name);
 const MIN_DETECT_LENGTH = 3;
 
 const slugify = (name) => name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -73,6 +77,8 @@ export function addAlias(db, slug, rawAlias) {
   const alias = slugify(rawAlias);
   if (!alias) throw new UsageError(`"${rawAlias}" is not a usable alias`);
   if (tooCommon(alias)) throw new UsageError(`"${alias}" is too short or too common a word to name a project: every sentence with it would mean the project`);
+  // An alias is only ever for sentences: one never read from them names nothing.
+  if (ordinary(alias)) throw new UsageError(`"${alias}" is too ordinary a word to name a project: it is never read from a sentence — pick a name only this project has`);
   const takenBySlug = db.prepare('SELECT slug FROM projects WHERE slug = ?').get(alias);
   const takenByAlias = db.prepare('SELECT slug FROM project_aliases WHERE alias = ?').get(alias);
   const owner = takenBySlug?.slug ?? takenByAlias?.slug;
@@ -214,7 +220,9 @@ export function touch(db, slug, now = new Date().toISOString()) {
 /**
  * Which registered projects a sentence is talking about. Whole-word matches on
  * a project's name or aliases only — deterministic, so the prompt hook can call
- * it on every message for free.
+ * it on every message for free. Those named by their own name come first, then
+ * those named only by an alias. An ordinary word names none, alias or name: an
+ * alias saved before the word was listed stays in the table and stops matching.
  */
 export function detect(db, text) {
   const names = [
@@ -228,6 +236,7 @@ export function detect(db, text) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (new RegExp(`(?<![\\w-])${escaped}(?![\\w-])`).test(lower)) found.add(slug);
   }
+  // The names are read slugs first, so a project named by its own name is found before one only an alias names.
   return [...found];
 }
 

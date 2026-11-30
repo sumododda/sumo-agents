@@ -192,10 +192,11 @@ test('names cannot collide, and unknown directories are refused', () => {
   const s = sandbox();
   const one = fixtureRepo(s, 'one');
   const two = fixtureRepo(s, 'two');
-  s.sumo(['project', 'add', one, '--alias', 'shared']);
+  s.sumo(['project', 'add', one, '--alias', 'onyx']);
 
   assert.match(s.sumo(['project', 'add', two, '--slug', 'one']).err, /the name "one" is taken/);
-  assert.match(s.sumo(['project', 'add', two, '--alias', 'shared']).err, /"shared" already means the project one/);
+  assert.match(s.sumo(['project', 'add', two, '--alias', 'onyx']).err, /"onyx" already means the project one/);
+  assert.match(s.sumo(['project', 'add', two, '--alias', 'shared']).err, /"shared" is too ordinary a word to name a project: it is never read from a sentence/);
   assert.equal(s.sumo(['project', 'list']).out.trim().split('\n').length, 1, 'a failed add must leave nothing behind');
 
   const missing = s.sumo(['project', 'add', join(s.root, 'nope')]);

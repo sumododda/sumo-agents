@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { redact } from './redact.mjs';
-import { cjkTerms, clip, containing, ftsAllQuery, ftsQuery, overlap, sharedStems, stem, termsHeld, words } from './text.mjs';
+import { asTyped, cjkTerms, clip, containing, ftsAllQuery, ftsPrefixQuery, ftsQuery, ftsWord, overlap, stem, words } from './text.mjs';
 import { matchWithin } from './workflows.mjs';
 
 /** How much of a search that found nothing is kept as the record of it. */
@@ -68,12 +68,16 @@ function checkGate(raw) {
   return pattern;
 }
 
-export function setGate(db, id, raw) {
+export function setGate(db, id, raw, { actor, now = new Date().toISOString() } = {}) {
   const row = get(db, id);
   if (row.type !== 'procedure') throw new Refusal(`m${id} is not a workflow — only a workflow can gate a command`);
   const gate = raw === null ? null : checkGate(raw);
-  db.prepare('UPDATE memories SET gate = ? WHERE id = ?').run(gate, id);
-  return get(db, id);
+  return tx(db, () => {
+    db.prepare('UPDATE memories SET gate = ? WHERE id = ?').run(gate, id);
+    // Who changed what a workflow holds back, and when — never the pattern itself: its history says "set" or "off".
+    noteEvent(db, id, 'gate', { actor, reason: gate === null ? 'off' : 'set', now });
+    return get(db, id);
+  });
 }
 
 export function parseId(raw) {
@@ -146,6 +150,11 @@ function noteEvent(db, id, op, { actor = 'sumo', runId = null, reason = null, no
   db.prepare('INSERT INTO memory_events (ts, memory_id, op, actor, run_id, reason) VALUES (?, ?, ?, ?, ?, ?)').run(now, id, op, actor ?? 'sumo', runId ?? null, reason ?? null);
 }
 
+/** In a held memory's history: the conversation it was saved in (`reason` is its id), so a yes typed in another one is no yes to it. */
+const HELD_IN = 'held-in';
+/** In a held memory's history: the memory it replaces once the user says yes (`reason` is that memory, as `m12`). */
+const WAITS_TO_REPLACE = 'replaces-on-yes';
+
 /**
  * Stores one memory. Returns it with any active memories that look like the
  * same statement, so the caller can supersede instead of piling up duplicates.
@@ -210,10 +219,15 @@ export function add(db, input) {
       );
     const id = Number(lastInsertRowid);
     noteEvent(db, id, 'added', { actor: writer, runId, now });
+    // A memory that waits for the user replaces nothing yet: what it would replace is written in its history, and
+    // made so when they say yes (`confirm`). A guess from the model's shell once retired the user's own rule the
+    // moment it was saved, and their no did not bring the rule back.
+    if (heldFor && input.heldIn) noteEvent(db, id, HELD_IN, { actor: writer, reason: String(input.heldIn), now });
+    if (replaced && heldFor) noteEvent(db, id, WAITS_TO_REPLACE, { actor: writer, runId, reason: `m${replaced.id}`, now });
     // An edit is the user keeping the memory in other words: its history says so, and it is never counted as thrown out.
-    if (replaced) markSuperseded(db, replaced.id, id, now, { actor: writer, runId, op: input.edit ? 'edited' : 'superseded' });
+    else if (replaced) markSuperseded(db, replaced.id, id, now, { actor: writer, runId, op: input.edit ? 'edited' : 'superseded' });
 
-    return { memory: get(db, id), similar, redacted };
+    return { memory: get(db, id), similar, redacted, waitsToReplace: replaced && heldFor ? replaced.id : null };
   });
 }
 
@@ -328,17 +342,43 @@ function withCjk(db, terms, found, filters, params) {
 }
 
 /**
- * The memories under `filters` that hold every word of the search (`every`), or any of them. Every word: the index
- * answers for the words it keeps apart, and a Chinese, Japanese or Korean word must be in the text itself.
+ * How many of a search's distinct words each of `rows` holds, as the index holds them: a Map from a row's id. The
+ * index is asked, word by word — it stems as it was built ("policies" is "policy" to it), and a count made here with
+ * another stemmer called a line that held both words a loose match, and kept the search as a miss. A Chinese, Japanese
+ * or Korean word is looked for in the text itself (`textOf(row)`), as it is searched. `prefix`: a word counts where
+ * any word starts with it, as a search by prefixes found the rows.
  */
-function matching(db, query, every, filters, params) {
+export function wordsHeld(db, fts, query, rows, textOf, { prefix = false } = {}) {
+  const held = new Map(rows.map((row) => [row.id, 0]));
+  const cjk = new Set(cjkTerms(query));
+  for (const word of new Set(words(query))) {
+    if (cjk.has(word)) {
+      for (const row of rows) if (textOf(row).toLowerCase().includes(word)) held.set(row.id, held.get(row.id) + 1);
+      continue;
+    }
+    // One question a word, the rows picked out of its answer here: asked per 500 rows with their ids listed, a closing
+    // question of twenty words took 89 statements and a quarter of a second at 2,000 memories, at every turn's end.
+    for (const { id } of db.prepare(`SELECT rowid AS id FROM ${fts} WHERE ${fts} MATCH ?`).iterate(ftsWord(word, prefix))) {
+      if (held.has(id)) held.set(id, held.get(id) + 1);
+    }
+  }
+  return held;
+}
+
+/**
+ * The memories under `filters` that hold every word of the search (`how` is 'all'), any of them ('any'), or any word
+ * starting with one of them ('prefix'). Every word: the index answers for the words it keeps apart, and a Chinese,
+ * Japanese or Korean word must be in the text itself.
+ */
+function matching(db, query, how, filters, params) {
   const cjk = cjkTerms(query);
   const also = filters.map((w) => ` AND ${w}`).join('');
   const indexed = (match, extra = '', extraParams = []) =>
     db
       .prepare(`SELECT m.*, ${RANKED} AS rank FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?${extra}${also}`)
       .all(match, ...extraParams, ...params);
-  if (!every) return withCjk(db, cjk, indexed(ftsQuery(query)), filters, params);
+  if (how === 'prefix') return ftsPrefixQuery(query) ? indexed(ftsPrefixQuery(query)) : [];
+  if (how === 'any') return withCjk(db, cjk, indexed(ftsQuery(query)), filters, params);
   const holds = cjk.map(() => ` AND (${SEARCHED.map((f) => `m.${f} LIKE ? ESCAPE '\\'`).join(' OR ')})`).join('');
   const patterns = cjk.flatMap((t) => SEARCHED.map(() => containing(t)));
   const match = ftsAllQuery(query);
@@ -362,9 +402,11 @@ export function recordMiss(db, query, scope, now) {
  * last changed — replaced, let go — at or after it; before, what was said before it.
  *
  * All the words first: only when no memory in scope holds every one of them is it tried with any of them
- * (`fellBack`). `terms: 'all' | 'any'` asks for one of the two alone. `best` is the most of the search's words one of
- * the results holds; a search of several words that fell back and whose best holds fewer than two is `loose`: something
- * is shown, and it is still kept as a miss — one word in common is an accident, not an answer.
+ * (`fellBack`). `terms: 'all' | 'any'` asks for one of the two alone, and `'prefix'` for the words taken as the start
+ * of longer ones. `best` is the most of the search's words one of the results holds, as the index holds them
+ * (`wordsHeld`); a search of several words that fell back and whose best holds fewer than two is `loose`: something
+ * is shown, and it is still kept as a miss — one word in common is an accident, not an answer — and what it shows
+ * is not counted as used. Among any-word matches, a memory holding more of the words comes before one holding fewer.
  */
 export function search(db, query, opts = {}) {
   if (!ftsQuery(query)) throw new UsageError('nothing to search for');
@@ -397,35 +439,42 @@ export function search(db, query, opts = {}) {
   const inScope = (row) => opts.everywhere || row.scope === 'global' || row.scope === projectScope;
   // Any-word matches are on any one of them. Fine for words a caller picked; a caller searching with
   // words nobody picked — a sentence lifted from a reply — sets a floor on how many must be shared.
-  const close = (row) => !opts.minShared || sharedStems(query, `${row.title ?? ''} ${row.cue ?? ''} ${row.body} ${row.keys ?? ''}`) >= opts.minShared;
+  // The floor is counted as the index holds the words: by another stemmer, a memory of "policies" was not close to a question about a "policy".
   const several = new Set(words(query)).size > 1;
   let rows = [];
   let candidates = [];
+  let held = new Map();
   let fellBack = false;
-  for (const every of opts.terms === 'any' ? [false] : opts.terms === 'all' || !several ? [true] : [true, false]) {
-    rows = matching(db, query, every, where, params);
-    candidates = rows.filter((row) => inScope(row) && close(row));
-    fellBack = !every && opts.terms !== 'any';
+  for (const how of opts.terms ? [opts.terms] : several ? ['all', 'any'] : ['all']) {
+    rows = matching(db, query, how, where, params);
+    candidates = rows.filter(inScope);
+    // Every word held needs no count; any word does, to tell an answer from an accident.
+    held = how === 'all' ? new Map() : wordsHeld(db, 'memories_fts', query, candidates, searchedText, { prefix: how === 'prefix' });
+    if (opts.minShared) candidates = candidates.filter((row) => (how === 'all' ? new Set(words(query)).size : held.get(row.id)) >= opts.minShared);
+    fellBack = how !== 'all' && !opts.terms;
     if (candidates.length > 0) break;
   }
+  const all = new Set(words(query)).size;
+  const holds = (row) => held.get(row.id) ?? all;
   // Not Math.min(...ranks): spread into arguments, a broad query's rows overflow the call stack.
   const bestRank = candidates.reduce((best, row) => Math.min(best, row.rank), Infinity);
   const results = candidates
     .map((row) => ({ ...row, score: score(row, { projectScope, now, bestRank }) }))
-    .sort((a, b) => b.score - a.score || b.id - a.id)
+    .sort((a, b) => holds(b) - holds(a) || b.score - a.score || b.id - a.id)
     .slice(0, limit);
 
   const elsewhere = {};
   for (const row of rows) if (!inScope(row)) elsewhere[row.scope] = (elsewhere[row.scope] ?? 0) + 1;
   // Matches past the limit, counted, so a list cut short says so.
   const more = candidates.length - results.length;
-  const best = results.reduce((most, row) => Math.max(most, termsHeld(query, searchedText(row))), 0);
+  const best = results.reduce((most, row) => Math.max(most, holds(row)), 0);
   const loose = fellBack && results.length > 0 && best < LOOSE_BELOW;
   const found = { results, elsewhere, more, fellBack, best, loose };
 
   if (opts.record === false) return found;
-  // Shown to someone who asked: used. What was matched and left out for scope or room was not.
-  markHits(db, results.map((r) => r.id), now);
+  // Shown to someone who asked: used. What was matched and left out for scope or room was not — nor what a loose
+  // match shows: one word in common is no use of a memory, and counted as one it kept a trap nobody needed from ever expiring.
+  if (!loose) markHits(db, results.map((r) => r.id), now);
   // The record of what memory could not answer: the evidence for whether
   // keyword search is enough or embeddings are ever worth adding.
   if (results.length === 0 || loose) recordMiss(db, query, opts.everywhere ? 'everywhere' : (projectScope ?? 'global'), now);
@@ -616,17 +665,125 @@ export function forget(db, id, { purge = false, now = new Date().toISOString(), 
  * The user said yes to a memory held for them: from here on it carries the weight of something they stated, and it is
  * theirs — primary (`derived_by` cleared), never rebuilt with what an extractor drew.
  */
-export function confirm(db, id, { byUser = true, now = new Date().toISOString() } = {}) {
+export function confirm(db, id, { byUser = true, now = new Date().toISOString(), sourceSession = null, sourceTurn = null, replace = () => true, yes = null } = {}) {
   const row = get(db, id);
   if (row.state !== 'unconfirmed') throw new Refusal(`m${id} is ${row.state} — only an unconfirmed memory can be confirmed`);
   // Held because what it says came from a page or an MCP server the model read: the model may not vouch for it.
   if (row.held_for === 'outside' && !byUser) throw new Refusal(`m${id} came from a conversation that read the web or an MCP server: only the user confirms it — on the memory page (/memory), or with sumo confirm in their own terminal`);
   return tx(db, () => {
     db.prepare(`UPDATE memories SET state = 'active', provenance = 'stated', derived_by = NULL WHERE id = ?`).run(id);
-    noteEvent(db, id, 'confirmed', { actor: byUser ? 'user' : 'model-shell', now });
+    // `yes`: the turn that was the user's yes, when the model's shell confirms on one — written here, so it answers nothing else.
+    noteEvent(db, id, 'confirmed', { actor: byUser ? 'user' : 'model-shell', reason: yes === null ? null : `t${yes}`, now });
+    // Confirmed because the user said it in a turn: kept with that turn, as a memory saved from one is.
+    if (sourceTurn !== null && sourceTurn !== undefined) db.prepare('UPDATE memories SET source_session = ?, source_turn = ? WHERE id = ?').run(sourceSession ?? null, sourceTurn, id);
+    // What it was saved to replace is replaced now — if that still stands: let go since, there is nothing to replace.
+    // `replace(old)` may say no: from the model's shell a memory of the user's own is not replaced on the model's word (`unreplaced`).
+    const old = waitsToReplace(db, id);
+    const done = old !== null && replace(old);
+    if (done) markSuperseded(db, old.id, id, now, { actor: byUser ? 'user' : 'model-shell' });
+    return { ...get(db, id), replaced: done ? old.id : null, unreplaced: old !== null && !done ? old.id : null };
+  });
+}
+
+/** Pins a memory, or lets it go again: pinned comes first where room is short — a project's card, the block a session starts with. Its history says who did it. */
+export function setPinned(db, id, pinned, { actor, now = new Date().toISOString() } = {}) {
+  const row = requireActive(db, id, pinned ? 'pinned' : 'unpinned');
+  // As it already is: nothing changes, and its history gains no line.
+  if (Boolean(row.pinned) === Boolean(pinned)) return row;
+  return tx(db, () => {
+    db.prepare('UPDATE memories SET pinned = ? WHERE id = ?').run(pinned ? 1 : 0, id);
+    noteEvent(db, id, pinned ? 'pinned' : 'unpinned', { actor, now });
     return get(db, id);
   });
 }
+
+/**
+ * The active memory of this kind and reach that already says `body`, the full stop it ends on aside, or null: the
+ * same sentence added again is the one there, not a second line of every block. Case stays — it can be a name's.
+ */
+export function sameStatement(db, { type, body, project, which = 'active' }) {
+  // Compared as a save is held against the user's message (`asTyped`): a copy in another case is the same copy.
+  const mine = asTyped(storedBody(type, body).text);
+  if (!mine) return null;
+  // 'held': the copy the model's shell saved unsaid, still waiting for the user — saved again, it was asked about
+  // again. 'rejected': the newest one the user said no to.
+  const where = { active: `state = 'active'`, held: `state = 'unconfirmed' AND held_for = 'shell'`, rejected: `state = 'rejected'` }[which];
+  const rows = db.prepare(`SELECT * FROM memories WHERE ${where} AND type = ? AND scope = ? ORDER BY id`).all(type, scopeFor(db, project)).filter((m) => asTyped(m.body) === mine);
+  return (which === 'rejected' ? rows.at(-1) : rows[0]) ?? null;
+}
+
+/**
+ * The memory saying `body` that the user let go — forgot or rejected — at or after `since` (an ISO time), or null:
+ * a message of theirs from before they let it go is no licence to save it again. In any kind and reach.
+ */
+export function letGoSince(db, body, since) {
+  const mine = asTyped(storedBody('fact', body).text);
+  return (
+    db
+      .prepare(
+        `SELECT m.* FROM memories m WHERE m.state IN ('invalid', 'rejected') AND m.type != 'procedure'
+           AND EXISTS (SELECT 1 FROM memory_events e WHERE e.memory_id = m.id AND e.op IN ('forgotten', 'rejected') AND e.actor IN ('user', 'model-shell', 'unknown') AND e.ts >= ?)
+         ORDER BY m.id DESC`,
+      )
+      .all(since)
+      .find((m) => asTyped(m.body) === mine) ?? null
+  );
+}
+
+/** A held memory given something to replace once the user says yes: written in its history, as `add` writes it. The memory named must still stand. */
+export function replaceOnYes(db, id, oldId, { actor, now = new Date().toISOString() } = {}) {
+  if (get(db, id).state !== 'unconfirmed') throw new Refusal(`m${id} does not wait for the user`);
+  requireActive(db, oldId, 'superseded');
+  noteEvent(db, id, WAITS_TO_REPLACE, { actor, reason: `m${oldId}`, now });
+}
+
+/**
+ * Whether a memory is the user's own writing and in force: stated, primary (no extractor drew it), active. Retiring
+ * one — forgetting it, putting another in its place — is theirs to say, never the model's shell's to do unasked.
+ */
+export const usersOwn = (row) => row?.state === 'active' && row.provenance === 'stated' && row.derived_by === null;
+
+/** What a held memory waits to replace once the user says yes: that memory, if it still stands, else null. */
+export function waitsToReplace(db, id) {
+  const waited = db.prepare('SELECT reason FROM memory_events WHERE memory_id = ? AND op = ? ORDER BY id DESC LIMIT 1').get(id, WAITS_TO_REPLACE);
+  const old = waited ? db.prepare(`SELECT * FROM memories WHERE id = ? AND state = 'active'`).get(Number(/^m(\d+)$/.exec(waited.reason ?? '')?.[1] ?? NaN)) : null;
+  return old && old.id !== id ? old : null;
+}
+
+/** In a memory's history: the model's shell asked to retire it or change its gate (`reason` is the command, as the user would run it), and that request used. */
+const RETIRE_ASKED = 'retire-asked';
+const RETIRE_APPROVED = 'retire-approved';
+/** How long a request waits for the user's answer: as long as the block asks about anything. */
+const REQUEST_DAYS = 14;
+
+/** Writes down that the model's shell asked for `command` on a memory of the user's own — once while it waits. */
+export function askRetire(db, id, command, { now = new Date().toISOString() } = {}) {
+  if (!retireAsked(db, id, command, now)) noteEvent(db, id, RETIRE_ASKED, { actor: 'model-shell', reason: command, now });
+}
+/** The request for `command` on this memory that still waits — asked within REQUEST_DAYS, not used since — as `{ ts }`, or null. */
+export function retireAsked(db, id, command, now = new Date().toISOString()) {
+  const since = new Date(Date.parse(now) - REQUEST_DAYS * DAY_MS).toISOString();
+  const asked = db.prepare('SELECT id, ts FROM memory_events WHERE memory_id = ? AND op = ? AND reason = ? AND ts >= ? ORDER BY id DESC LIMIT 1').get(id, RETIRE_ASKED, command, since);
+  if (!asked) return null;
+  return db.prepare('SELECT 1 FROM memory_events WHERE memory_id = ? AND op = ? AND id > ?').get(id, RETIRE_APPROVED, asked.id) ? null : { ts: asked.ts };
+}
+/** Every request that still waits, on a memory still in force: `{ id, command, memory }`, oldest first. */
+export function retiresAsked(db, now = new Date().toISOString()) {
+  const since = new Date(Date.parse(now) - REQUEST_DAYS * DAY_MS).toISOString();
+  const rows = db.prepare(`SELECT DISTINCT e.memory_id AS id, e.reason AS command FROM memory_events e JOIN memories m ON m.id = e.memory_id AND m.state = 'active' WHERE e.op = ? AND e.ts >= ? ORDER BY e.id`).all(RETIRE_ASKED, since);
+  return rows.filter((r) => retireAsked(db, r.id, r.command, now)).map((r) => ({ ...r, memory: get(db, r.id) }));
+}
+/**
+ * The user's message that answered: written on what it answered, as `t12`, so one yes answers one question.
+ * `yesTo(db, turnId)` is the memory a turn was already the yes to, or null.
+ */
+export function noteYes(db, id, turnId, { op = RETIRE_APPROVED, now = new Date().toISOString() } = {}) {
+  noteEvent(db, id, op, { actor: 'model-shell', reason: `t${turnId}`, now });
+}
+export const yesTo = (db, turnId) => db.prepare(`SELECT memory_id AS id FROM memory_events WHERE reason = ? AND op IN ('confirmed', ?) ORDER BY id LIMIT 1`).get(`t${turnId}`, RETIRE_APPROVED)?.id ?? null;
+
+/** The conversation a held memory was saved in, when that was written down (`heldIn` of `add`), or null. */
+export const heldIn = (db, id) => db.prepare('SELECT reason FROM memory_events WHERE memory_id = ? AND op = ? ORDER BY id DESC LIMIT 1').get(id, HELD_IN)?.reason ?? null;
 
 export function reject(db, id, now = new Date().toISOString(), { actor } = {}) {
   const row = get(db, id);

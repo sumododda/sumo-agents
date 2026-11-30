@@ -56,7 +56,7 @@ const readJson = (root, name) => {
 
 export function gitRemote(root) {
   try {
-    return execFileSync('git', ['-C', root, ...ownGit(['remote', 'get-url', 'origin'])], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    return execFileSync('git', ['-C', root, ...ownGit(['remote', 'get-url', 'origin'], root)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
   } catch {
     return null;
   }
@@ -130,13 +130,64 @@ function projectCommands(root, pkg = readJson(root, 'package.json')) {
       }
     }
   }
-  if (found.length === 0) {
-    if (existsSync(join(root, 'go.mod'))) found.push({ name: 'test', command: 'go test ./...' });
-    // Every test target run, not stopped at the first that fails: what a red one stops is never run, before the work or after it.
-    if (existsSync(join(root, 'Cargo.toml'))) found.push({ name: 'test', command: 'cargo test --no-fail-fast' });
-    if (/\bpytest\b/.test(read(root, 'pyproject.toml') ?? '')) found.push({ name: 'test', command: 'pytest' });
+  // A project whose files declare no test of their own is run by its toolchain's: a Makefile with only `build:` does not hide `go test`.
+  if (!found.some((f) => f.name === 'test' || f.name === 'check')) {
+    const names = new Set(found.map((f) => f.name));
+    found.push(...toolchainCommands(root).filter((c) => !names.has(c.name)));
   }
   return found;
+}
+
+/** Whether any file directly in the project's folder ends as one of these: a .NET solution or project has no fixed name. */
+function hasFileEnding(root, endings) {
+  try {
+    return readdirSync(root).some((name) => endings.some((e) => name.endsWith(e)));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The commands a toolchain itself gives a project, by the file that marks one — only where the command is the
+ * toolchain's own and certain: no guess at a script. They have no `definition`: the project does not say what they run.
+ */
+function toolchainCommands(root) {
+  const has = (name) => existsSync(join(root, name));
+  const found = [];
+  if (has('go.mod')) found.push({ name: 'test', command: 'go test ./...' });
+  // Every test target run, not stopped at the first that fails: what a red one stops is never run, before the work or after it.
+  if (has('Cargo.toml')) found.push({ name: 'test', command: 'cargo test --no-fail-fast' });
+  if (/\bpytest\b/.test(read(root, 'pyproject.toml') ?? '') || has('pytest.ini') || has('conftest.py')) found.push({ name: 'test', command: 'pytest' });
+  if (has('Package.swift')) found.push({ name: 'build', command: 'swift build' }, { name: 'test', command: 'swift test' });
+  if (has('mix.exs')) found.push({ name: 'test', command: 'mix test' });
+  if (has('gradlew')) found.push({ name: 'test', command: './gradlew test' });
+  else if (has('mvnw')) found.push({ name: 'test', command: './mvnw test' });
+  else if (has('pom.xml')) found.push({ name: 'test', command: 'mvn test' });
+  if (hasFileEnding(root, ['.sln', '.csproj', '.fsproj'])) found.push({ name: 'test', command: 'dotnet test' });
+  if (/\brspec\b/.test(read(root, 'Gemfile') ?? '')) found.push({ name: 'test', command: 'bundle exec rspec' });
+  // Zig has a test only where build.zig makes the step.
+  if (/\.step\(\s*"test"/.test(read(root, 'build.zig') ?? '')) found.push({ name: 'test', command: 'zig build test' });
+  return found;
+}
+
+/** What a command is, whatever runs it: a package script by its name — `npm test` and `pnpm test` are one script — a make target, or the command itself. */
+const kindOf = (c) => (c.command.startsWith('make ') ? `make:${c.name}` : c.definition !== undefined ? `script:${c.name}` : `command:${c.command}`);
+
+/**
+ * The checks a job began with, as the project stands now: each one the project still declares — under any package
+ * manager, beside whatever was added since — with what it runs now (`now`, undefined where the project does not say);
+ * `gone` are the ones nothing declares any more. A toolchain's own command is still declared while its marker file is there.
+ */
+export function stillDeclared(root, started) {
+  const now = new Map([...toolchainCommands(root), ...projectCommands(root)].map((c) => [kindOf(c), c]));
+  const kept = [];
+  const gone = [];
+  for (const c of started) {
+    const same = now.get(kindOf(c));
+    if (same) kept.push({ ...c, now: same.definition });
+    else gone.push(c);
+  }
+  return { kept, gone, added: verifyCommands(root).filter((c) => !started.some((s) => kindOf(s) === kindOf(c))) };
 }
 
 /**
@@ -214,7 +265,7 @@ const READS = [
   '.claude', join('.github', 'workflows'),
   'package.json', 'tsconfig.json', 'bun.lock', 'bun.lockb', 'pnpm-lock.yaml', 'yarn.lock', 'pnpm-workspace.yaml',
   'pyproject.toml', 'requirements.txt', 'uv.lock', 'poetry.lock', 'go.mod', 'Cargo.toml', 'Gemfile', 'pom.xml',
-  'build.gradle', 'build.gradle.kts', 'Package.swift', 'Makefile', 'README.md', 'readme.md', 'README', 'README.rst',
+  'build.gradle', 'build.gradle.kts', 'Package.swift', 'mix.exs', 'gradlew', 'mvnw', 'build.zig', 'pytest.ini', 'conftest.py', 'Makefile', 'README.md', 'readme.md', 'README', 'README.rst',
   'AGENTS.md', 'CLAUDE.md', join('.claude', 'CLAUDE.md'),
 ];
 

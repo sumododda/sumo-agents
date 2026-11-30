@@ -1,27 +1,28 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative } from 'node:path';
 import { applyOps } from './apply.mjs';
 import { card } from './card.mjs';
 import { usableModels } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { autoGuides, guideBody, matchGuide, WORKER_GUIDES } from './guides.mjs';
-import { heldBy } from './lock.mjs';
+import { guardCommand, lex } from './guard.mjs';
+import { alive, heldBy } from './lock.mjs';
 import { Refusal, UsageError } from './memory.mjs';
 import { callModel, failure, logRun } from './model.mjs';
 import { paths } from './paths.mjs';
 import { preferences } from './prime.mjs';
 import { getProject, isScratch } from './projects.mjs';
-import { ownGit } from './sandbox.mjs';
-import { chooseRoute, RETRY_IMPORTANT_THRESHOLD, statsLines } from './route.mjs';
+import { gitMistrust, ownGit } from './sandbox.mjs';
+import { chooseRoute, RETRY_IMPORTANT_THRESHOLD, statsLines, statsRows } from './route.mjs';
 import { verifyCommands } from './scan.mjs';
 import { filingState } from './ledger.mjs';
 import { runScribe } from './scribe.mjs';
 import { addCheckpoint, pendingTurns } from './sessions.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
 import { clip, estimateTokens, head, STOPWORDS } from './text.mjs';
-import { digest } from './tools.mjs';
-import { changesSince, diffStat, hasCommit, snapshot, stillThere, takeBaseline, verdictLines, verify, writeChanges } from './verify.mjs';
+import { askedLimit, digest } from './tools.mjs';
+import { activityFile, changesSince, commitsSince, diffStat, hasCommit, snapshot, stillThere, takeBaseline, verdictLines, verify, writeChanges } from './verify.mjs';
 import { bringBack, dropTree, makeTree, sharedSourceDependencies, treeDiff } from './worktree.mjs';
 
 const AGENTS = ['scout', 'worker', 'reviewer'];
@@ -118,7 +119,7 @@ const REPORT = {
 
 /** How a worker's result gets judged. Said up front, because a rule met only at the end reads as a trap. */
 function workerRules(job, { testsMayChange }) {
-  return `- Before you edit anything: \`baseline\` (allow it ten minutes). It runs the project's checks and records what already fails, so none of that is blamed on you — and nothing you break can hide behind it.
+  return `- The project's checks are run before your first request and recorded as the baseline — what already fails is not blamed on you, and nothing you break can hide behind it. It is shown below, under "Baseline". If none is shown there: \`baseline\` before you edit anything (allow it ten minutes).
 - Tests that are already here judge your change; they are not part of it. ${
     testsMayChange
       ? 'This task may change them — say in the report which, and why.'
@@ -163,7 +164,8 @@ function whereThingsStand(root) {
       return null;
     }
   };
-  const git = (...args) => run('git', ['--no-optional-locks', '-c', 'core.quotePath=false', ...ownGit(args)]);
+  // No git where the repository says its config is elsewhere (`gitMistrust`): the brief then says nothing of git.
+  const git = (...args) => (gitMistrust(root) ? null : run('git', ['--no-optional-locks', '-c', 'core.quotePath=false', ...ownGit(args)]));
   const repo = git('rev-parse', '--is-inside-work-tree')?.trim() === 'true';
   const heading = '## Where things stand as this job begins — no need to look it up again';
   const lines = [];
@@ -216,7 +218,7 @@ function renderBrief({ job, project, known, rules, situation, task, guide, chang
 
 ${ROLE[job.agent]}
 Work only inside: ${project.path}   (bash starts there; give files by absolute path)
-
+${job.model ? `You run on ${job.model}${job.effort ? ` at ${job.effort} effort` : ''}: say that, and nothing else, when asked which model you are.\n` : ''}
 ## What is already known about this project
 ${known}
 ${rules ? `\n## The user's standing rules — they hold here too\n${rules}\n` : ''}${situation ? `\n${situation}\n` : ''}
@@ -367,6 +369,10 @@ function askedBefore(db, slug, title, now) {
  * same question (`askedBefore`).
  */
 export async function newJob(db, { project: nameOrAlias, title, agent = 'worker', task, guide: guideName, reviews, testsMayChange = false, retryOf, start, attempts = 1, ownTree = false, route: routed, now = new Date().toISOString() }) {
+  // An option another kind of job has no use for is refused before anything is made: read and dropped, a review asked for in
+  // two attempts made two workers and reviewed nothing, and a scout was told nothing of the tests it was let change.
+  if (reviews !== undefined && agent !== 'reviewer') throw new UsageError('--reviews goes with --agent reviewer');
+  if (testsMayChange && agent !== 'worker') throw new UsageError('--tests-may-change goes with a worker');
   if (attempts !== 1) return newAttempts(db, { project: nameOrAlias, title, agent, task, guide: guideName, testsMayChange, attempts, now });
   if (!AGENTS.includes(agent)) throw new UsageError(`--agent is one of: ${AGENTS.join(', ')}`);
   if (!title?.trim()) throw new UsageError('a job needs a --title');
@@ -382,7 +388,10 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
   // still going on is read now. Not while filing is paused — a job starting is not the user asking for it by hand.
   if (pendingTurns(db, 1).length > 0 && !filingState(db).paused) await runScribe(db, { now });
 
-  const route = routed ?? (await chooseRoute(db, { agent, project, task, title: title.trim(), retryOf, reviews }));
+  // A route given without the router's word on risk — a model the user named for the job — still gets that word: risky
+  // work is reviewed whatever it ran on, and a router that cannot answer leaves it risky.
+  const sorted = () => chooseRoute(db, { agent, project, task, title: title.trim(), retryOf, reviews });
+  const route = !routed ? await sorted() : routed.risky !== undefined ? routed : { ...routed, risky: await sorted().then((r) => r.risky, () => true) };
 
   // A job's own stand-in session (`job:j3`, see loop.mjs) is no one's conversation: it is never the session a new job belongs to.
   const session = db.prepare(`SELECT id FROM sessions WHERE id NOT LIKE 'job:%' ORDER BY COALESCE(last_turn_at, started_at) DESC LIMIT 1`).get();
@@ -418,7 +427,7 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
     const rules = preferences(db, BRIEF_RULES_BUDGET).slice(1).join('\n');
     mkdirSync(dirOf(job.id), { recursive: true, mode: 0o700 });
     if (agent === 'reviewer' && reviews !== undefined) recordReviewTarget(job.id, reviews);
-    if (own) tree = makeTree(project.path, join(dirOf(job.id), 'tree'));
+    if (own) tree = makeTree(trustedGit(project.path), join(dirOf(job.id), 'tree'));
     const where = tree?.path ?? project.path;
 
     let change = null;
@@ -430,7 +439,7 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
     }
     // Where a worker starts from, and the checks that judge it there, so what it changed — and only that — can be told apart later.
     // A retry is handed the first attempt's start instead — one in the project, never in a worktree made just now.
-    const begin = start && !tree ? start : { snap: snapshot(where), declared: verifyCommands(where), baseline: null };
+    const begin = start && !tree ? start : { snap: snapshot(where), declared: verifyCommands(where), baseline: null, asked: briefChecks(task, where) };
     if (agent === 'worker') writeState(db, job.id, { ...begin, testsMayChange, verdict: null, ...(tree ? { tree } : {}) });
     writeFileSync(fileOf(job.id, 'brief.md'), renderBrief({ job, project: { ...project, path: where }, known, rules, situation: whereThingsStand(where), task, guide, change, options: { testsMayChange } }), { mode: 0o600 });
     if (tree) {
@@ -450,7 +459,7 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
   } catch (cause) {
     db.prepare('DELETE FROM jobs WHERE id = ?').run(job.id);
     try {
-      if (own) dropTree(project.path, join(dirOf(job.id), 'tree'));
+      if (own) dropTree(project.path, join(dirOf(job.id), 'tree'), tree?.branches);
       rmSync(dirOf(job.id), { recursive: true, force: true });
     } catch {
       // Nothing was written there.
@@ -526,7 +535,7 @@ export async function retry(db, id, { now = new Date().toISOString() } = {}) {
   // A worker's retry is judged from where the first attempt began, so what that attempt left in the tree is still answered for.
   // Its baseline comes too: taken again now, it would call the first attempt's breakage "already there".
   // A first attempt made in a worktree of its own left nothing in the project to answer for.
-  const start = !state?.tree && state?.snap && stillThere(getProject(db, old.project).path, state.snap) ? { snap: state.snap, declared: state.declared, baseline: state.baseline } : undefined;
+  const start = !state?.tree && state?.snap && stillThere(getProject(db, old.project).path, state.snap) ? { snap: state.snap, declared: state.declared, baseline: state.baseline, asked: state.asked ?? [], green: state.green ?? [] } : undefined;
   const { job, warnings } = await newJob(db, { project: old.project, title: `${old.title} (retry of j${id})`, agent: old.agent, task, reviews, testsMayChange, retryOf: id, start, now });
 
   const oldNotes = readOr(fileOf(id, 'notes.md')).trim();
@@ -666,8 +675,8 @@ export async function runFollowed(db, id, run, { signal = null, onFollow = null,
 }
 
 /** `jobs, done, failed, reviewed, avg important` — one line per model/effort this project has finished. */
-export function stats(db, { project } = {}) {
-  return statsLines(db, { project: project === undefined ? undefined : getProject(db, project).slug });
+export function stats(db, { project, rows = false } = {}) {
+  return (rows ? statsRows : statsLines)(db, { project: project === undefined ? undefined : getProject(db, project).slug });
 }
 
 /** Everything a sub-agent needs to start — or to start again cold, in another session, after being interrupted. */
@@ -676,7 +685,10 @@ export function brief(db, id) {
   const parts = [readOr(fileOf(id, 'brief.md')).trimEnd()];
   const qa = readOr(fileOf(id, 'qa.md')).trim();
   const notes = readOr(fileOf(id, 'notes.md')).trim();
-  const red = (readState(db, id)?.baseline ?? []).filter((c) => !c.ok);
+  const base = job.agent === 'worker' ? readState(db, id)?.baseline : null;
+  // The baseline sumo took before the first request (src/loop.mjs), so no turn is spent asking for it.
+  if (base?.length > 0) parts.push(`## Baseline — the project's checks as they stood before your first edit, run by sumo\n${base.map((c) => `- \`${c.command}\` ${c.ok ? 'passed' : c.flaky ? 'is flaky' : 'already failed'}`).join('\n')}`);
+  const red = (base ?? []).filter((c) => !c.ok);
   if (red.length > 0) {
     parts.push(`## Already failing before this job began — not yours to fix, and not to be made worse\n${red.map((c) => `- \`${c.command}\` — ${c.flaky ? 'flaky: run twice, it did not fail the same way — ' : ''}${c.file}`).join('\n')}`);
   }
@@ -707,36 +719,274 @@ function sharedSourceReason(state, project) {
   return shared.length ? `shared dependencies (${shared.join(', ')}) may load editable or workspace source from the original checkout. Install those dependencies independently in the worktree and verify again` : null;
 }
 
+/** How many checks that passed, each on the tree it passed on, a job's record keeps: the newest, so the same check is not run twice on the same files. */
+const GREEN_KEPT = 20;
+const greener = (green, tree, at, checks, from, acts) => (tree ? [...checks.filter((c) => !c.reused).map((c) => ({ command: c.command, tree, at, file: c.file, from, acts })), ...(green ?? [])].slice(0, GREEN_KEPT) : (green ?? []));
+
 /** The project's checks as they stand before the work. Taken once; a second call reports what the first found. */
-export function baseline(db, id) {
+export function baseline(db, id, now = new Date().toISOString()) {
   const { job, state, root } = checkable(db, id, 'given a baseline');
   const shared = sharedSourceReason(state, getProject(db, job.project));
   if (shared) return [`no baseline taken: ${shared}`];
+  let brief = false;
   if (!state.baseline) {
-    const taken = takeBaseline(root, state.snap, dirOf(id));
+    const taken = takeBaseline(root, state.snap, dirOf(id), state);
     if (taken.refused) return [`no baseline taken: ${taken.refused}.`, 'Every check that fails at the end will count as this job\'s.'];
     // A verdict given before there was a baseline judged against none: it no longer says what DONE would.
-    writeState(db, id, { ...state, baseline: taken.checks, verdict: null });
+    writeState(db, id, { ...state, baseline: taken.checks, verdict: null, green: greener(state.green, taken.tree, now, taken.checks.filter((c) => c.ok), 'baseline', actsOf(db, id)) });
     state.baseline = taken.checks;
+    brief = taken.brief;
   }
-  if (state.baseline.length === 0) return ['this project declares no check, test, lint or typecheck command — there is nothing to take a baseline of'];
+  if (state.baseline.length === 0) return ['this project declares no check, test, lint or typecheck command, and the brief names none that can be run — there is nothing to take a baseline of'];
   const failing = (c) =>
     c.flaky
       ? `is FLAKY — it failed, and run again it did not fail the same way; recorded so a failure of it is not blamed on you (${c.file}, ${c.again})`
       : `ALREADY FAILS — not yours to fix, and recorded so it is not blamed on you (${c.file})`;
-  return state.baseline.map((c) => `\`${c.command}\` ${c.ok ? 'passes' : failing(c)}`);
+  return [...(brief ? ['this project declares no check command of its own, so the brief\'s own check is the one that judges this job:'] : []), ...state.baseline.map((c) => `\`${c.command}\` ${c.ok ? 'passes' : failing(c)}`)];
+}
+
+/** A folder sumo's own git may be run in, or a refusal: git is not run where the repository says its config is elsewhere (`gitMistrust`, src/sandbox.mjs). */
+function trustedGit(root) {
+  const why = gitMistrust(root);
+  if (why) throw new Refusal(`git is not run in ${root}: ${why}. Look at that file: if you did not put it there, remove it`);
+  return root;
+}
+
+/** Programs that are a check in one word; anything else must be a command of two words or more to be taken for one. */
+const ONE_WORD_CHECKS = new Set(['make', 'pytest', 'tox', 'rspec', 'jest', 'vitest', 'mocha', 'ava', 'phpunit', 'behave']);
+/** First words that prove nothing or are prose in backticks — and ones that destroy: never a check, alone or as a part of one. */
+const NEVER_A_CHECK = new Set(['true', 'false', 'test', '[', ':', 'date', 'echo', 'printf', 'cd', 'ls', 'pwd', 'rm', 'rmdir', 'mv', 'dd', 'sudo', 'chmod', 'chown', 'kill', 'pkill', 'xargs', 'builtin', 'type', 'hash', 'which', 'whereis', 'wait']);
+/** Words in front of a command that leave it the same command: the one judged is the word after them and their flags. */
+const CHECK_WRAPPERS = new Set(['env', 'command', 'exec', 'nice', 'nohup', 'time', 'timeout']);
+/** `make` told to go on past a failure, or not to run at all: it ends well whatever the suite does. */
+const MAKE_FORGIVES = /^-[a-zA-Z]*[intq][a-zA-Z]*$|^--(?:ignore-errors|dry-run|just-print|recon|touch|question)$/;
+/** Words of a sentence, never an argument of a check: a line of a fence that holds one is prose or expected output (`make sure it is green`, `expect 0 failures`). */
+const PROSE = /(?:^|\s)(?:is|are|it|the|sure|should|must|be|that|expect|expected|failures|passes|green)(?=\s|$)/i;
+/** The longest line taken for a check: a longer one is not a command anybody wrote to be read. */
+const CHECK_MAX = 2000;
+/** A shell, by any path and in any case: handed its command in a string (`-c`, `-ec`), what runs is inside the quotes, read by nobody. */
+const A_SHELL = /^(?:.*\/)?[a-z]*sh$/i;
+
+/**
+ * The command a task's "## Check" names, to stand as the check of a project that declares none — read narrowly, since
+ * what it yields judges the job: a brief is prose, and a word in backticks is not a command. Only from that section:
+ * the lines of its first fenced block, or, with none, the first `quoted` span of a line that opens with it or with
+ * "run" or "check:". A command is two words or more, or one of a few runners that are a check alone; each part of it
+ * (joined by `&&` alone) starts with a program on the PATH or a file in the project, never with a word that proves nothing
+ * (`true`, `test`, `echo`) or destroys (`rm`) — behind `env` or `nice` it is still that word — and passes the guard a
+ * model's own command would. Its exit status has to be the check's own: a pipe ends as its last command does (`npm test |
+ * tail` passed over a red suite), `;`, `||` and a lone `&` end as what follows them, and a substitution, a redirect or a
+ * shell's `-c` string runs or writes what nobody read — none of them is a check; `2>&1` is, and so is anything inside
+ * quotes that the shell would not run. Words are read in any case, as the disk runs them (`TRUE`, `Echo`). A script of the
+ * project run by its path is a check in one word. In a fence a `#` line is a comment, not a heading; and a fence with one
+ * line that is no command is expected output or prose, not a list of checks (`expect 0 failures` ran `/usr/bin/expect`),
+ * so none of it is taken. Four at most; nothing
+ * qualifying is no check, and the DONE is left for the user. Read when the job is made and kept in sumo's own record of
+ * it: the brief on disk is the job's to write, and a job does not pick the check that judges it.
+ */
+function briefChecks(task, root) {
+  const at = String(task ?? '').split('\n');
+  const from = at.findIndex((l) => /^##\s*check\s*$/i.test(l.trim()));
+  if (from === -1) return [];
+  const section = [];
+  let fenced = false;
+  for (const line of at.slice(from + 1)) {
+    if (/^\s*```/.test(line)) fenced = !fenced;
+    // A heading of any depth: `### Background` under the check is prose again, and a command quoted there is not the check.
+    // Inside a fence a line that opens with `#` is the shell's comment.
+    else if (!fenced && /^#{1,6}\s/.test(line)) break;
+    section.push(line);
+  }
+  let found = [];
+  let block = false;
+  const open = section.findIndex((l) => /^\s*```/.test(l));
+  if (open !== -1) {
+    const close = section.findIndex((l, i) => i > open && /^\s*```/.test(l));
+    found = section.slice(open + 1, close === -1 ? section.length : close).map((l) => l.trim().replace(/^\$\s+/, '')).filter((l) => l && !l.startsWith('#'));
+    block = true;
+  } else {
+    for (const line of section) {
+      const said = line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '');
+      const quoted = /^(?:(?:run|check:)\s+)?`([^`]+)`/i.exec(said);
+      if (quoted) found.push(quoted[1].trim());
+    }
+  }
+  const onPath = (word) => (process.env.PATH ?? '').split(':').some((dir) => dir && existsSync(join(dir, word)));
+  /** A file of the project that can be run by its path: `./scripts/check.sh`, `bin/test`. */
+  const script = (word) => {
+    const file = join(root, word);
+    if (!word.includes('/') || relative(root, file).startsWith('..')) return false;
+    try {
+      accessSync(file, constants.X_OK);
+      return statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  /** Whether one of the project's makefiles has a rule for a target, by its name at the start of a line. */
+  const makeTarget = (target) =>
+    ['GNUmakefile', 'makefile', 'Makefile'].some((file) => {
+      try {
+        return readFileSync(join(root, file), 'utf8').split('\n').some((line) => line.split(':')[0].split(/\s+/).includes(target) && /^[^\s#][^=]*:(?!=)/.test(line));
+      } catch {
+        return false;
+      }
+    });
+  const runnable = (command) => {
+    if (command.length > CHECK_MAX) return false;
+    // Read once, left to right, as the shell reads it (`lex`): two passes over the quotes took the apostrophe of "doesn't"
+    // for a quote, and the pipe after it for a word.
+    const commands = lex(command);
+    if (commands.open || commands.length === 0) return false;
+    const first = commands[0].words[0]?.text ?? '';
+    if (commands.reduce((n, c) => n + c.words.length, 0) < 2 && !ONE_WORD_CHECKS.has(first) && !script(first)) return false;
+    if (guardCommand(command, { cwd: root }) !== null) return false;
+    return commands.every((c, i) => {
+      // Only `&&` joins: anything else that ends, hides or runs beside a command leaves an exit status that is not the check's.
+      // What is in quotes is an argument (`-t "adds (two) numbers"`), unless the shell would run or expand something in it.
+      if (c.sub || c.pipes || c.sep !== (i < commands.length - 1 ? '&&' : undefined)) return false;
+      if (c.reds.some((r) => !(r.op === '>&' && r.fd === '2' && r.target.text === '1')) || c.words.some((w) => w.expands)) return false;
+      if (PROSE.test(c.words.filter((w) => !w.quoted).map((w) => w.text).join(' '))) return false;
+      const said = c.words.map((w) => w.text);
+      // Past the words that leave a command the same command — `env FOO=1 nice -n 5 true` is `true`.
+      // A wrapper that only asks where a command is (`command -v`) runs nothing; one that says where commands are found
+      // (`PATH=`, `env -P`) picks what the check's words mean. Neither is the suite's own exit status.
+      let at = 0;
+      for (let wrapper = null; at < said.length; at++) {
+        const lower = said[at].toLowerCase();
+        if (/^PATH=/i.test(said[at])) return false;
+        if (CHECK_WRAPPERS.has(lower)) wrapper = lower;
+        else if (wrapper && /^-/.test(said[at])) {
+          if ((wrapper === 'command' && /^-[a-zA-Z]*[vV]/.test(said[at])) || (wrapper === 'env' && /^-[a-zA-Z]*[PS]|^--split-string/.test(said[at]))) return false;
+        } else if (!/^[A-Za-z_]\w*=/.test(said[at]) && !(wrapper && /^\d+[smhd]?$/.test(said[at]))) break;
+      }
+      const word = said[at];
+      if (!word || !/^[\w./@+-]+$/.test(word) || NEVER_A_CHECK.has(word.toLowerCase())) return false;
+      if (/^g?make$/i.test(word)) {
+        if (said.slice(at + 1).some((w) => MAKE_FORGIVES.test(w))) return false;
+        // A target the project's makefile does not have is no check this project can run: `make test` in a project with
+        // no such target fails on that alone, whatever the work. (Told another makefile or folder, it is taken at its word.)
+        const targets = said.slice(at + 1).filter((w) => !/^-|=/.test(w));
+        if (targets.length > 0 && !said.slice(at + 1).some((w) => /^-[a-zA-Z]*[fC]/.test(w)) && !targets.every(makeTarget)) return false;
+      }
+      if (A_SHELL.test(word) && said.slice(at + 1).some((w) => /^-[a-z]*c[a-z]*$/i.test(w))) return false;
+      return word.includes('/') ? existsSync(join(root, word)) : onPath(word);
+    });
+  };
+  // `timeout N` in front is a limit, not part of the check: taken off where the shell tool takes it off (macOS has no
+  // `timeout`; `askedLimit`, src/tools.mjs) — sumo keeps its own limit on every check.
+  found = found.map((command) => askedLimit(command, process.env.PATH ?? '')?.command ?? command);
+  // A fence is a list of commands or it is not one: a line of it that is no command makes it prose.
+  if (block && !found.every(runnable)) found = [];
+  return [...new Set(found)].filter(runnable).slice(0, 4).map((command) => ({ name: 'check', command }));
+}
+
+const headKey = (id) => `job.${id}.head`;
+const othersKey = (id) => `job.${id}.others`;
+const mineKey = (id) => `job.${id}.mine`;
+const actsKey = (id) => `job.${id}.acts`;
+/** How many of a job's own calls could have changed something so far — a shell command, an edit: a check that passed before one of them is run again (`verifyJob`). */
+const actsOf = (db, id) => Number(getMeta(db, actsKey(id)) ?? 0);
+/** The commits seen to land in a job's project while no command of the job's was running: somebody else's (`seeHead`). */
+const othersOf = (db, id) => (getMeta(db, othersKey(id)) ?? '').split('\n').filter(Boolean);
+/** The files a job's own calls were seen to change — its editor's, and whatever moved while its shell ran — from the top of the repository; `*` when that could not be told. */
+const mineOf = (db, id) => (getMeta(db, mineKey(id)) ?? '').split('\n').filter(Boolean);
+/** How many files with uncommitted changes are compared across one shell command; a tree with more is not compared, and every change stays the job's. */
+const DIRTY_MAX = 2000;
+
+/** The tracked files that differ from the last commit, each with the time and size it has now: two looks that differ on one say it was written in between. */
+function dirtyOf(root, top) {
+  const names = execFileSync('git', ['-C', root, ...ownGit(['diff', '--name-only', '-z', 'HEAD'], root)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean);
+  if (names.length > DIRTY_MAX) return null;
+  return Object.fromEntries(names.map((name) => {
+    try {
+      const { mtimeMs, size } = statSync(join(top, name));
+      return [name, `${mtimeMs}:${size}`];
+    } catch {
+      return [name, 'gone'];
+    }
+  }));
+}
+
+/**
+ * Looks at where the project's branch stands, for a worker in git, before each of its calls and once its run is over.
+ * The commits made since the last look are somebody else's unless the job's shell ran in between — only a shell command of
+ * the job's can commit; its editor, its notes and sumo's own checks cannot. And what the job's own hand was on is written
+ * down, so that somebody else's commit sweeping it up (`git commit -a` beside a job at work) does not make it theirs: each
+ * file its editor changes (`edits`, absolute), and each file that moved while its shell ran. `shell` says whether the
+ * job's shell runs next, or has something still running, for the look after this one. All of it is kept in the database,
+ * which the job's shell cannot write. Verification then leaves out of what it judges as the job's change a file that only
+ * such commits changed and the job never touched (`notTheJobs`, src/verify.mjs). Never throws.
+ */
+export function seeHead(db, id, { shell, edits = [] }) {
+  try {
+    const state = readState(db, id);
+    const job = getJob(db, id);
+    if (job.agent !== 'worker' || !state?.snap?.head) return;
+    // Counted before git is asked anything: a look that fails must not leave an edit uncounted.
+    if (shell || edits.length > 0) setMeta(db, actsKey(id), String(actsOf(db, id) + 1));
+    const root = workdir(state, getProject(db, job.project));
+    const git = (...args) => execFileSync('git', ['-C', root, ...ownGit(args, root)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const head = git('rev-parse', 'HEAD');
+    const last = JSON.parse(getMeta(db, headKey(id)) ?? 'null') ?? { head: state.snap.head, shell: false, dirty: null };
+    if (head !== last.head && !last.shell) {
+      const theirs = commitsSince(root, last.head);
+      if (theirs.length > 0) setMeta(db, othersKey(id), [...new Set([...othersOf(db, id), ...theirs])].join('\n'));
+    }
+    // The tree is compared only across the job's shell commands: what it holds before one, and at the next look.
+    const top = last.shell || shell || edits.length > 0 ? realpathSync(git('rev-parse', '--show-toplevel')) : null;
+    const dirty = last.shell || shell ? dirtyOf(root, top) : null;
+    const mine = edits.map((file) => relative(top, existsSync(file) ? realpathSync(file) : join(realpathSync(dirname(file)), basename(file))));
+    if (last.shell) {
+      if (!last.dirty || !dirty) mine.push('*');
+      else mine.push(...[...new Set([...Object.keys(last.dirty), ...Object.keys(dirty)])].filter((name) => last.dirty[name] !== dirty[name]));
+    }
+    if (mine.length > 0) setMeta(db, mineKey(id), [...new Set([...mineOf(db, id), ...mine])].join('\n'));
+    if (head !== last.head || shell !== last.shell || shell || last.shell) setMeta(db, headKey(id), JSON.stringify({ head, shell, dirty: shell ? dirty : null }));
+  } catch {
+    // Not in git, or git cannot say: nothing is set apart, and every change stays the job's.
+  }
+}
+
+/**
+ * The check a job's process is waiting on right now — `{ phase, command, since, line }`, the line as a person reads it:
+ * `checks: make check (3m12s)` — or null. Written by the process running the checks (src/verify.mjs), which is waiting
+ * on them and can say nothing more; one left behind by a process that is gone is not shown.
+ */
+export function activityOf(id, now = Date.now()) {
+  try {
+    const { phase, command, since, pid } = JSON.parse(readFileSync(activityFile(dirOf(id)), 'utf8'));
+    if (typeof command !== 'string' || !alive(pid)) return null;
+    const ran = Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
+    const took = ran >= 60 ? `${Math.floor(ran / 60)}m${String(ran % 60).padStart(2, '0')}s` : `${ran}s`;
+    return { phase, command, since, line: `checks: ${command.replace(/\s+/g, ' ').slice(0, 80)} (${took})` };
+  } catch {
+    return null;
+  }
 }
 
 /** Runs the checks now and records the verdict against the exact tree it judged. */
 export function verifyJob(db, id, now = new Date().toISOString()) {
   const { job, state, root } = checkable(db, id, 'verified');
-  const verdict = verify(root, state, dirOf(id), now);
+  // Run by anyone but the job itself — the user, the chat — the job's shell is not what moved the branch since its run last looked.
+  if (process.env.SUMO_JOB !== String(id)) seeHead(db, id, { shell: false });
+  // A pass is answered from an earlier one only on the same commit and the same tracked files (`treeKey`: HEAD and the diff from the
+  // job's start) — and that key cannot see a file git ignores (a build folder, an installed dependency), nor the environment (a
+  // service, a variable, the clock). So a pass is reused only when the job has made no call since that could have changed either:
+  // no shell command and no edit (`acts`, counted by `seeHead`) — and, from a verdict, only when that verdict passed whole, since a
+  // refused one is what the job has been mending since, perhaps where git does not look. Anything else is run again. What somebody
+  // else changed meanwhile outside git — the user's own `npm install` — is still not seen: the verdict says when a pass is an earlier one.
+  const mine = mineOf(db, id);
+  const acts = actsOf(db, id);
+  const green = (state.green ?? []).filter((g) => (g.acts ?? 0) === acts && (g.from === 'baseline' ? mine.length === 0 : g.from === 'verify' && state.verdict?.ok === true));
+  const verdict = verify(root, { ...state, others: othersOf(db, id), mine, green, acts }, dirOf(id), now);
   const shared = sharedSourceReason(state, getProject(db, job.project));
   if (shared) {
     verdict.ok = false;
     verdict.inconclusive = [...(verdict.inconclusive ?? []), shared];
   }
-  writeState(db, id, { ...state, verdict });
+  const kept = (state.green ?? []).filter((g) => g.from === 'baseline');
+  writeState(db, id, { ...state, verdict, green: verdict.ok ? greener(kept, verdict.tree, verdict.at, verdict.checks.filter((c) => c.state === 'pass'), 'verify', acts) : kept });
   return verdict;
 }
 
@@ -754,16 +1004,18 @@ export function changes(db, id) {
 }
 
 /**
- * The verdict a DONE rests on: the recorded one when the tree has not moved
- * since it was given, otherwise a fresh one. Outside git there is no telling
- * whether the tree moved, so it is always run again.
+ * The verdict a DONE rests on: the recorded one when it passed and the tree has
+ * not moved since it was given, otherwise a fresh one. Outside git there is no
+ * telling whether the tree moved, so it is always run again.
  */
 function verdictForDone(db, id, state, now) {
   const project = getProject(db, getJob(db, id).project);
   const root = workdir(state, project);
   if (!existsSync(root)) return null;
   const last = state.verdict;
-  if (last?.version === 2 && !last.inconclusive?.length && !sharedSourceReason(state, project) && last.fingerprint && state.snap && unmoved(root, state.snap, last.fingerprint)) return last;
+  // Only a verdict that passed is reused: one that refused is what the job has been fixing since — in a file git ignores, an
+  // installed dependency, a service — and nothing in the tree says whether it still holds.
+  if (last?.version === 2 && last.ok && !last.inconclusive?.length && !sharedSourceReason(state, project) && last.fingerprint && state.snap && unmoved(root, state.snap, last.fingerprint)) return last;
   return verifyJob(db, id, now);
 }
 
@@ -918,15 +1170,32 @@ function learnedLines(report) {
   return traps.filter((l) => l.length > 12 && !/^(none|nothing|n\/a)\b/i.test(l)).slice(0, MAX_LEARNED);
 }
 
+/** The ways a review opens a finding, the surest first: a number (`1.`, `1)`, `**1.**`), a heading of its own, a bullet at the margin. */
+const FINDING_MARKS = [/^ {0,3}(?:\*\*|__)?\(?\d+[.)](?:\*\*|__)?\s+\S/, /^#{3,}\s+\S/, /^[-*•]\s+\S/];
+/** A line that opens with a place in the code — `src/a.js:12`, bare or in backticks — as findings written without any mark do. */
+const FINDING_PLACE = /^`?[\w./@-]+\.\w+:\d+/;
+const SAYS_NONE = /^(?:[-*•]\s*|\d+[.)]\s*)?(?:\*\*|__)?(?:none|nothing|n\/a|no (?:\w+ )?(?:findings?|issues?|problems?))\b/i;
+
 /**
  * The findings under "## Findings" in a review — the count that becomes the
- * reviewed job's `important`. One per line that opens the way the template
- * asks (`1. `) or the way reviewers here also write them (`<file:line> — `);
- * a wrapped line is indented, so it is never counted twice.
+ * reviewed job's `important`. One per line that opens a finding the way this
+ * review marks them: numbered as the template asks, or as reviewers also write
+ * them — `1)`, `**1.**`, a `###` heading each, a bullet. Only one kind of mark
+ * counts, the surest the review uses, so what a finding wraps onto or lists
+ * under itself is never counted again; with no mark at all, a line that opens
+ * with a place in the code is one. "None" is none.
  */
 function findingsCount(report) {
-  return (findingsSection(report).match(/^(?:\d+\.\s|\S+\.\w+:\d+)/gm) ?? []).length;
+  const lines = findingsSection(report).split('\n').filter((l) => l.trim() && !SAYS_NONE.test(l.trim()));
+  for (const mark of FINDING_MARKS) {
+    const marked = lines.filter((l) => mark.test(l)).length;
+    if (marked > 0) return marked;
+  }
+  return lines.filter((l) => FINDING_PLACE.test(l)).length;
 }
+
+/** Whether a review's Findings say something that could not be counted: words there, and not one finding marked. */
+const findingsUncounted = (report) => findingsCount(report) === 0 && findingsSection(report).split('\n').some((l) => l.trim() && !SAYS_NONE.test(l.trim()));
 
 /** What a review lists under "## Findings", as it was written; empty when it has no such section. */
 function findingsSection(report) {
@@ -1032,6 +1301,13 @@ export function finish(db, id, { status, report, accept }, now = new Date().toIS
   if (status !== 'DONE' && status !== 'FAILED') throw new UsageError('--status is DONE or FAILED (blocked on the user? use: sumo job ask)');
   if (!report.trim()) throw new UsageError('the report is empty — put it on stdin');
   if (accept !== undefined && !accept.trim()) throw new UsageError('--accept needs the reason the work is being taken without verification');
+  // --accept takes a worker's DONE on trust; anywhere else it changed nothing and said nothing.
+  if (accept !== undefined && (job.agent !== 'worker' || status !== 'DONE')) throw new UsageError(`--accept takes a worker's DONE without its checks — ${job.agent !== 'worker' ? `a ${job.agent}'s report is not checked` : `it has no use with ${status}`}`);
+  // A review's findings are counted by code, and the count decides whether the work is done again: findings no line of which
+  // is marked as one would count as none, and a change found wanting would stand as reviewed clean.
+  if (job.agent === 'reviewer' && status === 'DONE' && findingsUncounted(report)) {
+    throw new Refusal(`j${id} is not closed — its "## Findings" could not be counted: number each finding, one a line, as the brief asks — \`1. <file:line> — how it fails — the smallest fix\` — or write \`none\` there. Then finish again with the same report.`);
+  }
 
   // The author of the work does not grade it. A worker's DONE rests on what the checks said, not on what the report says.
   // A DONE that cannot be checked is refused, not waved through; --accept is the way to take it anyway, and it is written down.
@@ -1059,7 +1335,7 @@ export function finish(db, id, { status, report, accept }, now = new Date().toIS
       [
         `j${id} is not done — the project's checks were run, and:`,
         ...verdictLines(verdict).map((l) => `  ${l}`),
-        `Fix it and finish again. If it cannot be fixed: sumo job finish ${id} --status FAILED, or ask: sumo job ask ${id}`,
+        `Fix it and finish again: every finish runs the checks again on the tree as it then is, and \`verify\` runs them without closing, to see the verdict first. If it cannot be fixed: sumo job finish ${id} --status FAILED, or ask: sumo job ask ${id}`,
       ].join('\n'),
     );
   }
@@ -1123,7 +1399,7 @@ export function listJobs(db, { all = false } = {}) {
   const where = all ? '' : `WHERE status IN ('running', 'needs_input')`;
   const rows = db.prepare(`SELECT * FROM jobs ${where} ORDER BY id DESC LIMIT ${LISTED}`).all();
   const total = db.prepare(`SELECT COUNT(*) AS n FROM jobs ${where}`).get().n;
-  return Object.assign(rows.map((row) => ({ ...row, shown: shownStatus(db, row) })), { more: total - rows.length });
+  return Object.assign(rows.map((row) => ({ ...row, shown: shownStatus(db, row), activity: activityOf(row.id)?.line ?? null })), { more: total - rows.length });
 }
 
 /**
@@ -1147,6 +1423,9 @@ export const reportOf = (id) => readOr(fileOf(id, 'report.md')).trim();
 export function show(db, id) {
   const job = getJob(db, id);
   const out = [jobLine(job, shownStatus(db, job)), `files: ${dirOf(id)}`];
+  // A check that runs for minutes says nothing meanwhile: what the job waits on is said here.
+  const doing = activityOf(id);
+  if (doing) out.push(`now: ${doing.line} — ${doing.phase}`);
   if (job.model && job.effort) out.push(`route: ${job.model}/${job.effort} — ${job.route_reason}`);
   if (job.important !== null && job.important !== undefined) out.push(`important: ${job.important}`);
   const qa = readOr(fileOf(id, 'qa.md')).trim();
@@ -1188,6 +1467,7 @@ function said(id, heading, lines) {
 /* Keep the review text and a complete, applicable patch before removing or merging a tree. */
 function archiveTree(id, state) {
   writeChanges(state.tree.path, state.snap, fileOf(id, 'changes.diff'));
+  trustedGit(state.tree.top);
   const patch = treeDiff(state.tree, { binary: true });
   const file = fileOf(id, 'change.patch');
   writeFileSync(file + '.tmp', patch, { mode: 0o600, flush: true });
@@ -1195,10 +1475,13 @@ function archiveTree(id, state) {
   return patch;
 }
 
+/** The branches that appeared while a job's worktree stood, said after its note: nothing deletes one — it may be the user's. */
+const newBranches = (project, names) =>
+  names.length === 0 ? '' : ` — new since this worktree was made: branch ${names.join(', ')}; if the job left ${names.length === 1 ? 'it' : 'them'}, git -C ${project.path} branch -d ${names.join(' ')} removes ${names.length === 1 ? 'it' : 'them'}`;
+
 function release(id, project, state) {
   archiveTree(id, state);
-  dropTree(project.path, state.tree.top);
-  return fileOf(id, 'changes.diff');
+  return `${fileOf(id, 'changes.diff')}${newBranches(project, dropTree(project.path, state.tree.top, state.tree.branches))}`;
 }
 
 /** The newest other worker at work in the project itself — not in a worktree of its own — right now, or undefined. */
@@ -1209,21 +1492,33 @@ const inPlace = (db, project, id) => openWorkers(db, project.slug, id).find((o) 
  * Never under a worker at work in the project: its start, its baseline and its review would all count the change as its
  * own. Then the tree goes, and the change is kept whole as a patch, with the command that applies it once that one is done.
  */
-function applyTree(db, id, project, state) {
+async function applyTree(db, id, project, state, approve = null) {
   const busy = inPlace(db, project, id);
   const patch = archiveTree(id, state);
   if (busy) {
     const kept = fileOf(id, 'changes.diff');
-    dropTree(project.path, state.tree.top);
-    if (patch.length === 0) return 'It changed nothing; its worktree is removed.';
-    return `The change was NOT applied: j${busy.id} "${busy.title}" is still working in ${project.path}, and the change would land under it — its start, its checks and its review would count it as its own. Its worktree is removed; what it changed is kept in ${kept}, and whole as a patch: once j${busy.id} is done, git -C ${project.path} apply ${fileOf(id, 'change.patch')}`;
+    const left = newBranches(project, dropTree(project.path, state.tree.top, state.tree.branches));
+    if (patch.length === 0) return `It changed nothing; its worktree is removed${left}.`;
+    return `The change was NOT applied: j${busy.id} "${busy.title}" is still working in ${project.path}, and the change would land under it — its start, its checks and its review would count it as its own. Its worktree is removed; what it changed is kept in ${kept}, and whole as a patch: once j${busy.id} is done, git -C ${project.path} apply ${fileOf(id, 'change.patch')}${left}`;
   }
-  const back = bringBack(project.path, state.tree, dirOf(id), patch);
+  let back = bringBack(project.path, state.tree, dirOf(id), patch);
+  if (back.guarded) {
+    // Files that are changed only when the user says so, each time: in a job's change as anywhere. The sandbox kept the
+    // job's shell from them in its tree where it could; what the change holds all the same is the user's to allow, once,
+    // for exactly the files named — or, with nobody there, to apply by hand.
+    const files = `${back.guarded.slice(0, 8).join(', ')}${back.guarded.length > 8 ? ` and ${back.guarded.length - 8} more` : ''}`;
+    const command = `git -C ${project.path} apply ${fileOf(id, 'change.patch')}`;
+    const kept = `It is kept in ${state.tree.top}, and whole as a patch — look at it, then: ${command} && git -C ${project.path} worktree remove --force ${state.tree.top}`;
+    if (!approve) return `The change was NOT applied: it holds files that are changed only when you say so — ${files} — and nobody was there to ask. ${kept}`;
+    const answer = await approve({ name: 'bash', server: 'bash', tool: "a job's change that holds guarded files", input: { command }, danger: `j${id}'s change holds files that are changed only when you say so: ${files} — a yes applies the whole change to ${project.path}`, job: id });
+    if (answer !== 'once') return `The change was NOT applied: you were asked about the files in it that are changed only when you say so — ${files} — and said no. ${kept}`;
+    back = bringBack(project.path, state.tree, dirOf(id), patch, { guarded: true });
+  }
   if (!back.applied && !back.empty) {
     return `The change was NOT applied: it does not apply to ${project.path} as that stands now. It is kept in ${state.tree.top} — bring it over by hand, then: git -C ${project.path} worktree remove --force ${state.tree.top}${back.why ? `   (git said: ${back.why})` : ''}`;
   }
-  dropTree(project.path, state.tree.top);
-  return back.empty ? 'It changed nothing; its worktree is removed.' : `The change was applied to ${project.path}${back.merged ? ' by a three-way merge, and staged' : ''}; its worktree is removed.`;
+  const left = newBranches(project, dropTree(project.path, state.tree.top, state.tree.branches));
+  return back.empty ? `It changed nothing; its worktree is removed${left}.` : `The change was applied to ${project.path}${back.merged ? ' by a three-way merge, and staged' : ''}; its worktree is removed${left}.`;
 }
 
 /** Done, judged by the checks, and its tree still the one they judged: an attempt worth keeping. */
@@ -1242,7 +1537,7 @@ function verifiedDone(db, id, state) {
  * way. One that fails part-way is not marked settled, so it can be tried again; where the tree is, and that its change was not
  * brought back, is said.
  */
-export async function settle(db, id, now = new Date().toISOString()) {
+export async function settle(db, id, now = new Date().toISOString(), { approve = null } = {}) {
   const job = getJob(db, id);
   const state = readState(db, id);
   if (!state?.tree || job.status === 'running' || job.status === 'needs_input' || !firstTo(db, settledKey(id), now)) return [];
@@ -1250,14 +1545,14 @@ export async function settle(db, id, now = new Date().toISOString()) {
   const group = attemptsOf(db, id);
   let picking = false;
   try {
-    if (!group) return said(id, 'Worktree', [job.status === 'done' ? applyTree(db, id, project, state) : `Its worktree is removed; what it changed is kept in ${release(id, project, state)}.`]);
+    if (!group) return said(id, 'Worktree', [job.status === 'done' ? await applyTree(db, id, project, state, approve) : `Its worktree is removed; what it changed is kept in ${release(id, project, state)}.`]);
     // Settled already, by another attempt that closed at the same moment.
     if (getMeta(db, pickedKey(group[0])) !== null) return [];
     const own = verifiedDone(db, id, state) ? [] : said(id, 'Worktree', [`Not verified done, so not a candidate: its worktree is removed; what it changed is kept in ${release(id, project, state)}.`]);
     const open = group.some((m) => ['running', 'needs_input'].includes(getJob(db, m).status));
     if (open || !firstTo(db, pickedKey(group[0]), now)) return own;
     picking = true;
-    const lines = await settleAttempts(db, group, project, now);
+    const lines = await settleAttempts(db, group, project, now, approve);
     setMeta(db, pickedKey(group[0]), JSON.stringify({ lines }));
     return [...own, ...said(group[0], 'Attempts', lines)];
   } catch (cause) {
@@ -1271,14 +1566,14 @@ export async function settle(db, id, now = new Date().toISOString()) {
 }
 
 /** A set of attempts, all closed: of the verified ones, one is picked and brought back, and every other tree goes. */
-async function settleAttempts(db, group, project, now) {
+async function settleAttempts(db, group, project, now, approve = null) {
   const states = new Map(group.map((m) => [m, readState(db, m)]));
   const candidates = group.filter((m) => states.get(m)?.tree && verifiedDone(db, m, states.get(m)));
   const pick = candidates.length === 0 ? null : candidates.length === 1 ? { id: candidates[0], reason: 'the only one verified done' } : await pickAttempt(db, group[0], candidates.map((m) => ({ id: m, tree: states.get(m).tree })), now);
   for (const m of group) if (m !== pick?.id && existsSync(states.get(m)?.tree?.top ?? '')) release(m, project, states.get(m));
   const lines = [`${group.map((m) => `j${m} ${getJob(db, m).status}`).join(', ')}; verified done: ${candidates.map((m) => `j${m}`).join(', ') || 'none'}.`];
   if (!pick) return [...lines, 'None was verified done, so nothing was brought back.'];
-  return [...lines, `Picked j${pick.id}: ${pick.reason}`, applyTree(db, pick.id, project, states.get(pick.id))];
+  return [...lines, `Picked j${pick.id}: ${pick.reason}`, await applyTree(db, pick.id, project, states.get(pick.id), approve)];
 }
 
 const PICK_DIFF_CHARS = 20_000;

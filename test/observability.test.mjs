@@ -16,7 +16,7 @@ import { jobParams } from '../src/loop.mjs';
 import { closeMcp, mcpReady } from '../src/mcp.mjs';
 import { costOf, logRun, usageOf } from '../src/model.mjs';
 import { ENTRY, paths, REPO_ROOT } from '../src/paths.mjs';
-import { contextBand } from '../src/sessions.mjs';
+import { contextBand, contextNudge } from '../src/sessions.mjs';
 import { toolView } from '../src/tty.mjs';
 import { runUi } from '../src/ui.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
@@ -194,6 +194,13 @@ test('what an MCP server sends back is labelled as its data, not instructions; w
       await closeMcp();
     }
   });
+});
+
+test('past 150k the chat ends one reply with one line about /handoff, and is told never to say it again', () => {
+  const said = contextNudge('act', 'the parser');
+  assert.match(said, /end this reply with one line telling the user that \/handoff carries the work into a fresh session \(\/new starts bare\)\. Say it this once: never in a later reply\./);
+  assert.match(said, /hint: focus on the parser;/);
+  assert.doesNotMatch(contextNudge('watch', 'the parser'), /handoff/);
 });
 
 test('the chat is told of its size from 60k tokens; starting fresh is said from 150k, as before', () => {

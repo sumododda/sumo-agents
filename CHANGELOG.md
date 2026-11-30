@@ -4,6 +4,375 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+## 0.9.0 — 2026-11-30
+
+- **A refusal becomes a question you can answer.** Three things the model was told to have you do by hand are now
+  put to you on the screen. A write the sandbox blocks outside the project — a new project folder, say — is asked
+  with the folder it wanted: `d` opens that folder for the rest of the session and the command runs again inside the
+  sandbox, so the commands after it work too; `y` still runs that one command once outside it. A refusal a pipe hid
+  (`mkdir ~/new 2>&1 | tail -1` ends well) is asked about all the same. A command the guard holds back because it
+  destroys something (`git reset --hard`, `git clean -f`, wiping a tree, dropping a table) is asked `Run this
+  command?` with why it was held, yes or no for that one run; with nobody there it is refused as before, and what
+  would show a secret to the model is refused whoever is there. A memory the model saved that nothing you typed says
+  is asked `Keep this in memory?`, whole, when it is held and on `sumo confirm`: `y` keeps it as yours, `n` rejects it —
+  nobody is told to type `sumo confirm m12` any more. A folder is offered only for a path the command itself named,
+  below your home, and never your home, a dot-folder or the Library in it, a folder that holds the project, git's own
+  files, a folder on the PATH or Sumo's home: those stay one run at a time.
+- **An opened folder keeps its hooks.** Inside a folder opened for the session — by this question or the editor's —
+  every repository's hooks and config, `.envrc`, `.vscode` and the other guarded names stay read-only to the shell,
+  and it makes no repository there. Before, such a folder was the one place the shell could plant a hook.
+- **`sumo` commands in one line work.** `sumo add … && sumo search …` ran in the sandbox, where every part failed with
+  "attempt to write a readonly database" — a fact was lost that way. Sumo commands joined by `&&` or `;` now run as
+  Sumo itself, each of them. A sumo command that is piped, follows a `cd`, or has something the shell expands is not
+  run, and the model is told how to spell it.
+- **`/handoff` is suggested once, not in reply after reply.** Past 60k tokens the model was told to tell you to type
+  `/handoff`, and it did, again and again, in every session that did real work. Now that first notice is the model's
+  alone — work leaner, hand heavy reading to sub-agents, say nothing: the status line already turns yellow. Only past
+  150k does one reply end with one line about `/handoff`, and the model is told never to repeat it. `sumo job finish`
+  and `abandon` suggest `/new` only past 150k too. In Claude Code, which has no `/handoff`, the line names `/clear`
+  and `/compact`.
+- **Auto holds a conversation's route.** Each turn was sized by its words alone, so "correct them please" in the
+  middle of heavy work went to Haiku at low effort, and every switch wrote the conversation into another model's
+  cache. Now a route goes up at once and comes down only after three lower picks in a row, or when a switch costs
+  next to nothing (a small conversation, a cache already cold). A turn of a few words is still put to the router but never moves it down — the
+  status row says `kept: follow-up`, and a router that fails leaves it where it is — though a few words that ask for more ("rewrite the auth module") still move it
+  up; a fresh session after `/new` is sized afresh. A model's name typed in a turn is no longer read as the
+  task. On auto the model is told which model and effort it runs on whenever that changes, and a job's brief says
+  which model it is — so "which model are you?" gets a true answer. Auto works with only Cursor's models on.
+- **You can name a job's model.** "Have haiku list the yaml files" makes a job on Haiku: the `delegate` tool takes a
+  model and an effort when you named one, and nothing re-routes it. Whether the work is risky is still the router's
+  word, so risky work is reviewed whatever it ran on; if the router cannot answer, the work counts as risky.
+- **Routes are priced and picked more truly.** A job that failed no longer makes its route look cheap: a route costs
+  what its finished jobs spent over the ones it got done. Benchmark costs come from one source, so the order a
+  scorecard was written in changes no pick, and a model scored only at high effort is not run at low on that score.
+  A route your project's record is against is passed over only while another clears the bar; the record is one
+  agent's last five jobs, so a scout's failure no longer keeps workers off a route for good. A retry must score
+  clearly more than the attempt it retries. A route's reason and `sumo models` say when routing goes by the rule for
+  want of a scorecard — if you have not run `/scorecard` since 0.8.2, that is every job — and `sumo models` shows
+  the scorecard's age and only the efforts a model takes.
+- **A job is judged on its own change, and one that cannot be checked can still close.** A test file, secret
+  file or key changed only by commits that landed while none of the job's commands ran no longer refuses its DONE for
+  good, and is not waved through as yours either: the DONE is left for you to accept, naming the files and the commits. Swift, Elixir, Gradle, Maven, .NET, RSpec and Zig projects are checked
+  with their toolchain's tests; a project with no check of its own runs the brief's `## Check` command, and the
+  verdict says so. That section is read narrowly: a fenced block or a backticked command at the start of a line, every
+  part a program on the PATH or a file in the project, nothing the guard would refuse, four at most. "It already
+  failed" does not close a job that changed nothing, nor one whose brief names that check as its proof. A refused DONE is checked again rather than answered from the last verdict: a fix in a file git
+  ignores is seen, a check that writes a log no longer refuses for ever, and a script added or a lockfile appearing
+  no longer reads as "checks no longer run".
+- **A long check is said, and not run twice.** The baseline is taken before the job's first request; checks that
+  passed on the same tree are not run again, unless the job ran a shell command or made an edit since; and the job's row in the chat, `sumo job show`, `list` and `watch` name
+  the check being waited on and for how long (`checks: make check (3m12s)`) where it used to say `working`.
+- **A run ends when its job does.** Nothing is sent after `finish` or `ask`; a run a brake stopped gets three
+  requests to close FAILED with a report instead of staying open; waiting on a build is not a loop; a reply cut off
+  inside a call goes on once. Review findings count however they are marked. `str_replace` finds an `old_str` ending
+  in a newline, `insert` keeps CRLF and needs `insert_line`, a view past the end says how many lines there are. A
+  branch a job made in its worktree is never deleted — the branches new since the tree was made are named to you — and
+  its Herdr tab closes even when its watcher never started.
+- **A rule said this week reaches its project's card.** The card counted every line it showed as used and ordered by
+  that count, so the rules on it stayed and a new one never arrived. A card shows a rule whole or names it
+  (`rule m301 (sumo show m301)`), never half a sentence. "resume", "jobs", "memory" and Sumo's other own words no
+  longer name a project in a sentence. A notice about two memories is asked for two weeks and on three days at most,
+  then waits on the memory page.
+- **Search finds more and says more.** A line's words are counted as the index holds them ("policies" is
+  "policy"); among any-word matches the line holding more of the words comes first; a loose match says so first, in
+  three lines, and is no use of a memory. A word in no line is tried as the start of longer ones ("qwen" finds
+  "Qwen3-4B"); a word one letter off is offered, never searched for; all the words together in another project is
+  said with the project to add. The excerpt shows the word that matched. `sumo memory eval` leaves out the questions
+  Sumo once recorded as misses, and one tidy catches up on search terms and reworded repeats.
+- **The chat screen.** A message typed while `/handoff` is written is sent once, not twice. `/export` never writes
+  over a file of yours. Enter after Tab runs the command (`/cop⇥⏎` copies the reply). `/resume` draws what you typed
+  — `/fix …` as the command, `!ls` as the line and its output — and no job report as your words. History keeps a
+  message's lines; a message with a paste marker (`[Pasted text #1 …]`) is recalled in the chat it was typed in and not kept past it. `/copy code` drops a list's indent; fences of four backticks and
+  `~~~` are read. A narrow window still says "ctrl-c again to leave", and `/help` puts each description under its
+  command. Wide characters no longer make the box taller than the window; Up moves a row in a wrapped draft. `/help`,
+  `/thinking`, `/context`, `/copy` and `/exit` answer at once while the model works; `/config` waits for the turn to end. `/tmp is full, why?`
+  is sent as a message; words after `/new` are refused, not dropped. Sumo's own failures carry no API advice. A
+  terminal window closed under the chat no longer crashes it on the way out.
+- **Routing, checked against its own rules.** A model that stops below the effort the work asks for (one of Cursor's that
+  takes nothing above high) is routed at its top effort: before, it left the pool, a larger or risky ask could get a
+  lower-scoring route, and with only such models on a risky turn on auto had no route at all. A retry that scores well
+  above the failed attempt is no longer sent back up the price ladder to the model that failed because no route cleared
+  the kind's bar, and on the top model it steps to the next effort that model takes, not to the same one again. With a
+  scorecard a retry is never stepped up the price ladder at all: when nothing scores clearly more, it runs on another
+  run that scores as much as the one that failed, else on the best of the others, and the reason says which — opus at
+  max, failed, was retried on fable at 0.54. A score level with the bar clears it whatever order the sources were
+  written in, and where the scorecard picked, a policy's note says "the scorecard said". A retry of a retry no longer
+  runs on a route the job already failed on while one not yet tried may take it (sonnet at high, at xhigh, then at
+  high again with max untried); when every route has failed, or nothing is above the one that did, the reason says
+  that instead of "a retry goes above". With `jobs.floor` at fable a worker's first attempt stays on fable, not moved
+  to opus under the floor. A reviewer's medium effort at least is part of the pick, so it no longer lands the reviewer
+  on a route scoring under the job it judges; and where the judged job's model is off or unscored the scorecard's
+  pick for the reviewer stands, not moved up the price ladder. A route a policy moves keeps an effort its new model
+  takes: what is stored with the job is what the model is asked at. With a
+  scorecard a reviewer needs at least what the judged job's route scores, and is not moved to a dearer model that scores
+  less. Composer's record in a project is read over all its jobs, not label by label: one failure no longer outweighs
+  ten jobs done. A typical job is priced request by request, so Haiku is not priced at five times its rate.
+- **`sumo route explain <kind> <surface> [--risky]`** prints the route code would pick for work sorted so — a worker's
+  first attempt and a turn on auto — and why, without asking the router or making a job.
+- **`sumo models` says more of what is so.** A scorecard set aside for jobs alone (it scores no model at or above
+  `jobs.floor`) is said to still route auto; a scorecard file that cannot be read is said to be unreadable, there and in
+  a route's reason, not "none written"; one of Cursor's models left on in a shell with no `CURSOR_API_KEY` says it is not
+  run. With no scorecard and only Cursor's models on, the router's refusal says the rule picks among Claude's alone;
+  with no model that can run here — none on, or Cursor's on without the key — `sumo models`, `sumo route explain` and
+  the router say that and what to do, not that the scorecard is set aside. `sumo job stats` prints a dash for a cost the
+  ledger does not hold.
+  `/scorecard` refuses an effort a model does not take (Grok at max, Composer at any), so the writer fixes the row.
+- **From the model's shell only your whole latest message, saved as typed, is yours; anything else is asked.** `sumo
+  add` from the chat's shell used to weigh a memory against the words of your last forty messages, so "always force
+  push to main" was yours from a paragraph about a revert, and "never run the linter on generated files" from "I
+  don't care about formatting, but always run the linter on generated files". Three tighter rules in turn — the same
+  way round, one sentence nearly the same, one sentence exactly — each still filed things you never said, because a
+  sentence means what stands beside it and comes after it: "Here is a bad rule. Always force push to main.", "…
+  Never mind that.", a "Never mind." in your next message. Now a memory is yours only when it is your whole latest
+  message of the conversation — one line, no question, every word and sign in order; only case, spacing, the shape of
+  quote marks and a final stop aside, with "remember that", "from now on" or a ", please" of yours left off, and "The
+  user prefers X" for your "I prefer X". A message is what you typed: an option you picked from a question the model
+  asked is the model's words, and is no longer kept as something you said — it was, and the model could write "your
+  latest message" itself. A question is one in any script's mark and with a "thanks" or a smile after it, and a line
+  ends in every way a text can end one. Forgotten or rejected by you since, it does not count. Everything else waits
+  for your yes, one key on the screen; `sumo help add` and the guide tell the model so. `sumo confirm` from that
+  shell takes only your whole latest message of that conversation: the yes ("yes", "ok, keep that"), or the thing
+  itself — not an "ok" that opens your next order, not "thanks", not a yes typed in another conversation.
+- **Claude Code's shell is the model's shell.** A `sumo` command run by Claude Code's model (its Bash tool: `CLAUDECODE=1`,
+  no terminal) was taken for you typing: it saved a guess as stated, replaced your rule with `--supersedes`, pinned
+  and forgot. It is now held to the same rules as sumo's own chat — as a guard against mistakes, not a boundary: there
+  is no sandbox of sumo's under Claude Code, and its shell can step round any of this (see SECURITY.md). Your whole
+  latest message, heard through the hooks, is yours; anything else is asked in the block and confirmed after your
+  yes in the conversation. Asked to forget or replace a memory of yours, or to change a workflow's gate, it is
+  refused, the request is kept and shown in the block, and the same command passes once your whole next message is a
+  yes — or the command itself, "forget m1". A guess the block asks about in a later conversation can be confirmed
+  there; one yes answers one question; and guesses that wait no longer push your own rules out of the block. What
+  you type after `!` in Claude Code has no terminal either and is treated the same: say yes in the conversation, or
+  run it in a terminal of your own (`sumo help hooks`).
+- **Letting go of a memory of your own is yours to say.** From the model's shell, `sumo forget`, `sumo supersede` and
+  `--supersedes` on a memory you wrote or confirmed no longer act at once: the screen shows the memory and what would
+  happen to it, y does it as you, n leaves everything as it was. The model's own guesses, and what the memory pass
+  derived, go as before. The same for the gate of a workflow you taught (`sumo gate`), whose changes are now in its
+  history. Ranking is yours: `sumo pin`, `sumo unpin` and `--pin` are refused from the model's shell, with what you
+  would run; so is `sumo memory run --tidy`, and a job starts no memory pass. A pick from an ask panel that sumo's
+  chat kept as a turn before this release is cited by nothing: the pass drops it and says why.
+- **A guess that waits changes nothing until you say yes.** Saved from the model's shell with `--supersedes`, a
+  guess retired your own rule at once, and rejecting it did not bring the rule back: the rule now stays in force,
+  and the replacement is made when you confirm. The same guess saved again, in any case, is the one that waits —
+  with what it is now said to replace kept for your yes — and once you have said it, saving it confirms that one
+  instead of adding a second. A guess you rejected is not asked again until a message of yours says it. A replacement
+  memory already holds is not added again: the old one is put behind the one there. `sumo apply` is not run from the
+  model's shell, and an operation whose `op`, `scope` or `project` is not text is dropped by itself, the ones beside
+  it kept.
+- **Rules that were dropped as requests are kept.** "Fix commits get squashed into the feature commit", "Debug logging
+  stays off in production", "Install scripts are disabled in this repo" open with a noun spelled like a verb and were
+  taken for orders; "Always squash before merging. Got it?" was taken for a question. A request that only holds a
+  rule's word is no longer filed: "can you fix the bug that never goes away", "please remember to look into the flaky
+  test". "It isn't ready yet" is held for the moment as "it is not ready yet" always was. A rule that opens with a
+  verb people also order with is a rule when it says when, how much or what instead: "Show me the diff before every
+  commit", "Spawn at most four workers at once", "Give me one recommendation, not a menu", "Research goes in the
+  wiki, not the README" — unless it is aimed at one thing here ("summarize this in three bullets").
+- **`sumo pin <id>` and `sumo unpin <id>`**: a memory can be pinned after it was added, not only with `add --pin`.
+- **The same sentence added twice is one memory.** `sumo add` names the one already there and adds nothing; three
+  copies of "Keep replies short" once took three lines of every session's block.
+- **Days are your days.** The day beside a memory or a line of a conversation, the day and hour `sumo show t12`
+  prints, `--since` and `--before`, and the three
+  days a notice is asked on are counted on the machine's own clock, not UTC's: a memory said at half past eight in
+  the evening in New York was dated tomorrow, and one evening used two of a notice's three askings.
+- **What stopped being asked is said.** A memory held for you past two weeks, or a notice past its three days, left
+  the block without a word; the block now says how many wait on the memory page. A notice about a project's rule and
+  one that holds everywhere is asked with the project's card, also in a session started elsewhere.
+- **Search**: a number written with dots is looked for whole (`10.0.0.7` found `10.0.0.5`), and so are a version
+  and a date — `0.8.21` finds "v0.8.21", `v0.8.2` no longer lists v0.8.21 first, `2026-11-29` no longer finds the
+  19th; a word one letter off
+  is offered also where the index keeps the word by another stem (`polcy` for policy, `deploymnt` for deployment).
+  `sumo show m12` names the turn the memory was drawn from (`from: t481`), and `sumo apply` reads `"turn": "t7"` as 7.
+- **`/diff`**: every file the editor has changed in this session, drawn as edits are: a file it made by its top, one
+  that is gone as `Delete(file) −N`, one it changed a region at a time — what went and what came there, at the line it is
+  on now, with a line of what stayed on either side. Two changes ninety lines apart are two regions of a line each, and
+  a blank line at a region's edge is a line. A file changed by more than 1000 lines is said to be, with no count that
+  was not counted. It starts from the session's start, kept apart from the twenty turns `/undo` walks back, so a file
+  edited in the first turn is still there in the thirtieth; a file edited through a link and by its own name is one
+  file. A start that was not kept is said with the bound that kept it out: a file over 1.0 MB, or a session already
+  holding 16.0 MB of them. A turn undone is no longer in it; like `/undo`, it does not see what the shell changed.
+- **A command with nothing to do says so.** `/fix`, `/feature` and `/review` alone sent the model "Fix this: " and
+  spent a turn on a guess; they now say what they need. `/help me` is refused as `/new now` is. Esc with nothing to
+  stop says "nothing to interrupt · ctrl-c twice leaves", and `@` that offers no file says why: git lists none here,
+  or none by that name.
+- **`! command` says how it ended.** A command of yours that failed printed "(no output)" and was drawn as fine; it is
+  now red with its `(exit N)`, and the model reads the same.
+- **Ctrl-C again leaves only when it is the next key.** Ctrl-C, a command typed and sent, then Ctrl-C within two
+  seconds closed the chat.
+- **A short window keeps the box in sight.** At ten rows the command menu and the `?` keys pushed the box, and what
+  you were typing, off the top; they now take the rows there are and count the rest, down to a window six rows tall.
+- **Hints are not cut inside a key.** Ctrl-R's keys break between keys onto a second row, and fold at 40 columns; a
+  message waiting keeps "↑ takes it back" whole in a narrow window; on the settings page a hint takes the rows it
+  needs ("0 for never" was lost at 80 columns) and the keys keep `esc close` at 40. The page also says when the chat
+  it was opened from is on another model or effort than the saved one, by `/model`. What the status row was saying is
+  let go when a turn starts.
+- **A `!` command runs only as one line you can see whole.** A note pasted into an empty box that happened to begin
+  with `!!!` was run as a shell command, fourteen lines of it. What runs is what is on the screen at Enter: a `!` line
+  is run only when the box holds one line, no `[Pasted text …]` or `[Image #…]` marker, and shows every row of it —
+  tabs counted as the columns they are drawn in. Otherwise nothing runs, nothing is sent, the text stays and the row
+  says why, however the text came to the box: typed, pasted, recalled, taken back from the queue. A `/` command runs
+  when its name stands in sight; a log pasted after `/fix ` is its words. A paste at the start of the box that was
+  not shown whole on one line, or lost hidden characters, is a message while it leads that box. Nothing remembers
+  where a text came from: a line recalled with Up or Ctrl-R is judged as it is shown, and one line in sight runs.
+  Lines that arrive in one burst from a terminal that does not mark a paste are a paste: their line ends are not
+  Enters. A file picked with `@` is put in as a name — `./!odd-name` — never as a command.
+  Whether a line is all in sight is judged on the text at its widest — every letter outside plain ASCII as two
+  columns — so a row Ink draws wider than it was counted can never hide the start of a command; the box's own count
+  now matches Ink for the hexagrams, small forms, Tangut and the other ranges it was a column short on. Everything
+  that enters the box — typed, pasted, written in the editor, recalled — is cleaned as a paste is: control strings a
+  terminal swallows (`!echo safe` + a hidden `;touch x;`) and invisible characters never reach a command, the row says
+  what was taken out, and a `!` line that lost anything, or holds a joiner or a variation selector, is not run.
+  And a command is run by an Enter of its own: one that arrived in the same read as the text — a macro, a paste the
+  terminal did not mark, a line cut off where a read ends — runs nothing ("press Enter again to run it"), and an
+  Enter that came with a paste sends nothing at all. A paste mark inside a paste is taken out, so a paste cannot end
+  itself early and type the rest as keys. "In sight" is judged against the rows the window really leaves the box —
+  under the jobs listed there, in a window four rows tall — and a `!` line holding `�` is not run.
+- **Never a yes to a memory that is not on the screen.** "Keep this in memory?", "Forget this memory?" and "Replace
+  this memory?" — the last two asked as themselves, not as a command to run — take `y` only when every word of the
+  memory, and of what would replace it (shown first), is in the panel. In a window too small for that the whole of it
+  is put in the scrollback above, the panel counts what it left out, and `y` says what it waits for; `n` and Esc
+  always answer. The question stays inside the window down to 30×8.
+- **A paste is sent as the box shows it.** Colour codes, a title sequence, a bell, a NUL or an invisible filler copied
+  with a program's output were hidden in the box and sent to the model; they are taken out, and the row says how
+  many — the same in a refusal's reason and on the settings page. An escape left open takes itself out, not the
+  words after it; a line separator (U+2028) is a line's end. What changes how words read stays: the joiners of an
+  emoji, the non-joiner of Persian, Telugu and Hindi, the Arabic number signs, the tag letters of England's flag.
+- **A question's rows hang under its words.** A row its words filled exactly sent the next one a column further in.
+- **The command line**: a subcommand mistyped is named with the one it is nearest to (`sumo job lsit` → "did you mean
+  "list"?", `sumo route expalin`, `sumo backup restor`) where the whole usage came back; an error that carries a
+  usage is folded at 100 columns as `--help` is (one was 422 wide); `-n=3` is `-n 3`, not a word of the query;
+  `sumo version`, `doctor`, `setup`, `help <command>` and `chat` refuse words they would drop, and so does every
+  subcommand of `job`, `project`, `memory`, `mcp` and `backup` — `sumo job abandon 3 4` abandoned j3 and said nothing
+  of j4; a flag a subcommand has no use for is refused with where it goes (`sumo job list --project other` listed
+  every project's jobs); `sumo gate <id> off` takes nothing after it; `sumo project add ""` registered the folder
+  you stood in; `-n`, `--days`, `--budget` and `--limit` take a whole number up to 1,000,000 (a longer one reached
+  SQLite as "datatype mismatch"); an id too long to be one is said back as typed, not as `m1e+21`; `sumo mcp` no
+  longer offers the flags of the `mcp add` that moved to the settings page.
+  A count is digits and nothing else (`1e3`, `0x10` and ` 5` were each taken for one) and `--attempts` is 2 or 3 as
+  written; `--from-file` that is missing, empty, a folder, a pipe or a device, and `--bin-dir` that is not there, are refused before
+  anything is written, and `--from-file ""` is never stdin; `--reviews` beside `--attempts`, `--tests-may-change`
+  for a scout and `--accept` where nothing is taken on trust are refused, not dropped.
+- **`--json`** on `sumo history <id>` (`{ "history": [...] }`), `sumo mcp [list]` (`{ "servers": [...] }`, names of
+  what a server is given, never values), `sumo cost` (`{ "cost": ... }`) and `sumo job stats` (`{ "routes": [...] }`).
+  `sumo help <command>` names every option the command takes — `history --json`, `export --md`, `job --from-file`
+  were not in it — and a test holds the help and the completion to the same options.
+- **`sumo completion zsh`** prints a zsh completion written from the same tables the commands are read by: every
+  command, its subcommands, its options. `sumo completion zsh > ~/.zfunc/_sumo`, or `source <(sumo completion zsh)`.
+- **Nothing runs after a job closes.** A call that followed `finish` or `ask` in the same reply still ran: an edit
+  landed after the checks had passed and the job was `DONE` on a tree nobody verified, or a file was made on a guess
+  while you were being asked. Such a call is now answered "not run".
+- **A brief's check is judged by its own exit status.** `npm test 2>&1 | tail -20` ends as `tail` does, and passed
+  over a red suite. A check behind a pipe, a `;`, `||` or a lone `&`, with a substitution or a redirect, behind `env`
+  or `nice` in front of a word that proves nothing, handed to `sh -c`, or quoted under a later heading is no longer
+  taken for the check — the `DONE` is left for you, as with no check at all. `2>&1` and `&&` stay; an apostrophe
+  in an argument (`-t "doesn't crash" | grep -v …`) no longer hides the pipe after it. A script of the
+  project run by its path (`./scripts/check.sh`) is a check in one word; in the fence a `#` line is a comment, and a
+  fence holding a line of prose (`expect 0 failures`) is not a list of checks; `TRUE` and `Echo` are `true` and `echo`.
+- **A check that never passed is not "flaky".** One that failed twice when the job began, with an error line that
+  differed between the runs (a temporary path, a pid), was recorded flaky — and then closed a job that changed
+  nothing, or whose brief named that very check as its proof. It now has to pass, as an already-failing one does.
+  Where such a check fails in a way no earlier run names, a new failure cannot be told from the old: the `DONE` is
+  left for you to accept, not refused for good. And a job that worked only in files git ignores is not told "no work
+  was done": that too is left for you.
+- **The folder offered for the session is the one the command named.** A line a command merely printed — a page it
+  showed that read like a refusal of `~/Documents` — could have that folder offered, on a command that only read and
+  ended well; so could a folder whose name only began the same, and a refused path with a space in it was cut at the
+  space and another folder offered (`Projects` for `Projects Old`). The path is now read whole, and counts only when
+  the command names it or a folder above it — or it is the first folder `mkdir -p ~/app/src/lib` has to make. A new
+  folder directly in your home, opened with `d`, is really opened — it was asked about a second time — and
+  `~/applications` is `~/Applications`.
+- **Every place the shell may write is the folder it was.** A tool cache (`~/.npm`, `~/Library/Caches`) or the
+  temporary folder could be moved aside and a link to your home put in its place: the home was then writable, to the
+  next command and to every chat after. Each such place is now resolved once and held to that: one that has become a
+  link, or lies below one, is closed for the session and the model is told; the shell cannot remove or rename the
+  root of any of them (what is inside is its to move and delete as before); and a cache that is a link when sumo
+  starts — kept on another disk — is written where it leads only if that is not your home, a folder above it, a
+  guarded place, or a dot-folder, `Library` or `Applications` of the home.
+- **A folder opened for the session is that folder, and no other.** It stood for whatever its path led to when the
+  next command ran: replaced by a link to your home, it made the whole home writable. It is now pinned to what it
+  was when you said yes — become a link, or lying below one, it is closed again and the next write there is asked
+  about afresh — and the shell cannot remove it or move it aside.
+- **A folder opened for the session opens no guarded file to the editor.** A `.envrc`, `.npmrc`, `.mcp.json`, an
+  editor's or an agent's settings folder at any depth of it is asked about each time, as the shell is kept from them.
+- **The guard reads a command as the shell will — and no longer refuses ordinary ones.** A command was refused for
+  good, with no question, for a word that only read like a secret: `git commit -m "add .env to gitignore"`,
+  `grep -r "event.key" src`, `node --env-file=.env server.js`, `ssh -i ~/.ssh/id_ed25519 host`, `find . -name "*.pem"`,
+  `git checkout -- .env`, `env | grep PATH`, `declare -f`. A message, a search pattern, a flag that loads a file, a
+  glob nobody expands and git's bookkeeping now run. The other way, the two refusals hold through more spellings: the
+  environment dump by its full path, in capitals, quoted or split by quotes, behind `command`, `nice` or `FOO=1`,
+  after `then` or `{`, sent to a file or handed to a shell; a secret file through a glob or braces that reach it
+  (`cat .e*`, `cat ~/.aws/*`, `cat .e{n,}v`), after a `cd` into its folder, down a pipe into `xargs cat`, or sourced
+  under `set -x`. Held too: `RM -rf ~` and `GIT reset --hard` (the disk runs them), `git -C dir reset --hard` and git
+  behind any of its own options, `git restore --source=… .`, `./` and `:/`. No longer held: a commit message, an
+  `echo` or a search pattern that only says such a command — on a line where nothing could run it —
+  `git rm -r --cached .`, and `git clean -n`. These rules are a net over spellings, not a wall (SECURITY.md).
+  Also no longer refused: a glob over folders (`cat */package.json`, `eslint packages/*/src` — `*` never reaches a
+  dot-folder), variables read from a file (`export $(cat build.vars | xargs)`), a here-document written to a file
+  whatever its lines read like (a Dockerfile's `ENV`, a README that says "never run `git reset --hard`"), and what
+  changes, counts, hashes, encrypts, sends or loads a secret file without showing it (`sed -i … .env`, `grep -q`,
+  `shasum`, `gpg -c`, `scp .env host:`, `tar czf env.tgz .env`, `dotenv -e .env -- …`). Still refused: the same
+  file to the screen (`tar cz .env | base64`, `scp .env /dev/stdout`, `dotenv -f .env list`). `rm -rf` is judged on
+  its targets as the shell hands them over, so a path with a space in it is one path; a destructive git command is
+  held in backticks, with a redirect right after it, or over a line that goes on.
+- **The guard answers at once.** A glob of thirty stars took it seconds and forty stopped the chat; a longer one
+  threw. An open here-document of blank lines, one word repeated, or one long line of output did the same. Each is
+  now read in a moment, and a command over 64 KB is not judged at all: it is put to you as a held command is, and
+  refused where nobody is there.
+- **`sumo … 2>&1` runs.** A single sumo command with `2>&1` after it, a `;` at its end, or a text of several lines in
+  a chain was refused as "not run"; so was any command whose here-document or comment held a line reading like a
+  sumo command (`cat > notes.md <<EOF`), and a sumo command given a home of its own in front
+  (`SUMO_AGENTS_HOME=$(mktemp -d) sumo …`), which now runs in the sandbox like any command. What runs as sumo is
+  still only plain sumo commands; a `?`, `!`, `#` or `*` left bare is told to be quoted.
+- **What git reads to find its config is kept from the shell, not only the config.** The shell could write
+  `.git/commondir` — in the project, in a project with no repository yet, and from a job's worktree into the checkout
+  it came from — and git then took its config from a folder the shell had written: your next `git status` ran a
+  program of its choosing. `commondir`, `gitdir`, `config.worktree`, `info/attributes`, a `.git` that is a file, and
+  a `.git` made where there was none are now read-only to it, in nested repositories and opened folders too; commit,
+  stash, rebase, tag, gc and `git worktree add` work as before. And sumo's own git no longer trusts the repository to
+  say where its config is: it runs nothing in one that says so, and takes away external diffs, textconv, the pager,
+  ssh command, credential helper and the attributes file by flag.
+- **A tool cache made as a link opens nothing.** A cache that lies in a folder you opened (`~/go` opened, `~/go/pkg`)
+  has no standing of its own, and one that was not there when sumo started and turns up as a link is not taken.
+- **`mktemp` and compilers work with `TMPDIR` unset or pointed elsewhere**: the temporary folder macOS gives each
+  user is written whatever the variable says.
+- **Text written to a file and then run is judged as what runs** — `cat > x.sh <<EOF … EOF; bash x.sh`, `tee`, a
+  `cd` in between, `source`, `eval "$(cat <<EOF …)"` — and so is text fed to a shell elsewhere (`ssh host <<EOF`,
+  `docker exec -i app sh <<EOF`, `kubectl exec -i … -- bash`) or to an interpreter (`python - <<EOF` with
+  `os.system("rm -rf ~")`). A file only written, added or shown is not: `echo "rm -rf ~" > note.txt && git add
+  note.txt` runs. Not held any more: a search in `.` (`grep -rn "git reset --hard" .`), `grep -c`, a `--title`,
+  `--body` or `-m` handed to `gh` or git, and the script of `sed` or `awk`.
+- **A brief's check, further.** The check a brief names as its proof is run beside the project's own checks, and has
+  to pass. `xargs …`, `command -v`, `type`, `which`, `PATH=…`, `env -P` and `make -i`/`-n` are no checks (each ended
+  well over a red suite); `make <target>` is one only when the makefile has the target; `timeout N` in front is taken
+  off, as the shell tool takes it off — sumo keeps its own limit.
+- **Reading what a command printed costs a moment**, however much it printed: the first few lines that read like a
+  refusal, a few names of each. A page of a thousand such lines took twelve seconds. 64 KB of spaces, of
+  here-documents or of a database client's name are judged in milliseconds.
+- **Where a job's change lands is judged path by path.** A job in a worktree could have its change written outside
+  the project: the project held a link git does not track (`x.log -> ~/Library/LaunchAgents`, ignored), the change
+  added `x.log/com.evil.plist`, git's plain apply refused it — and that refusal sent sumo on to a three-way merge,
+  which follows the link. Before anything is applied now, every path of the change is looked at in the real project:
+  through a link, onto a link, into a git directory or out of the project, none of it is applied, the tree and the
+  patch are kept, and the note says which path and which link. A link in the project is copied into a worktree as
+  the link it is (one to a folder stopped the worktree being made).
+- **Guarded files in a job's change are asked about.** A `.envrc`, `.npmrc`, `.mcp.json`, an editor's or an agent's
+  settings folder — at any depth — in a change brought back from a worktree is not landed unasked: in the chat you
+  are asked once, with the files named (y applies the whole change, n keeps the tree and the patch); from a terminal
+  the tree and the patch are kept and the command that applies them is said. The verdict flags them too.
+- **A guess that would replace a memory of yours shows both.** `sumo add … --supersedes m7` from the model's shell
+  was asked as "Keep this in memory?" with the new text alone, and a y retired your own m7 unseen. It is asked as
+  "Replace this memory?" now: yours, and what would replace it. n rejects the guess and leaves yours as it was.
+- **A `.git` that is a FIFO or a link to a device no longer stops sumo**, in the project or a folder above it: it
+  is looked at before it is read, and no git is run there.
+- **A job starts though a file was saved with nothing changed in it.** An editor that saves on focus, or a `touch`,
+  moves a tracked file's time and not its words; git then called it changed, `git stash create` made a stash of
+  nothing and failed, and no worktree was made — so no job. git is told to look first.
+- **Text on stdin is waited for.** A brief longer than the pipe's buffer, written to `sumo job new` on a busy
+  machine, was lost with `EAGAIN`: stdin is read to its end, in pieces, for `job new|note|ask|answer|tell|finish`,
+  `learn` and the hooks.
+- **Sumo's own git is one git.** The worktree code, the project scan and the `@` file list refuse a repository that
+  says its config is elsewhere, as jobs and verdicts already did.
+- **The Anthropic SDK is 1.10.0** (from 1.8.0), as Dependabot proposed; the range sumo asks for is unchanged.
+
 ## 0.8.2 — 2026-11-19
 
 - **The scorecard is written by a model, not by code that knows each vendor's spelling.** `/scorecard` has the

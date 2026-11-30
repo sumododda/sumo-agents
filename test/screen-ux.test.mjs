@@ -534,7 +534,8 @@ test('the commands say what they do for you; /model answers as the status row do
     await shows(/┃ \/model\n {2}⎿ {2}opus · high/, 'the route, as the status row says it');
     assert.doesNotMatch(tty.screen(), /opus\/high/);
     await tty.type('/model ');
-    await shows(/❯ auto +the router picks/, 'the models, each with what it is for');
+    // None is picked until an arrow or Tab picks it: Enter on `/model ` says the route, it does not change it.
+    await shows(/\n {4}auto +the router picks/, 'the models, each with what it is for');
     assert.match(tty.screen(), /\n {4}opus +hard[^\n]*\(current\)/, `the one in use, marked:\n${tty.screen()}`);
     assert.match(tty.screen(), /\n {4}haiku +\S/, 'every one described');
     await tty.type('opus ');

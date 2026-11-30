@@ -184,7 +184,8 @@ test('a worker whose DONE cannot be verified here is told to ask the user to acc
     mkdirSync(dir);
     writeFileSync(join(dir, 'src.js'), SRC);
     addProject(db, dir, { slug: 'unchecked', now: NOW });
-    const { job } = await newJob(db, { project: 'unchecked', title: 'return 2', task: TASK, now: NOW });
+    // Nor does its brief name a command that could stand as one.
+    const { job } = await newJob(db, { project: 'unchecked', title: 'return 2', task: '## Goal\nMake the thing return 2.\n## Check\nnone: read it over.\n', now: NOW });
     const ran = await runFollowed(
       db,
       job.id,

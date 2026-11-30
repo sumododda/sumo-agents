@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ago } from './card.mjs';
 import { heldBy } from './lock.mjs';
-import { Refusal, UsageError } from './memory.mjs';
+import { Refusal, UsageError, wordsHeld } from './memory.mjs';
 import { paths } from './paths.mjs';
 import { redact } from './redact.mjs';
-import { cjkTerms, clip, containing, ftsAllQuery, ftsQuery, head, stem, termsHeld, words } from './text.mjs';
+import { ago, cjkTerms, clip, containing, ftsAllQuery, ftsPrefixQuery, ftsQuery, head, wordAt, words } from './text.mjs';
 import { readBackwards } from './transcript.mjs';
 
 /**
@@ -285,16 +284,22 @@ const JOURNAL = { turn: { table: 'user_turns', fts: 'user_turns_fts', mark: 't' 
 /** How much of a turn or a reply one line of a search shows: the part around the words asked for. */
 const EXCERPT_CHARS = 200;
 const EXCERPT_LEAD = 40;
+/**
+ * How many any-word matches of each half are read before the best are picked: the row holding two of the words can
+ * rank below eight short rows holding one, and cut at eight the search called itself loose with the answer in scope.
+ */
+const ANY_POOL = 200;
 
 /**
  * The stretch of a text that holds the most of the words searched for, on one line: a reply can be pages long, and
- * its first words are seldom where the answer is. A word is looked for by its stem, so "deploys" shows for "deploy".
+ * its first words are seldom where the answer is. A word is looked for as a word, itself or by how it starts
+ * (`wordAt`), so "deploys" shows for "deploy" and "policy" for "policies" — and "art" is not found inside "start".
  */
 function excerpt(text, query) {
   const flat = text.replace(/\s+/g, ' ').trim();
   if (flat.length <= EXCERPT_CHARS) return flat;
   const lower = flat.toLowerCase();
-  const at = [...new Set(words(query))].map((w) => lower.indexOf(lower.includes(w) ? w : stem(w))).filter((i) => i >= 0);
+  const at = [...new Set(words(query))].map((w) => wordAt(lower, w)).filter((i) => i >= 0);
   const within = (from) => at.filter((i) => i >= from && i < from + EXCERPT_CHARS - EXCERPT_LEAD).length;
   const first = at.reduce((best, i) => (best === null || within(i) > within(best) || (within(i) === within(best) && i < best) ? i : best), null) ?? 0;
   const from = Math.max(0, Math.min(first - EXCERPT_LEAD, flat.length - EXCERPT_CHARS));
@@ -302,15 +307,19 @@ function excerpt(text, query) {
 }
 
 /**
- * One half of the journal searched: the rows in scope that hold every word (`every`) or any of them, best first, and
- * how many rows matched per project. The index answers for the words it keeps apart; a Chinese, Japanese or Korean
- * word sits inside a run the index keeps as one word, so it is looked for in the text itself — a row found only that
- * way ranks by the share of those words it holds, the best the index found counting as all of them.
+ * One half of the journal searched: the rows in scope that hold every word (`how` is 'all'), any of them ('any') or
+ * any word starting with one of them ('prefix'), best first, and how many rows matched per project. The index
+ * answers for the words it keeps apart; a Chinese, Japanese or Korean word sits inside a run the index keeps as one
+ * word, so it is looked for in the text itself — a row found only that way ranks by the share of those words it
+ * holds, the best the index found counting as all of them.
  */
-function saidIn(db, kind, query, every, { project, everywhere, since, before, limit }) {
+function saidIn(db, kind, query, how, { project, everywhere, since, before, limit }) {
   const { table, fts, mark } = JOURNAL[kind];
-  const cjk = cjkTerms(query);
-  const match = every ? ftsAllQuery(query) : ftsQuery(query);
+  const every = how === 'all';
+  // By prefix, only what the index holds is asked: a word of Chinese, Japanese or Korean was looked for in the text already.
+  const cjk = how === 'prefix' ? [] : cjkTerms(query);
+  const match = every ? ftsAllQuery(query) : how === 'prefix' ? ftsPrefixQuery(query) : ftsQuery(query);
+  if (!match && cjk.length === 0) return { rows: [], counted: [] };
   const likes = cjk.map(() => `t.text LIKE ? ESCAPE '\\'`);
   const patterns = cjk.map(containing);
   const dated = `${since ? ' AND t.ts >= ?' : ''}${before ? ' AND t.ts < ?' : ''}`;
@@ -345,21 +354,25 @@ function saidIn(db, kind, query, every, { project, everywhere, since, before, li
       if (!known || rank < known.rank) byId.set(row.id, { ...row, rank });
     }
   }
-  const rows = [...byId.values()].map(({ text, ...row }) => ({ kind, ref: `${mark}${row.id}`, ...row, excerpt: excerpt(text, query), held: termsHeld(query, text) }));
-  return { rows, counted };
+  // Counted as the index holds the words, the rows whole still in hand for the words it cannot tell apart.
+  const found = [...byId.values()];
+  const held = wordsHeld(db, fts, query, found, (row) => row.text, { prefix: how === 'prefix' });
+  return { rows: found.map((row) => ({ kind, ref: `${mark}${row.id}`, ...row, held: held.get(row.id) })), counted };
 }
 
 /**
  * The conversations themselves, searched: what the user typed and what sumo answered, where the answer to "what did
  * we say about …" lives when nobody made a memory of it. All the words first; only when no row in scope holds every
- * one is it tried with any of them (`fellBack`); `terms: 'all' | 'any'` asks for one of the two alone.
+ * one is it tried with any of them (`fellBack`); `terms: 'all' | 'any'` asks for one of the two alone, and `'prefix'`
+ * for the words taken as the start of longer ones. Among any-word matches a row holding more of the words comes
+ * first, then the better match — the order within one count of words is the index's own, with nothing blended in.
  *
  * Scope is as memory has it: a row said about no project, and the rows of `project` (a slug); another project's rows
  * are counted in `elsewhere` (`project:<slug>` → how many), never shown, unless `everywhere`. `since` and `before`
  * (ISO times) hold it to when it was said. Each hit is `{ kind: 'turn' | 'reply', ref, id, session_id, ts, project,
  * full_len, excerpt, held, rank }` — `ref` is the id as it is typed (`t481`, `r3`), `excerpt` the part around the
- * words, `held` how many of the search's words the whole text holds. `more` counts what matched in scope past `limit`;
- * `best` is the most `held` among the hits.
+ * words, `held` how many of the search's words the whole text holds, as the index holds them. `more` counts what
+ * matched in scope past `limit`; `best` is the most `held` among the hits.
  */
 export function searchJournal(db, query, { terms, project = null, everywhere = false, since, before, limit = 8 } = {}) {
   if (!ftsQuery(query)) throw new UsageError('nothing to search for');
@@ -367,11 +380,11 @@ export function searchJournal(db, query, { terms, project = null, everywhere = f
   let hits = [];
   let counted = [];
   let fellBack = false;
-  for (const every of terms === 'any' ? [false] : terms === 'all' || !several ? [true] : [true, false]) {
-    const halves = Object.keys(JOURNAL).map((kind) => saidIn(db, kind, query, every, { project, everywhere, since, before, limit }));
-    hits = halves.flatMap((h) => h.rows).sort((a, b) => a.rank - b.rank || (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0) || b.id - a.id);
+  for (const how of terms ? [terms] : several ? ['all', 'any'] : ['all']) {
+    const halves = Object.keys(JOURNAL).map((kind) => saidIn(db, kind, query, how, { project, everywhere, since, before, limit: how === 'all' ? limit : Math.max(limit, ANY_POOL) }));
+    hits = halves.flatMap((h) => h.rows).sort((a, b) => b.held - a.held || a.rank - b.rank || (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0) || b.id - a.id);
     counted = halves.flatMap((h) => h.counted);
-    fellBack = !every && terms !== 'any';
+    fellBack = how !== 'all' && !terms;
     if (hits.length > 0) break;
   }
   const elsewhere = {};
@@ -380,7 +393,8 @@ export function searchJournal(db, query, { terms, project = null, everywhere = f
     if (everywhere || said === null || said === project) inScope += n;
     else elsewhere[`project:${said}`] = (elsewhere[`project:${said}`] ?? 0) + n;
   }
-  const shown = hits.slice(0, limit);
+  // Only what is shown is read for its excerpt: a reply can be pages long.
+  const shown = hits.slice(0, limit).map(({ text, ...row }) => ({ ...row, excerpt: excerpt(text, query) }));
   return { hits: shown, elsewhere, more: inScope - shown.length, fellBack, best: shown.reduce((most, h) => Math.max(most, h.held), 0) };
 }
 
@@ -442,25 +456,29 @@ export function contextBand(tokens) {
 const inK = (tokens) => `${Math.round(tokens / 1000)}k`;
 
 /**
- * What the session is told when it crosses a band. One line, ending with the
- * hint, so a `/compact` can be pasted exactly as it stands. No figure: a count
- * of its own tokens is what makes a model cut its work short; the screen shows it.
+ * What the model is told when the session crosses a band, once per band. The first is for the model alone — work
+ * leaner, and not a word of it to the user: the screen shows the size, and a model told at 60k to "tell the user to
+ * type /handoff" said so in reply after reply (the owner, Nov 29 2026: "handoff keeps on bugging me in every
+ * session"). Only the second reaches the user, as one line at the end of one reply. No figure: a count of its own
+ * tokens is what makes a model cut its work short. Another harness has no /handoff: there the line names its own
+ * commands, and the hint is one a `/compact` can be given as it stands.
  */
-export function contextNudge(band, focus) {
+export function contextNudge(band, focus, harness = 'sumo') {
+  if (band !== 'act') return 'context: large — every request reads all of it again. Hand heavy reading and searching to sub-agents, and keep decisions and open job ids in a note. This is for you alone: the screen shows the user the size, so do not mention it and do not suggest a fresh session.';
   const hint = `hint: focus on ${focus}; keep decisions and open job ids in a note; drop tool output and file contents.`;
-  if (band === 'act') return `context: very large — start fresh now: note where you are (sumo job note; the end of the turn records "Left off"), then tell the user to type /handoff, which carries your hand-off into a fresh session, or /new. ${hint}`;
-  return `context: large — quality drops from here. Finish the piece in hand, then tell the user to type /handoff: a fresh session starts from your hand-off, and the memory block brings the thread back. ${hint}`;
+  const fresh = harness === 'sumo' ? '/handoff carries the work into a fresh session (/new starts bare)' : 'a fresh session (/clear) starts from the memory block, and /compact with the hint below keeps this one going';
+  return `context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that ${fresh}. Say it this once: never in a later reply. ${hint}`;
 }
 
 /**
  * A task just ended: the cheapest moment there is to start a fresh session, if
- * this one has grown enough to be worth it. Null when the newest session stored
+ * this one has grown very large — the band where the user is told at all. Null when the newest session stored
  * no transcript path — how big it is cannot be known, and nothing is guessed.
  */
 export function taskEndedNudge(db) {
   const path = db.prepare(`SELECT transcript_path FROM sessions WHERE id NOT LIKE 'job:%' ORDER BY COALESCE(last_turn_at, started_at) DESC LIMIT 1`).get()?.transcript_path ?? null;
   const use = contextUse(path);
-  if (!use || !contextBand(use.tokens)) return null;
+  if (!use || contextBand(use.tokens) !== 'act') return null;
   return 'this session has grown large and the task just ended — a good moment for /new; the memory block brings the thread back.';
 }
 

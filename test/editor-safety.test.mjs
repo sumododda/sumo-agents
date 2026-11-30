@@ -370,6 +370,30 @@ test('a guarded file is not made through a link in the project to the project: `
   assert.equal(existsSync(join(root, '.husky', '_', 'pre-commit')), false);
 });
 
+test('a folder opened for the session opens no guarded name in it to the editor: a `.envrc`, an editor\'s settings or a tool\'s config at any depth is asked about each time, as the shell is kept from them', () => {
+  const { ctx } = project();
+  const many = realpathSync(mkdtempSync(join(tmpdir(), 'sumo-agents-editor-opened-')));
+  mkdirSync(join(many, 'other'));
+  const opened = { ...ctx, opened: new Set([many]) };
+  // An ordinary file there is written unasked: that is what opening the folder is.
+  assert.equal(runEditor({ command: 'create', path: join(many, 'other', 'notes.txt'), file_text: 'ok\n' }, opened).isError, false);
+  for (const file of ['other/.envrc', 'other/.vscode/tasks.json', 'other/.claude/settings.json', '.npmrc', 'other/deep/.MCP.json', 'other/lefthook.yml']) {
+    const path = join(many, file);
+    const out = runEditor({ command: 'create', path, file_text: 'x\n' }, opened);
+    assert.equal(out.isError, true, `${file} was written with nothing asked`);
+    assert.ok(out.ask?.guarded, `${file} is asked about as a guarded file`);
+    assert.equal(out.ask.directory, null, 'and never opened for the session');
+    assert.equal(existsSync(path), false);
+    // The user's yes is for this one change.
+    assert.equal(runEditor({ command: 'create', path, file_text: 'x\n' }, { ...opened, granted: out.ask.path }).isError, false, file);
+    assert.equal(runEditor({ command: 'str_replace', path, old_str: 'x', new_str: 'y' }, opened).isError, true, 'asked again the next time');
+  }
+  // A link in the opened folder under a guarded name is that name, wherever it leads.
+  writeFileSync(join(many, 'other', 'plain.txt'), 'x\n');
+  symlinkSync(join(many, 'other', 'plain.txt'), join(many, 'other', 'bunfig.toml'));
+  assert.ok(runEditor({ command: 'str_replace', path: join(many, 'other', 'bunfig.toml'), old_str: 'x', new_str: 'y' }, opened).ask?.guarded);
+});
+
 test('/undo writes back only to the file the editor wrote: a link swapped in at its name the moment after the write is not taken for it, so /undo never writes through the link', async () => {
   const { root } = project();
   const guarded = join(root, '.envrc');

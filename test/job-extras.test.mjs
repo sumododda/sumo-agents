@@ -180,6 +180,8 @@ test('a check that passed at the baseline and fails at the end is run once more:
   assert.match(s.sumo(['job', 'baseline', '1']).out, /^`make test` passes$/m);
   assert.deepEqual(p.left(), [], 'a passing check is not run again');
 
+  // The work: on the very tree the baseline passed on, the check would not be run again at all.
+  writeFileSync(join(p.dir, 'src.js'), 'export const thing = 3;\n');
   p.runs(['fail', 'pass']);
   const verdict = s.sumo(['job', 'verify', '1']);
   assert.match(verdict.out, /^j1 would be accepted as DONE:/, verdict.out);

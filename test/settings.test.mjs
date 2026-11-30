@@ -514,3 +514,49 @@ test('sumo config closed while a model downloads says so, and waits for it rathe
     assert.deepEqual(await ran, ['saved: local model Qwen3-4B-Q4_K_M → Other-8B'], 'said once it is here');
   });
 });
+
+test('opened from a chat that /model moved, the page says which model and effort that chat is on, beside the ones saved', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const p = page({ live: { route: () => {}, current: () => ({ model: 'haiku', effort: 'low' }), servers: () => [], left: () => '' } });
+    onRow(p, 'Model');
+    assert.match(shown(p), /│ › Model +‹ opus ›/, 'the row is the saved one');
+    assert.match(shown(p), /\n {2}this chat is on haiku, by \/model · the model chats run on/, `and the chat's own is said under the frame:\n${shown(p)}`);
+    onRow(p, 'Effort');
+    assert.match(shown(p), /\n {2}this chat is on low, by \/model · how much the model thinks/, shown(p));
+    onRow(p, 'Notify');
+    assert.doesNotMatch(shown(p), /this chat is on/, 'said of the two rows /model moves, no other');
+    // A chat on what is saved has nothing to add.
+    const same = page({ live: { route: () => {}, current: () => ({ model: 'opus', effort: 'medium' }), servers: () => [], left: () => '' } });
+    onRow(same, 'Model');
+    assert.doesNotMatch(shown(same), /this chat is on/);
+  });
+});
+
+test('in a narrow window a hint goes on under itself instead of losing its end, and the keys keep the one that closes the page', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const p = page();
+    onRow(p, 'Spend notice');
+    const at80 = shown(p, { columns: 80 });
+    assert.match(at80, /\n {2}what a chat may cost before the screen says so, once — ←→ by \$1 or type it, 0\n {2}for never\n/, `the hint whole, on two rows:\n${at80}`);
+    for (const row of at80.split('\n')) assert.ok([...row].length <= 80, `inside the window: ${row}`);
+    const at40 = shown(p, { columns: 40 }).split('\n');
+    assert.match(at40.at(-1), /^ {2}↑↓ move · ←→ change · esc close$/, `the keys there is room for, and how to leave:\n${at40.join('\n')}`);
+    assert.match(shown(p, { columns: 100 }), /↑↓ move · ←→ change · enter edit · ⌫ default · esc close/, 'all of them where they fit');
+  });
+});
+
+test('at 40 columns a hint takes the rows it needs: nothing of it is cut, and the page gives up rows of its own to stay inside the window', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const p = page({ live: { route: () => {}, current: () => ({ model: 'sonnet', effort: 'medium' }), servers: () => [], left: () => '' } });
+    for (const row of ['Model', 'Spend notice', 'Review', 'Sandbox']) {
+      onRow(p, row);
+      const screen = shown(p, { columns: 40, rows: 20 });
+      const foot = screen.slice(screen.lastIndexOf('╯') + 2);
+      assert.doesNotMatch(foot, /…/, `${row}: the hint whole:\n${screen}`);
+      assert.ok(screen.split('\n').length <= 20, `${row}: inside twenty rows:\n${screen}`);
+      for (const line of screen.split('\n')) assert.ok([...line].length <= 40, `${row}: inside the window: ${line}`);
+    }
+    onRow(p, 'Spend notice');
+    assert.match(shown(p, { columns: 40, rows: 20 }), /\n {2}what a chat may cost before the screen\n {2}says so, once — ←→ by \$1 or type it, 0\n {2}for never\n/);
+  });
+});

@@ -1228,7 +1228,9 @@ test('a job closes, notes and reads memory with tools of its own: each runs the 
         reply('tool_use', [call('t3', 'finish', { status: 'DONE' }), call('t4', 'finish', { status: 'DONE', report: "## Summary\nthe cron's in UTC\n## Learned\nnone" })]),
         reply('end_turn', [{ type: 'text', text: 'closed' }]),
       ]);
-      const outcome = await runJob(db, id, { send, now: () => NOW });
+      // Once the job has closed itself nothing more is sent: what its last calls were answered with is heard as the run hears it.
+      const answered = new Map();
+      const outcome = await runJob(db, id, { send, now: () => NOW, onResult: (made, result) => answered.set(made.id, result) });
 
       const [found, flaggy, noted] = seen[1].messages.at(-1).content;
       assert.match(found.content, /briefing cron runs in UTC/);
@@ -1236,12 +1238,12 @@ test('a job closes, notes and reads memory with tools of its own: each runs the 
       assert.match(flaggy.content, /nothing in memory for: -n timezone|UTC/, 'a query that looks like a flag is still words to search for');
       assert.equal(noted.is_error, false, noted.content);
       assert.match(readFileSync(join(paths().jobs, String(id), 'notes.md'), 'utf8'), /found the cron; next: it's timezone/, 'the words reach the job as written, quotes and all');
-      const [incomplete, closed] = seen[2].messages.at(-1).content;
-      assert.equal(incomplete.is_error, true);
+      const [incomplete, closed] = [answered.get('t3'), answered.get('t4')];
+      assert.equal(incomplete.isError, true);
       assert.match(incomplete.content, /finish is missing what it needs: \["status","report"\]/);
-      assert.equal(closed.is_error, false, closed.content);
+      assert.equal(closed.isError, false, closed.content);
       assert.equal(outcome.job.status, 'done');
-      assert.equal(seen.length, 3, 'a job that closed itself is not told to close it');
+      assert.equal(seen.length, 2, 'a job that closed itself is not told to close it, nor sent anything more');
       assert.match(readFileSync(join(paths().jobs, String(id), 'report.md'), 'utf8'), /the cron's in UTC/);
       assert.deepEqual(readdirSync(join(paths().jobs, String(id))).filter((f) => f.startsWith('.')), [], 'nothing the tools wrote is left behind');
     } finally {

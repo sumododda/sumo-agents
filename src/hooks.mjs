@@ -1,7 +1,7 @@
 import { card } from './card.mjs';
 import { getMeta, openDb, setMeta, tx } from './db.mjs';
 import { backup } from './export.mjs';
-import { guardCommand, guardPath } from './guard.mjs';
+import { guardAsk, guardCommand, guardPath } from './guard.mjs';
 import { autoGuides, firingGuides, matchGuide, renderGuide } from './guides.mjs';
 import { appendLog } from './logs.mjs';
 import { expireUnusedGotchas, GOTCHA_UNUSED_DAYS } from './memory.mjs';
@@ -54,7 +54,9 @@ const isRead = (tool) => tool === 'read' || tool === 'view';
 
 /** The guard, first and without memory: a destructive command or a secret file is refused on sight. */
 function earlyRefusal(e) {
-  if (e.toolName === 'bash' && e.command) return guardCommand(e.command, { cwd: e.cwd }) ?? '';
+  // In sumo's own chat and jobs the shell tool guards itself, and puts what is the user's to decide to the user as a
+  // question (runBash); here that command is let through to it. Another harness has no such question: refused on sight.
+  if (e.toolName === 'bash' && e.command) return e.harness === 'sumo' && guardAsk(e.command, { cwd: e.cwd }) ? '' : (guardCommand(e.command, { cwd: e.cwd }) ?? '');
   if (isRead(e.toolName) && e.path) return guardPath(e.path) ?? '';
   return '';
 }
@@ -82,7 +84,7 @@ function sizeNudge(db, e, now) {
   const slug = `context:${band}`;
   if (db.prepare('SELECT 1 FROM session_injections WHERE session_id = ? AND slug = ?').get(e.sessionId, slug)) return '';
   markInjected(db, e.sessionId, slug, now);
-  return contextNudge(band, focusOf(db, e.sessionId));
+  return contextNudge(band, focusOf(db, e.sessionId), e.harness);
 }
 
 /**
@@ -165,7 +167,8 @@ const HANDLERS = {
     }
 
     // The questions put to the user are this session's: about everything, or the project it was started in.
-    return prime(db, { now, project: currentProject(db, e.sessionId) ?? (e.cwd ? projectAt(db, e.cwd) : null) });
+    // And they are written on it: a yes typed in this conversation may answer what its block asked.
+    return prime(db, { now, session: e.sessionId, project: currentProject(db, e.sessionId) ?? (e.cwd ? projectAt(db, e.cwd) : null) });
   },
 
   prompt(db, e, now) {
@@ -193,7 +196,7 @@ const HANDLERS = {
         logFailure('prompt rescan', cause);
       }
       // Its questions come with it, unless the block this session started with asked them: a session started inside the project.
-      cards.push(card(db, slug, { now, asks: slug !== (e.cwd ? projectAt(db, e.cwd) : null) }));
+      cards.push(card(db, slug, { now, session: e.sessionId, asks: slug !== (e.cwd ? projectAt(db, e.cwd) : null) }));
     }
     // The turn was stamped before its own words were read: one that names a project is about that project.
     if (here || named.length > 0) db.prepare('UPDATE user_turns SET project = ? WHERE id = ?').run(currentProject(db, e.sessionId), turn);

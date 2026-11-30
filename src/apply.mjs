@@ -2,7 +2,7 @@ import { tx } from './db.mjs';
 import * as memory from './memory.mjs';
 import { line } from './render.mjs';
 import { addCheckpoint, currentProject, outsideReadsOf } from './sessions.mjs';
-import { asksForWork, coverage, overlap, saysAs, sharedStems, standsAlone, words } from './text.mjs';
+import { asks, asksForWork, coverage, LINE_BREAK, LINE_ENDS, LONG_TURN_CHARS, LONG_TURN_OWN, midLongTurn, overlap, paragraphsOf, PASTED_LINES, saysNearly, sharedStems, spaced, standsAlone, words } from './text.mjs';
 
 /**
  * The only door through which a model's suggestion becomes a memory.
@@ -24,7 +24,7 @@ import { asksForWork, coverage, overlap, saysAs, sharedStems, standsAlone, words
  * The rules below as a version: part of the extractor's version (ledger.mjs), so memories derived under other rules
  * can be told apart and rebuilt. Bump it whenever what is accepted, dropped or replaced here changes.
  */
-export const APPLY_RULES = '2026-11-18.7';
+export const APPLY_RULES = '2026-11-29.5';
 
 const STATED_TYPES = ['preference', 'fact', 'decision'];
 const BODY_MAX = 300;
@@ -46,13 +46,6 @@ const SAME_MATTER = 0.75;
 const QUOTE_MAX_WORDS = 40;
 /** A memory the chat saved from a turn is in what is filed from that turn when this share of its words is. */
 const SAID_HERE = 0.8;
-/** A turn of this many lines or more holds something pasted: only its first and last line are taken as the user's own. */
-const PASTED_LINES = 3;
-/** What stands for a line break in a memory's one line: a paragraph of several lines is kept as it was typed, on one. */
-const LINE_BREAK = ' / ';
-/** A turn past this length is mostly something pasted: only what opens or closes it is taken as the user's own. */
-const LONG_TURN_CHARS = 1500;
-const LONG_TURN_OWN = 500;
 /** "use eslint for linting" / "use biome for linting": three words of four. Close enough to ask about, too different to call a repeat. */
 const LOOKS_ALIKE = 0.7;
 
@@ -78,46 +71,19 @@ class Rejected extends Error {}
 class Known extends Rejected {}
 
 const normalize = (text) => text.toLowerCase().replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim();
-/** Runs of space made one, and nothing else: how the user's words are stored. */
-const spaced = (text) => text.replace(/\s+/g, ' ').trim();
 /** Case and the shape of quote marks aside, letter for letter: a place in the one is the same place in the other. */
 const folded = (text) => {
   const lower = text.toLowerCase().replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
   return lower.length === text.length ? lower : text;
 };
 
-/**
- * A turn as its paragraphs — the blocks between blank lines, the whole turn when it has none — each with its lines
- * (their spaces made one, and where each starts in the turn), whether it holds something pasted (a fenced code
- * block, a line quoted with `>`), and its `body`: the paragraph whole, as typed, its line breaks written " / ".
- *
- * sumo cuts nothing out of what the user typed: every cut that was tried — the sentence, the line, the words after
- * "e.g." — at some point kept the half that said the opposite ("Things I never want you to do:" over a list; "Don't.
- * Ever. Push straight to main."). A turn that fits in one memory is stored whole; of a longer one, a paragraph that
- * stands by itself (`placeOf`).
+/*
+ * A turn is read as its paragraphs (`paragraphsOf` in text.mjs, where `saysAs` holds the model's shell to the same
+ * lines). sumo cuts nothing out of what the user typed: every cut that was tried — the sentence, the line, the words
+ * after "e.g." — at some point kept the half that said the opposite ("Things I never want you to do:" over a list;
+ * "Don't. Ever. Push straight to main."). A turn that fits in one memory is stored whole; of a longer one, a
+ * paragraph that stands by itself (`placeOf`).
  */
-function paragraphsOf(text) {
-  const paragraphs = [];
-  let current = null;
-  let at = 0;
-  let fenced = false;
-  for (const raw of text.split('\n')) {
-    const start = at;
-    at += raw.length + 1;
-    const fence = /^\s*(?:```|~~~)/.test(raw);
-    // A blank line ends a paragraph — not inside a code block, which is one thing however it is spaced.
-    if (!raw.trim() && !fenced) {
-      current = null;
-      continue;
-    }
-    if (!current) paragraphs.push((current = { lines: [], pasted: false }));
-    if (fence || fenced || /^\s*>/.test(raw)) current.pasted = true;
-    if (fence) fenced = !fenced;
-    if (raw.trim()) current.lines.push({ start, text: spaced(raw) });
-  }
-  for (const p of paragraphs) p.body = p.lines.map((l) => l.text).join(LINE_BREAK);
-  return paragraphs;
-}
 
 /** What opens a list item: a dash, a star, a bullet, a plus, a number. */
 const LIST_ITEM = /^(?:[-*•+]|\d+[.)])\s/;
@@ -157,7 +123,7 @@ function placeOf(text, quote) {
       if (p.pasted) why.pasted = true;
       else if (lines.length >= PASTED_LINES && line !== lines[0] && line !== lines.at(-1)) why.inner = true;
       else if (fits) return { paragraph: whole };
-      else if (text.length > LONG_TURN_CHARS && ends > LONG_TURN_OWN && starts < text.length - LONG_TURN_OWN) why.middle = true;
+      else if (midLongTurn(text.length, starts, ends)) why.middle = true;
       // One too long to keep is said to be that, below: the reason that needs no reading of its first letter.
       else if (p.body.length <= BODY_MAX && !standsApart(paragraphs, i)) why.leaning = true;
       else return { paragraph: p.body };
@@ -189,8 +155,41 @@ function cleanBody(op) {
   return body;
 }
 
+/** A sentence of its own that only asks whether the one before was heard: "Got it?", "Ok?", "Is that clear?". */
+const TAG = /(?<=[.!]["'”’)\]]*)\s+(?:is\s+that\s+)?(?:ok(?:ay)?|right|got\s+it|clear|understood|agreed|deal|makes?\s+sense|sounds?\s+good)\?["'”’)\]]*$/i;
+/** How a sentence opens when it asks, with or without its question mark. */
+const OPENS_ASKING = /^(?:so\s+|and\s+|but\s+)?(?:do|does|did|is|are|am|was|were|should|shall|can|could|would|will|have|has|what|why|how|when|where|who|which)\b/i;
+/**
+ * A paragraph as it is judged, without such a closing tag: "Always squash before merging. Got it?" states a rule and
+ * was dropped as a question. Only a sentence of its own goes — "always squash on trunk, ok?" asks — and never after a
+ * sentence that opens as a question does. What is stored is the paragraph, tag and all.
+ */
+function withoutTag(paragraph) {
+  const rest = paragraph.replace(TAG, '');
+  return rest === paragraph || OPENS_ASKING.test(rest.split(/(?<=[.!?])\s+| \/ /).at(-1)) ? paragraph : rest;
+}
+
+/** A value an operation may carry where text or a number is read: never an object, whose own toString is the file's to write. */
+const isPlain = (value) => value === undefined || value === null || ['string', 'number', 'boolean'].includes(typeof value);
+/** What of an operation is read as text or a number. */
+const PLAIN_FIELDS = ['op', 'type', 'scope', 'project', 'turn', 'quote', 'body', 'topic', 'old', 'note', 'done', 'next'];
+
 /** A turn's number as a model writes it: 12, or "t12" copied whole from the tag. */
-const turnOf = (raw) => Number(/^t?(\d+)$/i.exec(String(raw ?? '').trim())?.[1] ?? NaN);
+export const turnOf = (raw) => (isPlain(raw) ? Number(/^t?(\d+)$/i.exec(String(raw ?? '').trim())?.[1] ?? NaN) : NaN);
+
+/** Until then sumo's own chat kept a pick from an ask panel as a turn of the user's: "<the model's question> → <the model's option>". */
+// A week past the day 0.9.0 was made, since a home on 0.8.2 keeps recording picks until it is upgraded.
+const PICKS_KEPT_UNTIL = '2026-12-08T00:00:00.000Z';
+/**
+ * Whether a turn is such a pick: one line with an arrow in it, from sumo's own chat (harness `sumo` — another
+ * harness's turns come through its hooks, typed), recorded before the chat stopped keeping them. Both sides of the
+ * arrow are the model's words: nothing is cited from it, and it is never the user's latest message. No migration —
+ * the journal keeps what it kept; it is only not taken for theirs.
+ */
+export function legacyPick(db, turn) {
+  if (typeof turn?.ts !== 'string' || turn.ts >= PICKS_KEPT_UNTIL || !/^[^\n]+ → [^\n]+$/.test(String(turn.text ?? '').trim()) || LINE_ENDS.test(String(turn.text).trim())) return false;
+  return db.prepare('SELECT harness FROM sessions WHERE id = ?').get(turn.session_id)?.harness === 'sumo';
+}
 
 /**
  * What the user stated, in their words: the turn a model names, its quote, and — as the memory's body — the whole
@@ -199,10 +198,11 @@ const turnOf = (raw) => Number(/^t?(\d+)$/i.exec(String(raw ?? '').trim())?.[1] 
  * shown is one turn's words under another's number, and which turn a statement came from is what a memory cites.
  * Throws why it is not kept; nothing that cannot be shown to be the user's own words is kept in any state.
  */
-function stated(op, turns) {
+function stated(db, op, turns) {
   const not = (why) => new Rejected(`not the user's words, not kept — ${why}`);
   const turn = turns.get(turnOf(op.turn)) ?? null;
   if (!turn) throw not('it names no turn the model was shown');
+  if (legacyPick(db, turn)) throw not('a pick from options the model wrote, recorded as a turn before 0.9.0');
   if (typeof op.quote !== 'string' || !op.quote.trim()) throw not('no quote given');
   // The words, without the quote marks or the full stop a model may put round them.
   const said = op.quote.trim().replace(/^["'“‘]+|["'”’]+$/g, '').replace(/[.!?]+$/, '');
@@ -214,12 +214,13 @@ function stated(op, turns) {
   if (place.why) throw not(place.why);
   const { paragraph } = place;
   // Asked, not stated — also when it holds the words of a rule: "Do I want you to always force-push to main?".
-  if (/\?["'”’)\]]*$/.test(paragraph)) throw new Rejected('the quote is from a question; it states nothing');
+  const judged = withoutTag(paragraph);
+  if (asks(judged)) throw new Rejected('the quote is from a question; it states nothing');
   // The words being the user's is not enough: asked to describe or fix something, the user stated nothing that lasts.
   // Judged on the quote and on the whole paragraph it came from, so a quote cut short of its "delegate" proves no more than what it sits in.
-  if (asksForWork(said) || asksForWork(paragraph)) throw new Rejected('the quote is from a sentence that asks for work or an answer; it states nothing that lasts');
+  if (asksForWork(said) || asksForWork(judged)) throw new Rejected('the quote is from a sentence that asks for work or an answer; it states nothing that lasts');
   // Nor is agreeing: "ok that plan sounds good" is the user's, and the plan was the assistant's.
-  if (!standsAlone(paragraph)) throw new Rejected('the sentence agrees or points at something said elsewhere, and says nothing by itself');
+  if (!standsAlone(judged)) throw new Rejected('the sentence agrees or points at something said elsewhere, and says nothing by itself');
   // Whole, or not at all: a part of it can say the opposite of it ("it is not the case … that we always deploy on
   // fridays without review"). What was said stays in the journal.
   if (paragraph.length > BODY_MAX) throw new Rejected(`the paragraph is over ${BODY_MAX} characters: too long to keep whole, and a part of it is not what was said — it stays in the journal, where sumo search finds it`);
@@ -270,7 +271,7 @@ function savedFromTurn(db, turnId, scope, body, exclude, quote) {
  * A memory the user let go — forgot or rejected — after the turn in hand was said, that this sentence would bring
  * back: one drawn from the same words of this very turn — its quote holds this one's, or this one's holds its, so
  * the other sentences of the turn are not let go with it — or one that says what the sentence says: the same words,
- * or nearly the same either way (`saysAs`). Sharing words is not saying it: "slate uses bun for installs now" is the correction of a
+ * or nearly the same either way (`saysNearly`). Sharing words is not saying it: "slate uses bun for installs now" is the correction of a
  * forgotten "slate uses pnpm for installs", and was dropped as it. In every scope: let go under one, it does not come back under
  * another. Reading a conversation again must not return what they threw out; said again later, it is theirs again.
  * Only the user's letting go counts, never a rebuild's, a migration's or a trap's expiry.
@@ -290,7 +291,7 @@ function letGo(db, body, turn, quote) {
   const sameWords = (m) => m.source_turn === turn.id && Boolean(m.source_quote) && (said.includes(normalize(m.source_quote)) || normalize(m.source_quote).includes(said));
   // Saved from this turn by the chat, which keeps no quote: let go, it takes with it whatever of the turn holds its words.
   const savedHere = (m) => m.source_turn === turn.id && !m.source_quote && coverage(m.body, body) >= SAID_HERE;
-  return gone.find((m) => sameWords(m) || savedHere(m) || statementOf(m.body) === statementOf(body) || saysAs(body, m.body) || saysAs(m.body, body)) ?? null;
+  return gone.find((m) => sameWords(m) || savedHere(m) || statementOf(m.body) === statementOf(body) || saysNearly(body, m.body) || saysNearly(m.body, body)) ?? null;
 }
 
 /**
@@ -322,7 +323,7 @@ function noteJudged(db, a, b, label, now) {
  */
 function addStated(db, op, ctx, { supersedes, beside, why = ctx.refused, pending } = {}) {
   if (!STATED_TYPES.includes(op.type)) throw new Rejected(`type "${op.type}" cannot come from a model — one of: ${STATED_TYPES.join(', ')}`);
-  const { turn, body, quote } = stated(op, ctx.turns);
+  const { turn, body, quote } = stated(db, op, ctx.turns);
   // No scope given: what was said in the middle of work on a project belongs to that project.
   const focus = op.scope === undefined ? currentProject(db, turn.session_id) : null;
   const { scope, project } = resolveScope(db, focus ? `project:${focus}` : op.scope);
@@ -437,7 +438,7 @@ function reachOf(db, scope) {
 }
 
 /** A memory id as a person or a file writes it — 12 or "m12" — or NaN; the passes' schema gives numbers, `sumo apply` may not. */
-const idOf = (raw) => Number(/^m?(\d+)$/.exec(String(raw ?? '').trim())?.[1] ?? NaN);
+const idOf = (raw) => (isPlain(raw) ? Number(/^m?(\d+)$/.exec(String(raw ?? '').trim())?.[1] ?? NaN) : NaN);
 
 const HANDLERS = {
   add: (db, op, ctx) => addStated(db, op, ctx),
@@ -451,7 +452,7 @@ const HANDLERS = {
     // reach: a rule said for one project leaves the one that holds everywhere, and the one of another project, in force.
     const reach = op.scope ? reachOf(db, op.scope) : (old?.scope ?? null);
     // Compared as the user's own words, the paragraph that would be stored — never as a model worded it.
-    const { body, turn } = stated(op, ctx.turns);
+    const { body, turn } = stated(db, op, ctx.turns);
     const related = old?.state === 'active' && old.type !== 'procedure' && (reach === old.scope || reach === 'global') && aboutOneThing(body, old.body);
     if (!related) return addStated(db, { ...op, type }, ctx);
     const next = { ...op, scope: op.scope ?? old.scope, type };
@@ -551,8 +552,11 @@ function applyEach(db, ops, ctx, refused = null) {
   const run = { ...ctx, refused, pairs: [], filed: [] };
   const allowed = OPS_BY_SOURCE[ctx.source] ?? [];
   ops.forEach((op, index) => {
-    const name = op?.op;
+    // A name that is not text is no name: said as "?", and never read as one (`{ "op": { "toString": "add" } }` once ended the whole file).
+    const name = typeof op?.op === 'string' ? op.op : undefined;
     try {
+      const odd = op !== null && typeof op === 'object' ? PLAIN_FIELDS.find((field) => !isPlain(op[field])) : undefined;
+      if (odd) throw new Rejected(`its "${odd}" is not text`);
       if (!allowed.includes(name)) throw new Rejected(`operation "${name}" is not allowed from ${ctx.source}`);
       // A rewrite too wide to take: from a file of operations the replacement is dropped whole; the pass that read the
       // conversation keeps what the user said and retires nothing (`supersede`).

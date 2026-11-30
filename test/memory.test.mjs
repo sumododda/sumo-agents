@@ -90,7 +90,7 @@ test("one project's memory never appears in another project's search — only a 
     const out = s.sumo(args).out;
     assert.match(out, /^nothing in memory for/);
     assert.doesNotMatch(out, /REDIS_URL/);
-    assert.match(out, /matches in other projects, not shown: simba \(1\)/);
+    assert.match(out, /^all the words: simba \(1\) — search there with --project simba$/m, 'every word is in simba: a count, and where to look');
   }
 
   assert.match(s.sumo(['search', 'integration tests redis', '--project', 'simba']).out, /REDIS_URL/);
@@ -390,4 +390,93 @@ test('a backup that cannot be cleaned whole is left as it was and named, never h
   const after = new DatabaseSync(join(s.home, 'backups', file));
   assert.equal(after.prepare('SELECT COUNT(*) AS n FROM memories WHERE id = 1').get().n, 1, 'the memory is still there, not half-removed');
   after.close();
+});
+
+test('the same sentence added twice is one memory: the second add names the one there and stores nothing, while a different sentence, another kind or another project is its own', () => {
+  const s = sandbox();
+  s.addProject('slate');
+  assert.match(s.sumo(['add', 'preference', 'Keep replies short']).out, /^saved m1 /);
+  for (const again of ['Keep replies short', 'Keep replies short.', '  Keep  replies short ']) {
+    const run = s.sumo(['add', 'preference', again]);
+    assert.equal(run.code, 0, run.err);
+    assert.equal(run.out, 'already known as m1 [pref·global·stated] Keep replies short — nothing was added\n');
+  }
+  assert.equal(s.sql((db) => db.prepare('SELECT count(*) AS n FROM memories').get().n), 1);
+  assert.equal(s.sumo(['prime']).out.match(/Keep replies short/g).length, 1, 'once in the block a session starts with');
+  // Compared as a save is held against what the user typed: another case is the same sentence, another word is not.
+  assert.match(s.sumo(['add', 'preference', 'KEEP REPLIES SHORT!']).out, /^already known as m1 /);
+  assert.match(s.sumo(['add', 'preference', 'Keep replies shorter']).out, /^saved m2 /);
+  assert.match(s.sumo(['add', 'decision', 'Keep replies short']).out, /^saved m3 /);
+  assert.match(s.sumo(['add', 'preference', 'Keep replies short', '--project', 'slate']).out, /^saved m4 /);
+  // Forgotten, it can be said again; and a replacement named is made.
+  s.sumo(['forget', 'm1']);
+  assert.match(s.sumo(['add', 'preference', 'Keep replies short']).out, /^saved m5 /);
+  assert.match(s.sumo(['add', 'preference', 'Keep replies short', '--supersedes', 'm5']).out, /^already known as m5 /, 'nor is it made as a replacement of itself');
+});
+
+test('a memory is pinned and unpinned after it was added: pinned comes first in the block, its history says who did it, and only an active one can be', () => {
+  const s = sandbox();
+  s.sumo(['add', 'preference', 'write commit messages in the imperative mood']);
+  s.sumo(['add', 'preference', 'keep pull request descriptions short']);
+  const order = () => s.sumo(['prime']).out.split('\n').filter((l) => l.startsWith('- m')).map((l) => l.slice(2, 4));
+  assert.deepEqual(order(), ['m2', 'm1']);
+  assert.equal(s.sumo(['pin', 'm1']).out, 'pinned m1 [pref·global·stated·pinned] write commit messages in the imperative mood\n');
+  assert.deepEqual(order(), ['m1', 'm2'], 'pinned first');
+  assert.match(s.sumo(['pin', 'm1']).out, /^pinned m1 /, 'twice is once');
+  assert.equal(s.sumo(['unpin', 'm1']).out, 'unpinned m1 [pref·global·stated] write commit messages in the imperative mood\n');
+  assert.deepEqual(order(), ['m2', 'm1']);
+  assert.deepEqual(s.sql((db) => db.prepare(`SELECT op, actor FROM memory_events WHERE memory_id = 1 AND op LIKE '%pinned' ORDER BY id`).all().map((e) => `${e.op} by ${e.actor}`)), ['pinned by user', 'unpinned by user']);
+
+  s.sumo(['forget', 'm2']);
+  const gone = s.sumo(['pin', 'm2']);
+  assert.equal(gone.code, 1);
+  assert.match(gone.err, /m2 is invalid — only an active memory can be pinned/);
+  assert.equal(s.sumo(['pin']).code, 2);
+  assert.equal(s.sumo(['pin', 'm1', 'm2']).code, 2);
+  assert.match(s.sumo(['pin', 'm1'], { extraEnv: { SUMO_JOB: '3', SUMO_TOOL: '1' } }).err, /a job never writes memory/);
+  assert.match(s.sumo(['help']).out, /pin\|unpin/);
+  assert.match(s.sumo(['help', 'pin']).out, /sumo pin <id>/);
+});
+
+test('sumo show names the turn a memory was drawn from, so the words it rests on are one command away', () => {
+  const s = sandbox();
+  s.hook('prompt', { session_id: 'one', prompt: 'Always squash before merging.' });
+  s.sumo(['add', 'preference', 'Always squash before merging'], { extraEnv: { SUMO_TOOL: '1' } });
+  assert.match(s.sumo(['show', 'm1']).out, /^from: t1 \(sumo show t1\)$/m);
+  s.sumo(['add', 'preference', 'typed by hand, from no turn']);
+  assert.doesNotMatch(s.sumo(['show', 'm2']).out, /^from:/m);
+});
+
+test("the model's shell saving the same guess again adds no second copy: one memory waits, and the user is asked once", () => {
+  const s = sandbox();
+  const tool = { extraEnv: { SUMO_TOOL: '1' } };
+  assert.match(s.sumo(['add', 'preference', 'the user likes purple themes'], tool).out, /^saved m1 \[pref·global·inferred·unconfirmed\]/);
+  for (const again of ['the user likes purple themes', 'the user likes purple themes.']) {
+    const run = s.sumo(['add', 'preference', again], tool);
+    assert.equal(run.code, 0, run.err);
+    assert.equal(run.out, 'already held as m1 [pref·global·inferred·unconfirmed] the user likes purple themes — it waits for the user\'s yes (sumo confirm m1); nothing was added\n');
+  }
+  assert.equal(s.sql((db) => db.prepare('SELECT count(*) AS n FROM memories').get().n), 1);
+  assert.equal(s.sumo(['prime']).out.match(/Ask the user/g).length, 1);
+  // The user has now said it: saved again, the copy that waited is theirs — confirmed, with the turn they said it in — and there is still one.
+  s.hook('prompt', { session_id: 'one', prompt: 'the user likes purple themes' });
+  assert.equal(s.sumo(['add', 'preference', 'the user likes purple themes'], tool).out, 'confirmed m1 [pref·global·stated] the user likes purple themes — the user has said it since; nothing was added\n');
+  assert.deepEqual(s.sql((db) => db.prepare('SELECT id, state, held_for, source_turn, source_session FROM memories').all().map((m) => ({ ...m }))), [{ id: 1, state: 'active', held_for: 'shell', source_turn: 1, source_session: 'one' }]);
+  assert.doesNotMatch(s.sumo(['prime']).out, /Ask the user/);
+  // Typed by the user at their own shell, a guess that waits is theirs the same way.
+  s.sumo(['add', 'fact', 'the build box is called simba'], tool);
+  assert.match(s.sumo(['add', 'fact', 'the build box is called simba']).out, /^confirmed m2 \[fact·global·stated\] the build box is called simba — /);
+  assert.equal(s.sql((db) => db.prepare('SELECT count(*) AS n FROM memories').get().n), 2);
+});
+
+test('a replacement that memory already holds is not added again: --supersedes puts the old one behind the one there', () => {
+  const s = sandbox();
+  s.sumo(['add', 'preference', 'slate uses pnpm for installs']);
+  s.sumo(['add', 'preference', 'slate uses bun for installs']);
+  const run = s.sumo(['add', 'preference', 'slate uses bun for installs.', '--supersedes', 'm1']);
+  assert.equal(run.out, 'already known as m2 [pref·global·stated] slate uses bun for installs — nothing was added; it now replaces m1\n');
+  assert.deepEqual(s.sql((db) => db.prepare('SELECT id, state, superseded_by FROM memories ORDER BY id').all().map((m) => ({ ...m }))), [{ id: 1, state: 'superseded', superseded_by: 2 }, { id: 2, state: 'active', superseded_by: null }]);
+  // Naming itself as what it replaces changes nothing, and says so.
+  assert.equal(s.sumo(['add', 'preference', 'slate uses bun for installs', '--supersedes', 'm2']).out, 'already known as m2 [pref·global·stated] slate uses bun for installs — nothing was added\n');
+  assert.equal(s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = 2').get().state), 'active');
 });

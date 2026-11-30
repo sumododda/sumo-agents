@@ -148,12 +148,8 @@ function split(sum, of = null) {
   return parts.join(' · ');
 }
 
-/**
- * `sumo cost [--days N] [--project S]`: what the ledger says was spent, the whole first, then each kind and model, then
- * the cache rewrites. A project's spend is its jobs and the chat sessions its card came up in — a session that worked
- * on two projects is counted under each.
- */
-export function costLines(db, { days, project } = {}) {
+/** What `sumo cost` reads from the ledger, as numbers: the rows' sums, or `requests: 0` when nothing was spent. */
+export function costReport(db, { days, project } = {}) {
   // The list prices of the models Discover found, read before any row is split by them.
   readListing(db);
   const slug = project === undefined ? null : getProject(db, project).slug;
@@ -169,13 +165,22 @@ export function costLines(db, { days, project } = {}) {
        ORDER BY ts, id`,
     )
     .all(since, since, slug, slug, slug);
-  const window = days === undefined ? null : `the last ${count(days, 'day')}`;
-  if (rows.length === 0) return [`nothing was spent ${window ? `in ${window}` : 'yet'}${slug ? ` on ${slug}` : ''}`];
+  return { project: slug, days: days ?? null, since: rows[0]?.ts ?? null, requests: rows.length, ...(rows.length > 0 ? breakdown(rows) : {}) };
+}
 
-  const { total, groups, rewrites, causes } = breakdown(rows);
+/**
+ * `sumo cost [--days N] [--project S]`: what the ledger says was spent, the whole first, then each kind and model, then
+ * the cache rewrites. A project's spend is its jobs and the chat sessions its card came up in — a session that worked
+ * on two projects is counted under each.
+ */
+export function costLines(db, { days, project } = {}) {
+  const { project: slug, since, requests, total, groups, rewrites, causes } = costReport(db, { days, project });
+  const window = days === undefined ? null : `the last ${count(days, 'day')}`;
+  if (requests === 0) return [`nothing was spent ${window ? `in ${window}` : 'yet'}${slug ? ` on ${slug}` : ''}`];
+
   const told = Object.entries(causes);
   const share = total.usd > 0 ? `, ${Math.round((rewrites.usd / total.usd) * 100)}% of the total` : '';
-  const scope = `${window ?? `since ${rows[0].ts.slice(0, 10)}`}${slug ? ` · ${slug}` : ''}`;
+  const scope = `${window ?? `since ${since.slice(0, 10)}`}${slug ? ` · ${slug}` : ''}`;
   return [
     `${scope}: ${count(total.requests, 'request')}, ${dollars(total.usd)} — ${split(total, total.usd)}`,
     // A group that cost nothing — the local model's — has nothing to split.

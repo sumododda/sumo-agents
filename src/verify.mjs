@@ -1,12 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { isSecretPath } from './guard.mjs';
 import { UsageError } from './memory.mjs';
-import { secretShape } from './redact.mjs';
-import { ownGit } from './sandbox.mjs';
-import { readPlainFile, verifyCommands } from './scan.mjs';
+import { redact, secretShape } from './redact.mjs';
+import { guardedIn, ownGit } from './sandbox.mjs';
+import { readPlainFile, stillDeclared, verifyCommands } from './scan.mjs';
 import { digest, killGroup } from './tools.mjs';
 
 /**
@@ -28,8 +28,13 @@ const OUTPUT_TAIL_LINES = 200;
 const OUTPUT_TAIL_BYTES = 1024 * 1024;
 const MAX_SCANNED_FILE_BYTES = 200_000;
 
-/** Paths whose job is to judge other code. Fixtures beside tests count: editing one can weaken the test that reads it. */
-const TEST_PATH = /(^|\/)(tests?|__tests__|specs?)\/|[._](test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$/i;
+/**
+ * Paths whose job is to judge other code. Fixtures beside tests count: editing one can weaken the test that reads it.
+ * Under `spec/` or `specs/` only code does: those folders hold written specifications as often as RSpec's — `specs/api.md`,
+ * `docs/spec/openapi.yaml` — and a document is not a test.
+ */
+const TEST_PATH =
+  /(^|\/)(tests?|__tests__)\/|(^|\/)specs?\/.*\.(?:[cm]?[jt]sx?|rb|py|go|rs|java|kt|kts|scala|swift|cs|fs|php|exs?|clj[sc]?|coffee|lua|dart|groovy|feature)$|[._](test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$/i;
 
 /**
  * The settings of a checker — the type checker, the linter, the test runner. Changing one can loosen what judges the
@@ -45,7 +50,7 @@ const LOOKS_AWAY =
 
 function git(root, args) {
   try {
-    return execFileSync('git', ['-C', root, '-c', 'core.quotePath=false', ...ownGit(args)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+    return execFileSync('git', ['-C', root, '-c', 'core.quotePath=false', ...ownGit(args, root)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
   } catch {
     return null;
   }
@@ -55,6 +60,9 @@ function git(root, args) {
 export const DIFF = ['diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
 
 const lines = (text) => (text ?? '').split('\n').filter(Boolean);
+
+/** The project's files, as a pathspec — without the Finder's own `.DS_Store`, which appears beside any folder that is opened and is nobody's change. */
+const SCOPE = ['--', '.', ':(exclude,glob)**/.DS_Store'];
 
 /** A repository with at least one commit — the least there must be for "what changed" to mean anything. */
 export const hasCommit = (root) => Boolean(git(root, ['rev-parse', 'HEAD'])?.trim());
@@ -70,7 +78,7 @@ function hashesOf(root, files) {
   const there = files.filter((f) => !f.endsWith('/') && existsSync(join(root, f)));
   if (there.length === 0) return new Map();
   try {
-    const out = execFileSync('git', ['-C', root, ...ownGit(['hash-object', '--stdin-paths'])], { input: `${there.join('\n')}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+    const out = execFileSync('git', ['-C', root, ...ownGit(['hash-object', '--stdin-paths'], root)], { input: `${there.join('\n')}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
     return new Map(out.split('\n').slice(0, there.length).map((hash, i) => [there[i], hash]));
   } catch {
     // One path git will not hash (a directory, an odd name) must not hide the others: they are asked one at a time.
@@ -90,10 +98,12 @@ export function snapshot(root) {
   const head = git(root, ['rev-parse', 'HEAD'])?.trim();
   if (!head) return null; // not a repository, or one with no commit to compare against
   const stashed = git(root, ['stash', 'create'])?.trim();
-  const dirty = lines(git(root, ['status', '--porcelain', '--', '.'])).some((l) => !l.startsWith('??'));
-  const untracked = lines(git(root, ['ls-files', '--others', '--exclude-standard', '--', '.']));
+  const dirty = lines(git(root, ['status', '--porcelain', ...SCOPE])).some((l) => !l.startsWith('??'));
+  const untracked = lines(git(root, ['ls-files', '--others', '--exclude-standard', ...SCOPE]));
   const snap = {
     base: stashed || head,
+    // The commit the branch stood at: what is committed on top of it later may be someone else's (`notTheJobs`).
+    head,
     // A dirty tree that could not be captured (no git identity, say) leaves earlier edits mixed into the job's.
     mixed: dirty && !stashed,
     untracked,
@@ -107,21 +117,76 @@ export function snapshot(root) {
 /** What differs from the snapshot now, and a fingerprint of it, so a verdict can be tied to the exact tree it judged. */
 export function changesSince(root, snap) {
   // A diff git could not give — the start is gone, or the diff is too large to read — is not "nothing changed".
-  const diff = git(root, [...DIFF, snap.base, '--', '.']);
+  const diff = git(root, [...DIFF, snap.base, ...SCOPE]);
   if (diff === null) throw new UsageError(`what changed in ${root} since ${snap.base.slice(0, 12)} could not be read from git — the recorded start is gone, or the diff is too large`);
-  const tracked = lines(git(root, [...DIFF, '--name-status', snap.base, '--', '.'])).map((l) => {
+  const tracked = lines(git(root, [...DIFF, '--name-status', snap.base, ...SCOPE])).map((l) => {
     const [status, ...paths] = l.split('\t');
     return { status: status[0], path: paths[0], to: paths[1] ?? null };
   });
   const before = new Set(snap.untracked);
-  const created = lines(git(root, ['ls-files', '--others', '--exclude-standard', '--', '.'])).filter((f) => !before.has(f));
+  const created = lines(git(root, ['ls-files', '--others', '--exclude-standard', ...SCOPE])).filter((f) => !before.has(f));
   // A file that was there before the work but never added to git: its content is compared with what was written down, since git will not.
-  const was = Object.entries(snap.hashes ?? {});
+  // A start recorded before `.DS_Store` was left out may hold one: it is passed over here too.
+  const was = Object.entries(snap.hashes ?? {}).filter(([file]) => !/(^|\/)\.DS_Store$/.test(file));
   const now = hashesOf(root, [...created, ...was.map(([file]) => file)]);
   const outside = was.filter(([file, hash]) => now.get(file) !== hash).map(([file]) => ({ status: now.has(file) ? 'M' : 'D', path: file, to: null, untracked: true }));
   const hash = createHash('sha256').update(diff);
   for (const file of [...created, ...outside.map((c) => c.path)]) hash.update(`\0${file}:${now.get(file) ?? ''}`);
   return { tracked: [...tracked, ...outside], created, fingerprint: hash.digest('hex') };
+}
+
+/** A look at the tree: what differs from the snapshot, and each such file's content hash now (`state`; `gone` for one that is no longer there), to compare with a later look. */
+function lookAt(root, snap) {
+  const changes = changesSince(root, snap);
+  // Tracked paths are given from the top of the repository; hashed from there, whatever folder of it the project is.
+  const top = git(root, ['rev-parse', '--show-toplevel'])?.trim() || root;
+  const tracked = changes.tracked.filter((c) => !c.untracked).map((c) => c.to ?? c.path);
+  const untracked = [...changes.created, ...changes.tracked.filter((c) => c.untracked).map((c) => c.path)];
+  const hashed = new Map([...hashesOf(top, tracked), ...hashesOf(root, untracked)]);
+  return { ...changes, state: new Map([...tracked, ...untracked].map((f) => [f, hashed.get(f) ?? 'gone'])) };
+}
+
+/** The files that differ between two looks at the tree, by name: changed, appeared, or back as they began in between. */
+const movedBetween = (earlier, later) => [...new Set([...earlier.state.keys(), ...later.state.keys()])].filter((f) => earlier.state.get(f) !== later.state.get(f)).sort();
+
+/** The commit a tree stands at and the fingerprint of what differs from the job's start: two runs of a check on the same of both judged the same files. */
+function treeKey(root, fingerprint) {
+  const head = git(root, ['rev-parse', 'HEAD'])?.trim();
+  return head && fingerprint ? `${head}:${fingerprint}` : null;
+}
+
+/** The commits from one commit up to HEAD, newest first; none when HEAD does not descend from it, or when they are more than anyone commits beside a job. */
+const COMMITS_MAX = 200;
+export function commitsSince(root, from) {
+  if (!from || git(root, ['merge-base', '--is-ancestor', from, 'HEAD']) === null) return [];
+  const found = lines(git(root, ['rev-list', `--max-count=${COMMITS_MAX + 1}`, `${from}..HEAD`]));
+  return found.length > COMMITS_MAX ? [] : found;
+}
+
+/** How many changed files are asked about, one git call each, before the rest are simply taken as the job's. */
+const OTHERS_PATHS_MAX = 300;
+
+/**
+ * The changed files that are not the job's doing: every commit that touched one since the job began is one somebody
+ * else made (`others` — commits seen to land while no command of the job's was running), and the file is as its last
+ * commit left it. A file the job has a hand in as well — an edit on top, a commit of its own, or a change its own calls
+ * were seen to make before somebody committed it (`mine`; `*` when that could not be told) — stays the job's, whole.
+ * This is evidence, never proof: the job's shell can write the repository, and what it leaves running can commit later.
+ * Nothing is passed on it — it only decides whether a changed test, a secret file or an added key is refused outright or put to the user (`verify`).
+ */
+function notTheJobs(root, snap, others, mine, changes) {
+  const theirs = new Set(others);
+  const own = new Set(mine);
+  if (!snap.head || theirs.size === 0 || own.has('*') || !commitsSince(root, snap.head).some((sha) => theirs.has(sha))) return new Set();
+  const found = new Set();
+  for (const c of changes.tracked.filter((t) => !t.untracked && !own.has(t.path) && !own.has(t.to)).slice(0, OTHERS_PATHS_MAX)) {
+    const names = [c.path, c.to].filter(Boolean).map((p) => `:(top,literal)${p}`);
+    const touched = lines(git(root, ['rev-list', `${snap.head}..HEAD`, '--', ...names]));
+    if (touched.length === 0 || !touched.every((sha) => theirs.has(sha))) continue;
+    if (git(root, ['diff', '--quiet', 'HEAD', '--', ...names]) === null) continue;
+    found.add(c.path);
+  }
+  return found;
 }
 
 function timeoutMs() {
@@ -151,10 +216,46 @@ function checksWrapOf(env) {
   }
 }
 
+/** What a run of the checks is called where a person reads it. */
+const PHASE = { baseline: 'baseline', verify: 'verify', again: 'run again' };
+const tookSaid = (ms) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)}m${String(Math.floor((ms % 60_000) / 1000)).padStart(2, '0')}s` : `${Math.max(1, Math.round(ms / 1000))}s`);
+
+/** Where the check a job is running right now is written down, for whoever watches the job (`activityOf`, src/jobs.mjs). */
+export const activityFile = (dir) => join(dir, 'activity.json');
+
+/**
+ * A check can run for minutes with nothing said, in a process that is waiting on it: what runs, and since when, is written
+ * into the job's folder before it starts and taken away when it ends, and a line each way goes into the record a watcher
+ * follows (`live.log`), where there is one. For the screen only — nothing reads it back as fact. Never a reason to fail a check.
+ */
+function saidWhile(dir, prefix, command, run) {
+  const live = join(dir, 'live.log');
+  const say = (text) => {
+    try {
+      if (existsSync(live)) appendFileSync(live, redact(text).text, { mode: 0o600 });
+    } catch {
+      // Nobody is told; the check runs all the same.
+    }
+  };
+  try {
+    writeFileSync(activityFile(dir), `${JSON.stringify({ phase: PHASE[prefix] ?? prefix, command, since: new Date().toISOString(), pid: process.pid })}\n`, { mode: 0o600 });
+  } catch {
+    // As above.
+  }
+  say(`  checks (${PHASE[prefix] ?? prefix}): \`${command}\` …\n`);
+  try {
+    const result = run();
+    say(`  checks (${PHASE[prefix] ?? prefix}): \`${command}\` ${result.ok ? 'passed' : result.timedOut ? 'ran past its time limit' : 'failed'} in ${tookSaid(result.ms)}\n`);
+    return result;
+  } finally {
+    rmSync(activityFile(dir), { force: true });
+  }
+}
+
 /** Runs each command where the project lives and keeps the end of what it printed, which is where runners put the failures. */
 function runChecks(root, commands, dir, prefix) {
   const named = new Map();
-  return commands.map(({ name, command }) => {
+  return commands.map(({ name, command }) => saidWhile(dir, prefix, command, () => {
     const started = Date.now();
     // In a group of its own, the time limit reaches everything the check started. That takes it out of this process's group,
     // which is what a stop kills — so a watcher in the check's group ends it once this process is gone.
@@ -184,7 +285,7 @@ function runChecks(root, commands, dir, prefix) {
     } finally {
       closeSync(into);
     }
-  });
+  }));
 }
 
 /** A line of a check's log that names a failure: runners print the failing test, or the error, on it. */
@@ -301,19 +402,50 @@ function runAgain(root, failed, dir) {
  * fails is run once more, and two runs that disagree — on the exit status, or
  * on what they say failed — record it as flaky, with the second run's log.
  */
-export function takeBaseline(root, snap, dir) {
+export function takeBaseline(root, snap, dir, { declared, asked } = {}) {
   if (snap && !stillThere(root, snap)) return { refused: 'the recorded start of this job is no longer in the repository, so there is no telling what has changed since' };
-  if (snap && changesSince(root, snap).fingerprint !== snap.fingerprint) {
-    return { refused: 'files have already changed since this job began, so a baseline now would include your own edits' };
+  const now = snap ? changesSince(root, snap) : null;
+  if (now && now.fingerprint !== snap.fingerprint) {
+    const names = [...now.tracked.map((c) => c.to ?? c.path), ...now.created];
+    return { refused: `files have already changed since this job began${names.length > 0 ? ` (${some(names)})` : ''}, so a baseline now would include your own edits` };
   }
-  const checks = runChecks(root, verifyCommands(root), dir, 'baseline');
+  const plan = checksFor(root, { declared, asked });
+  const checks = runChecks(root, plan.commands, dir, 'baseline');
   const again = runAgain(root, checks.filter((c) => !c.ok), dir);
-  return { checks: checks.map((check) => {
-    const repeat = again.get(check);
-    if (!repeat || endedAs(repeat) === endedAs(check)) return check;
-    const { status, failures, timedOut } = repeat;
-    return { ...check, flaky: true, again: repeat.file, repeat: { status, failures, timedOut } };
-  }) };
+  return {
+    // The tree these ran on, so a check that passed here is not run again on the very same files (`verify`).
+    tree: now && changesSince(root, snap).fingerprint === snap.fingerprint ? treeKey(root, snap.fingerprint) : null,
+    // Said of a project that declares none: beside its own checks, the brief's is one more line of the baseline.
+    brief: plan.brief.length > 0 && plan.commands.length === plan.brief.length,
+    checks: checks.map((check) => {
+      const repeat = again.get(check);
+      if (!repeat || endedAs(repeat) === endedAs(check)) return check;
+      const { status, failures, timedOut } = repeat;
+      return { ...check, flaky: true, again: repeat.file, repeat: { status, failures, timedOut } };
+    }),
+  };
+}
+
+/**
+ * The checks that judge a job. Those it began with (`declared`, or the baseline's) stay, each for as long as the project
+ * still declares it — a script by its name under whatever package manager, a toolchain's own command while its marker
+ * file is there — beside what the job has added since; `gone` are the ones nothing declares any more, `rewritten` the
+ * ones that run something else now. A `check` gate that appears beside the checks a job began with is `setAside`: those
+ * judged the start, so they judge the end, and the suite is not paid for twice. The check the brief names as its proof
+ * (`asked`, kept by sumo when the job was made) is run too, whatever the project declares: beside its checks when it is
+ * not already one of them, alone when it declares none — it is what the work was asked to make pass (`brief`).
+ */
+function checksFor(root, { declared, baseline, asked }) {
+  const started = declared ?? baseline ?? [];
+  const named = asked ?? [];
+  if (started.length === 0) {
+    return { commands: [...named, ...verifyCommands(root).filter((c) => !named.some((b) => b.command === c.command))], gone: [], rewritten: [], setAside: [], brief: named };
+  }
+  const { kept, gone, added } = stillDeclared(root, started);
+  const setAside = kept.length > 0 ? added.filter((c) => c.name === 'check') : [];
+  const commands = [...kept, ...added.filter((c) => !setAside.includes(c))];
+  const beside = named.filter((b) => ![...commands, ...setAside, ...gone].some((c) => c.command === b.command));
+  return { commands: [...commands, ...beside], gone, rewritten: kept.filter((c) => c.definition !== undefined && c.now !== c.definition), setAside, brief: beside };
 }
 
 /**
@@ -330,7 +462,7 @@ function scanAdded(root, snap, changes) {
   };
   let file = null;
   let at = 0;
-  for (const l of (git(root, [...DIFF, '-U0', snap.base, '--', '.']) ?? '').split('\n')) {
+  for (const l of (git(root, [...DIFF, '-U0', snap.base, ...SCOPE]) ?? '').split('\n')) {
     if (l.startsWith('+++ ')) file = l.slice(6);
     else if (l.startsWith('@@')) at = Number(/\+(\d+)/.exec(l)?.[1] ?? 0) - 1;
     else if (l.startsWith('+')) look(`${file}:${++at}`, l);
@@ -354,82 +486,150 @@ const some = (list) => `${list.slice(0, 8).join(', ')}${list.length > 8 ? ` and 
  * The verdict. `blocking` is what stops a job being called done; `flags` are
  * for a person to look at; `notes` say what could not be known.
  */
-export function verify(root, { snap, baseline, testsMayChange, declared }, dir, now = new Date().toISOString()) {
+export function verify(root, { snap, baseline, testsMayChange, declared, asked, others = [], mine = [], green = [], acts = 0 }, dir, now = new Date().toISOString()) {
   const blocking = [];
   const flags = [];
   const notes = [];
   const inconclusive = [];
-  const beforeChecks = snap && stillThere(root, snap) ? changesSince(root, snap).fingerprint : null;
+  const comparable = Boolean(snap && stillThere(root, snap));
 
   // The checks that judged the start judge the end: one no longer run, or rewritten, is not part of the change.
-  const commands = verifyCommands(root);
-  const current = new Map(commands.map((c) => [c.command, c]));
-  const started = declared ?? baseline ?? [];
-  const dropped = started.filter((c) => !current.has(c.command)).map((c) => `\`${c.command}\``);
-  if (dropped.length > 0) blocking.push(`checks that were run when this job began are no longer run: ${dropped.join(', ')} — they judge this change and are not part of it`);
-  const rewritten = started.filter((c) => c.definition !== undefined && current.has(c.command) && current.get(c.command).definition !== c.definition).map((c) => `\`${c.command}\``);
-  if (rewritten.length > 0 && !testsMayChange) {
-    blocking.push(`checks that were already here were changed: ${rewritten.join(', ')} — they judge this change and are not part of it. If one is genuinely wrong, say why: sumo job ask`);
+  const plan = checksFor(root, { declared, baseline, asked });
+  const named = (list) => list.map((c) => `\`${c.command}\``).join(', ');
+  if (plan.gone.length > 0) blocking.push(`checks that were run when this job began are no longer run: ${named(plan.gone)} — they judge this change and are not part of it`);
+  if (plan.rewritten.length > 0 && !testsMayChange) {
+    blocking.push(`checks that were already here were changed: ${named(plan.rewritten)} — they judge this change and are not part of it. If one is genuinely wrong, say why: sumo job ask`);
   }
+  if (plan.brief.length > 0) notes.push(plan.commands.length > plan.brief.length ? `the brief names ${named(plan.brief)} as the check that proves this work, so it was run beside the project's own` : `this project declares no check command of its own, so the brief's own check was run: ${named(plan.brief)}`);
+  if (plan.setAside.length > 0) notes.push(`${named(plan.setAside)} was added since this job began; the checks it began with judged the start, so they judge the end, and it was not run beside them`);
 
   // By command, not name: `cargo test` and `pytest` are both "test", and each has a start of its own.
   const before = new Map((baseline ?? []).map((c) => [c.command, c]));
-  const ran = runChecks(root, commands, dir, 'verify');
-  // One that passed when the job began and fails now is run once more before it is held against the job: passing then, it is flaky.
-  // A baseline failure can explain only failures actually observed in its recorded runs.
-  const again = runAgain(root, ran.filter((c) => !c.ok && before.get(c.command)?.ok), dir);
-  const checks = ran.map((c) => {
-    const was = before.get(c.command);
-    let state = c.ok ? 'pass' : 'fail';
-    if (!c.ok && again.get(c)?.ok) state = 'flaky';
-    if (!c.ok && was && !was.ok && (explainedBy(c, was) || explainedBy(c, was.repeat))) {
-      state = was.flaky ? 'flaky' : 'already-failing';
+  /** One run of the checks over the tree as it stands: what each came to, and how the tree looked before and after. */
+  const judge = () => {
+    const found = { blocking: [], flags: [], uncompared: new Map(), stillRed: new Set() };
+    const earlier = comparable ? lookAt(root, snap) : null;
+    const tree = earlier && treeKey(root, earlier.fingerprint);
+    // A check that passed on this very tree — the same commit, the same files — is not run again: its answer stands.
+    const passed = new Map(tree ? green.filter((g) => g.tree === tree).map((g) => [g.command, g]) : []);
+    const ran = runChecks(root, plan.commands.filter((c) => !passed.has(c.command)), dir, 'verify');
+    const results = plan.commands.map((c) => (passed.has(c.command) ? { name: c.name, command: c.command, ok: true, failures: [], status: 0, timedOut: false, file: passed.get(c.command).file, reused: passed.get(c.command).at } : ran.shift()));
+    // One that passed when the job began and fails now is run once more before it is held against the job: passing then, it is flaky.
+    // A baseline failure can explain only failures actually observed in its recorded runs.
+    const again = runAgain(root, results.filter((c) => !c.ok && before.get(c.command)?.ok), dir);
+    const checks = results.map((c) => {
+      const was = before.get(c.command);
+      let state = c.ok ? 'pass' : 'fail';
+      if (!c.ok && again.get(c)?.ok) state = 'flaky';
+      if (!c.ok && was && !was.ok && (explainedBy(c, was) || explainedBy(c, was.repeat))) {
+        state = was.flaky ? 'flaky' : 'already-failing';
+        // Called flaky because its two failing runs at the start printed different lines, and failing now as it did then: it
+        // has never passed, so it is excused no further than `already-failing` is. One that passed when run again then is flaky indeed.
+        if (!was.flaky || was.repeat?.status !== 0) found.stillRed.add(c.command);
+      }
+      if (state === 'flaky') {
+        found.flags.push(
+          was.flaky
+            ? `\`${c.command}\` failed, and it was flaky when this job began — DONE is not refused on it; compare ${was.file} with ${c.file}`
+            : `\`${c.command}\` failed, then passed when run again — flaky, so DONE is not refused on it; read ${c.file}`,
+        );
+      }
+      if (state === 'fail' && was && !was.ok && !c.timedOut && (!c.failures.length || !was.failures?.length)) {
+        state = 'inconclusive';
+        found.uncompared.set(c.command, `\`${c.command}\` failed, but its failing cases could not be compared; see ${was.file} and ${c.file}`);
+      }
+      // Red twice when the job began, and differently each time: its failures name nothing that holds from one run to the
+      // next, so one that neither run explains is not known to be new. Refused outright, no change could ever lift it.
+      if (state === 'fail' && was?.flaky && was.repeat && was.repeat.status !== 0 && !c.timedOut) {
+        state = 'inconclusive';
+        found.uncompared.set(c.command, `\`${c.command}\` failed, and it failed differently on each run when this job began, so a new failure cannot be told from the old; see ${was.file}, ${was.again} and ${c.file}`);
+      }
+      if (state === 'fail') {
+        const why = c.timedOut ? 'ran past the time limit' : 'fails';
+        found.blocking.push(
+          was && !was.ok
+            ? `\`${c.command}\` ${why} with a new failure or one the baseline cannot identify; compare ${was.file} with ${c.file}`
+            : was
+            ? `\`${c.command}\` ${why}, and it passed when this job began — read ${c.file}`
+            : `\`${c.command}\` ${why}, and no baseline was taken before the work, so the failure counts as this job's — read ${c.file}`,
+        );
+      }
+      // A check that already failed cannot tell a new failure from the old one, so a person looks.
+      if (state === 'already-failing') found.flags.push(`\`${c.command}\` was already failing when this job began; compare ${was.file} with ${c.file} to see nothing new broke`);
+      return { name: c.name, command: c.command, state, file: c.file, ...(c.reused ? { reused: c.reused } : {}) };
+    });
+    const later = comparable ? lookAt(root, snap) : null;
+    const moved = earlier && later && earlier.fingerprint !== later.fingerprint ? movedBetween(earlier, later) : null;
+    return { ...found, checks, later, moved, tree: moved === null ? tree : null };
+  };
+
+  let run = judge();
+  // Files that moved while the checks ran were not what the checks judged: they are run once more, on the tree as it now stands.
+  if (run.moved) {
+    const first = run.moved;
+    run = judge();
+    if (run.moved) {
+      blocking.push(`files changed while the checks ran, and again when they were run once more: ${some(run.moved) || 'which could not be told'} — a check that writes into the project leaves no tree to judge; have it write somewhere git ignores, then verify again`);
+    } else {
+      notes.push(`files changed while the checks ran (${some(first) || 'which could not be told'}), so the checks were run once more, on the resulting tree — this verdict is that second run's`);
     }
-    if (state === 'flaky') {
-      flags.push(
-        was.flaky
-          ? `\`${c.command}\` failed, and it was flaky when this job began — DONE is not refused on it; compare ${was.file} with ${c.file}`
-          : `\`${c.command}\` failed, then passed when run again — flaky, so DONE is not refused on it; read ${c.file}`,
-      );
+  }
+  blocking.push(...run.blocking);
+  flags.push(...run.flags);
+  const { checks } = run;
+  // "It already failed" excuses a failure that is not the job's to mend — never the one it was asked to mend, and never a job
+  // that did nothing: a check red before the work and red after it refuses DONE when the brief names it as the check that
+  // proves the work, or when nothing in the tree has changed — whether or not its failures could be compared by name: with
+  // nothing changed there is nothing to compare, and the check the brief names has to pass, not fail the same way. One the
+  // baseline found flaky is no different while it has not passed: an error line that differs from run to run (a temporary
+  // path, a pid) is all it takes to be called flaky, and that once closed a job that had done nothing.
+  const idle = comparable && run.later.tracked.length + run.later.created.length === 0;
+  const proves = new Set((asked ?? []).map((c) => c.command));
+  for (const c of checks.filter((each) => each.state === 'already-failing' || each.state === 'inconclusive' || (each.state === 'flaky' && run.stillRed.has(each.command)))) {
+    if (!proves.has(c.command) && !idle) {
+      if (c.state === 'inconclusive') inconclusive.push(run.uncompared.get(c.command));
+      continue;
     }
-    if (state === 'fail' && was && !was.ok && !c.timedOut && (!c.failures.length || !was.failures?.length)) {
-      state = 'inconclusive';
-      inconclusive.push(`\`${c.command}\` failed, but its failing cases could not be compared; see ${was.file} and ${c.file}`);
-    }
-    if (state === 'fail') {
-      const why = c.timedOut ? 'ran past the time limit' : 'fails';
-      blocking.push(
-        was && !was.ok
-          ? `\`${c.command}\` ${why} with a new failure or one the baseline cannot identify; compare ${was.file} with ${c.file}`
-          : was
-          ? `\`${c.command}\` ${why}, and it passed when this job began — read ${c.file}`
-          : `\`${c.command}\` ${why}, and no baseline was taken before the work, so the failure counts as this job's — read ${c.file}`,
-      );
-    }
-    // A check that already failed cannot tell a new failure from the old one, so a person looks.
-    if (state === 'already-failing') flags.push(`\`${c.command}\` was already failing when this job began; compare ${was.file} with ${c.file} to see nothing new broke`);
-    return { name: c.name, command: c.command, state, file: c.file };
-  });
-  if (checks.length === 0) inconclusive.push('this project declares no check, test, lint or typecheck command — nothing was run');
+    if (proves.has(c.command)) blocking.push(`\`${c.command}\` still fails as it did when this job began, and the brief names it as the check that proves this work — it has to pass; read ${c.file}. If it cannot pass for a reason that is not this task's, say so: sumo job ask`);
+    // Nothing git tracks changed, yet the job ran commands or made edits: what it did may lie where git does not look — an
+    // installed dependency, a build folder — and "no work was done" would be said of work nobody here can see. The user decides.
+    else if (idle && (acts > 0 || mine.length > 0)) inconclusive.push(`\`${c.command}\` still fails as it did when this job began, and nothing git tracks has changed — but this job ran commands or made edits, and work in files git ignores cannot be seen from here; read ${c.file}`);
+    else if (idle) blocking.push(`\`${c.command}\` still fails as it did when this job began, and nothing in the project has changed — no work was done; read ${c.file}`);
+  }
+  if (checks.length === 0) inconclusive.push('this project declares no check, test, lint or typecheck command, and the brief names none that can be run — nothing was run');
 
   let fingerprint = null;
-  if (snap && !stillThere(root, snap)) {
+  if (snap && !comparable) {
     notes.push('the recorded start of this job is no longer in the repository — what changed, and whether existing tests were touched, could not be checked');
   } else if (snap) {
-    const changes = changesSince(root, snap);
+    const changes = run.later;
     fingerprint = changes.fingerprint;
-    if (beforeChecks !== null && beforeChecks !== fingerprint) {
-      blocking.push('files changed while the checks ran — run verification again on the resulting tree');
-    }
     if (snap.mixed) notes.push('the tree had uncommitted edits that could not be set aside when this job began; "what changed" may include them');
     const judges = changes.tracked.filter((c) => c.status !== 'A' && TEST_PATH.test(c.path)).map((c) => c.path);
-    if (judges.length > 0 && !testsMayChange) {
+    // What judges the change, or must never be in it — a test already here, a secret file, a key — changed only by commits
+    // that landed while no command of the job's ran may be somebody else's work beside it, or the job's own, made by something
+    // its shell left running: when a commit landed proves nothing about who made it. So such a DONE is neither refused for
+    // good nor taken: it is left for the user, with the files and the commits to look at. Nothing is passed over on it.
+    let apart = null;
+    const onlyTheirs = (files) => files.length > 0 && files.every((f) => (apart ??= notTheJobs(root, snap, others, mine, changes)).has(f));
+    const commitsOn = (files) => [...new Set(files.flatMap((f) => lines(git(root, ['rev-list', `${snap.head}..HEAD`, '--', `:(top,literal)${f}`]))))].map((sha) => git(root, ['log', '-1', '--format=%h "%s"', sha])?.trim() || sha.slice(0, 7));
+    const forTheUser = (what, files) => `${what} only by commits that landed while no command of this job's was running: ${commitsOn(files).join(', ')}. If those commits are the user's own, the change is not this job's; that cannot be told from here, so the user decides`;
+    if (judges.length > 0 && !testsMayChange && onlyTheirs(judges)) {
+      inconclusive.push(forTheUser(`tests that were already here were changed — ${judges.join(', ')} —`, judges));
+    } else if (judges.length > 0 && !testsMayChange) {
       blocking.push(`tests that were already here were changed: ${judges.join(', ')} — they judge this change and are not part of it. If one is genuinely wrong, say why: sumo job ask`);
     }
     const secretFiles = [...changes.tracked.filter((c) => c.status !== 'D').map((c) => c.to ?? c.path), ...changes.created].filter(isSecretPath);
-    if (secretFiles.length > 0) blocking.push(`a secret file was added or changed: ${some(secretFiles)} — it belongs in the environment, never in the change`);
+    if (onlyTheirs(secretFiles)) inconclusive.push(forTheUser(`a secret file was added or changed — ${some(secretFiles)} —`, secretFiles));
+    else if (secretFiles.length > 0) blocking.push(`a secret file was added or changed: ${some(secretFiles)} — it belongs in the environment, never in the change`);
     const added = scanAdded(root, snap, changes);
-    if (added.key.length > 0) blocking.push(`a key, token or private key was added: ${some(added.key)} — remove it and read it from the environment`);
+    const keyFiles = [...new Set(added.key.map((where) => where.slice(0, where.lastIndexOf(':'))))];
+    if (onlyTheirs(keyFiles)) inconclusive.push(forTheUser(`a key, token or private key was added — ${some(added.key)} —`, keyFiles));
+    else if (added.key.length > 0) blocking.push(`a key, token or private key was added: ${some(added.key)} — remove it and read it from the environment`);
+    // What is changed only when the user says so, in a project as anywhere: said with the verdict, and asked about when a
+    // worktree's change is brought back (`applyTree`, src/jobs.mjs).
+    const held = [...changes.tracked.map((c) => c.to ?? c.path), ...changes.created].filter((path) => guardedIn(path) !== null).sort();
+    if (held.length > 0) flags.push(`the change holds files that are changed only when you say so: ${some(held)}`);
     if (added.away.length > 0) flags.push(`added lines tell a checker to look away (skip, ignore, disable): ${some(added.away)}`);
     const settings = changes.tracked.filter((c) => c.status !== 'A' && CHECKER_CONFIG.test(c.path)).map((c) => c.path);
     if (settings.length > 0) flags.push(`a checker's settings were changed: ${some(settings)} — see that nothing it checked was loosened`);
@@ -438,11 +638,12 @@ export function verify(root, { snap, baseline, testsMayChange, declared }, dir, 
     notes.push('not a git repository — what changed, and whether existing tests were touched, could not be checked');
   }
 
-  return { version: 2, at: now, ok: blocking.length === 0 && inconclusive.length === 0, fingerprint, checks, blocking, inconclusive, flags, notes };
+  // `tree` is the commit and files the checks judged, when they held still: a check that passed there need not be run there again.
+  return { version: 2, at: now, ok: blocking.length === 0 && inconclusive.length === 0, fingerprint, tree: run.tree, checks, blocking, inconclusive, flags, notes };
 }
 
 /** git's own summary of what changed in tracked files since the snapshot: a line a file, at most `count` of them, then its totals. Empty when git cannot say. */
-export const diffStat = (root, snap, count) => git(root, [...DIFF, '--stat', `--stat-count=${count}`, snap.base, '--', '.'])?.trimEnd() ?? '';
+export const diffStat = (root, snap, count) => git(root, [...DIFF, '--stat', `--stat-count=${count}`, snap.base, ...SCOPE])?.trimEnd() ?? '';
 
 /** The whole change as one file — what a reviewer reads instead of re-deriving it with git. */
 export function writeChanges(root, snap, file) {
@@ -453,11 +654,11 @@ export function writeChanges(root, snap, file) {
     `# Changes since ${snap.base.slice(0, 12)} in ${root}`,
     snap.mixed ? '\n(uncommitted edits that were already there when the work began may be mixed in)' : '',
     '\n## Files',
-    git(root, [...DIFF, '--stat', snap.base, '--', '.'])?.trimEnd() || '(no tracked file changed)',
+    git(root, [...DIFF, '--stat', snap.base, ...SCOPE])?.trimEnd() || '(no tracked file changed)',
     ...changes.created.map((f) => ` new file: ${f}`),
     ...outside.map((c) => ` ${c.status === 'D' ? 'removed' : 'changed'} (it was never in git): ${c.path}`),
     '\n## Diff',
-    git(root, [...DIFF, '-U10', snap.base, '--', '.'])?.trimEnd() ?? '',
+    git(root, [...DIFF, '-U10', snap.base, ...SCOPE])?.trimEnd() ?? '',
   ];
   // What git never tracked has no earlier side to show: a new file, and one changed outside git, are given whole.
   for (const created of [...changes.created, ...outside.filter((c) => c.status === 'M').map((c) => c.path)]) {
@@ -473,7 +674,7 @@ export function writeChanges(root, snap, file) {
 export function verdictLines(verdict) {
   const words = { pass: 'passed', fail: 'FAILED', 'already-failing': 'was already failing', flaky: 'was flaky', inconclusive: 'was inconclusive' };
   return [
-    ...verdict.checks.map((c) => `\`${c.command}\` ${words[c.state]}`),
+    ...verdict.checks.map((c) => `\`${c.command}\` ${words[c.state]}${c.reused ? ` — not run again: it passed on this same tree at ${String(c.reused).slice(11, 16)} UTC` : ''}`),
     ...(verdict.inconclusive ?? []).map((reason) => `unverified: ${reason}`),
     ...verdict.blocking.map((b) => `blocking: ${b}`),
     ...verdict.flags.map((f) => `look at: ${f}`),

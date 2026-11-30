@@ -47,6 +47,9 @@ function rewriteState(s, id, change) {
   s.sql((db) => db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(createHash('sha256').update(text).digest('hex'), `job.${id}.verify`));
 }
 
+/** A job on something the project's red suite does not judge: its brief names no check, so `make test` is not the proof of its work. */
+const ASIDE = '## Goal\nTidy src.js.\n## Check\nnone: read it over.\n';
+const asideWorker = (s) => s.sumo(['job', 'new', '--project', 'gitproj', '--title', 'tidy src.js'], { input: ASIDE });
 const newWorker = (s, extra = []) => s.sumo(['job', 'new', '--project', 'gitproj', '--title', 'return 2', ...extra], { input: TASK });
 /** A worker's first DONE is answered with the check against the task, and nothing is run: what these tests judge comes after it. */
 const CHECK_ASKED = /is not closed yet — before DONE counts, check the work against the task/;
@@ -76,7 +79,7 @@ test("a worker's DONE rests on what the project's checks say, not on what its re
   s.routerWillSay('sonnet', 'medium');
   const p = gitProject(s);
   newWorker(s);
-  assert.match(s.sumo(['job', 'brief', '1']).out, /Before you edit anything: `baseline`/);
+  assert.match(s.sumo(['job', 'brief', '1']).out, /The project's checks are run before your first request and recorded as the baseline/);
   assert.match(s.sumo(['job', 'baseline', '1']).out, /^`make test` passes/);
 
   p.write('src.js', 'export const thing = 2;\n');
@@ -100,10 +103,11 @@ test("a worker's DONE rests on what the project's checks say, not on what its re
 test('what already failed is not blamed on the job — and without a baseline, nothing can hide behind "it was already broken"', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
-  gitProject(s, { status: 'broken', recipe: '@test "$$(cat status)" = ok || { echo "FAIL old case"; exit 1; }' });
-  newWorker(s);
+  const p = gitProject(s, { status: 'broken', recipe: '@test "$$(cat status)" = ok || { echo "FAIL old case"; exit 1; }' });
+  asideWorker(s);
   assert.match(s.sumo(['job', 'baseline', '1']).out, /^`make test` ALREADY FAILS — not yours to fix/);
   assert.match(s.sumo(['job', 'brief', '1']).out, /## Already failing before this job began — not yours to fix, and not to be made worse\n- `make test`/);
+  p.write('src.js', 'export const thing = 1; // tidied\n');
 
   const done = finish(s);
   assert.equal(done.code, 0, done.err);
@@ -122,7 +126,8 @@ test('a worker with no executable check requires explicit acceptance', () => {
   s.routerWillSay('sonnet', 'medium');
   const p = gitProject(s);
   unlinkSync(join(p.dir, 'Makefile'));
-  newWorker(s);
+  // Nor does the brief name a command: "what passing looks like" in words is nothing code can run.
+  s.sumo(['job', 'new', '--project', 'gitproj', '--title', 'return 2'], { input: '## Goal\nMake the thing return 2.\n## Check\nnone: read the exported text.\n' });
   const done = finish(s);
   assert.equal(done.code, 1);
   assert.match(done.err, /cannot be verified.*nothing was run.*--accept/s);
@@ -145,9 +150,10 @@ test('an already-red suite cannot hide a newly failing test at worker finish', (
 test('unidentifiable failures keep both logs and require explicit acceptance', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
-  gitProject(s, { status: 'broken' });
-  newWorker(s);
+  const p = gitProject(s, { status: 'broken' });
+  asideWorker(s);
   assert.match(s.sumo(['job', 'baseline', '1']).out, /ALREADY FAILS/);
+  p.write('src.js', 'export const thing = 1; // tidied\n');
   const done = finish(s);
   assert.equal(done.code, 1);
   assert.match(done.err, /cannot be verified.*baseline-test\.txt.*verify-test\.txt.*--accept/s);
@@ -159,8 +165,9 @@ function redThen(before, after) {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
   const p = gitProject(s, { status: before, recipe: '@cat status; exit 1' });
-  newWorker(s);
+  asideWorker(s);
   assert.match(s.sumo(['job', 'baseline', '1']).out, /ALREADY FAILS/);
+  p.write('src.js', 'export const thing = 1; // tidied\n');
   p.write('status', `${after}\n`);
   return finish(s);
 }
@@ -714,12 +721,13 @@ test('a check that is over is not waited on for what it left running: the time l
 test('a baseline taken after an early verdict is what DONE is judged against: the verdict from before it is not reused', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
-  gitProject(s, { status: 'broken', recipe: '@test "$$(cat status)" = ok || { echo "FAIL old case"; exit 1; }' });
-  newWorker(s);
+  const p = gitProject(s, { status: 'broken', recipe: '@test "$$(cat status)" = ok || { echo "FAIL old case"; exit 1; }' });
+  asideWorker(s);
   // Looked before the baseline: with nothing to compare against, the failure counts as the job's.
   assert.match(s.sumo(['job', 'verify', '1']).out, /no baseline was taken before the work/);
   assert.match(s.sumo(['job', 'baseline', '1']).out, /^`make test` ALREADY FAILS/);
 
+  p.write('src.js', 'export const thing = 1; // tidied\n');
   const done = finish(s);
   assert.equal(done.code, 0, done.err);
   assert.match(done.out, /look at: `make test` was already failing when this job began/);

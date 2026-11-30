@@ -4,10 +4,9 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { isAdvisorTool } from './advisor.mjs';
-import { ago } from './card.mjs';
 import { getMeta } from './db.mjs';
 import { closeTab, openWatchTab, runHerdr } from './herdr.mjs';
-import { appendLive, attemptsSettled, endLive, getJob, newJob, parseJobId, reportOf, runFollowed, startLive, tell as tellJob, treeOf } from './jobs.mjs';
+import { activityOf, appendLive, attemptsSettled, endLive, getJob, newJob, parseJobId, reportOf, runFollowed, startLive, tell as tellJob, treeOf } from './jobs.mjs';
 import { handleEvent } from './hooks.mjs';
 import { COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
 import { logRun, usageOf } from './model.mjs';
@@ -25,11 +24,11 @@ import { chooseChatRoute, EFFORTS } from './route.mjs';
 import { refreshScorecard, scorecardReport } from './scorecard.mjs';
 import { verifyCommands } from './scan.mjs';
 import { passLines, runMemoryPass } from './keeper.mjs';
-import { currentProject, describeSaved, findSaved, loadState, lockFile, noteSessionOutside, recordTurn, saveState, savedSessions, sessionLine, shortId, withoutThinking } from './sessions.mjs';
-import { ASK_TOOL, BASH_TOOL, cap, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, nextUndoTurn, runCommand, undoLast } from './tools.mjs';
+import { currentProject, describeSaved, findSaved, loadState, lockFile, noteSessionOutside, saveState, savedSessions, sessionLine, shortId, withoutThinking } from './sessions.mjs';
+import { ASK_TOOL, BASH_TOOL, cap, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
-import { closest, estimateTokens, head } from './text.mjs';
-import { colourEnabled, createRenderer, explained, header, pathFrom, prompt, renderBlock, safeForTerminal, styles, tilde, toolView, widthOf, wrap } from './tty.mjs';
+import { ago, closest, estimateTokens, head } from './text.mjs';
+import { changedRegions, colourEnabled, createRenderer, explained, header, pathFrom, prompt, renderBlock, safeForTerminal, styles, tilde, toolView, widthOf, wrap } from './tty.mjs';
 import { changesSince, hasCommit, snapshot } from './verify.mjs';
 import { isWebTool, sourcesOf, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WEB_TOOLS } from './web.mjs';
 
@@ -57,6 +56,9 @@ const COMMANDS = {
   feature: (args) => ({ text: `Build this: ${args}`, guide: 'feature' }),
   review: (args) => ({ text: `Review this: ${args}`, guide: 'review' }),
 };
+
+/** What `/diff` says when the editor has changed nothing: in /undo's own words, since it reads what /undo keeps. */
+export const NO_CHANGES = 'nothing to show: the editor has changed no file in this session — changes made through bash are not tracked';
 
 /** What each model is for, as `/model`'s menu says it: the kinds of work the router gives it. */
 const MODEL_HINTS = {
@@ -105,6 +107,7 @@ function commandList(db, { effortNow = () => null, inUse = () => ({}), saved = (
     { name: 'resume', args: '[id]', hint: 'pick up a saved session where it stopped', choices: (given) => (given.length === 0 ? saved().map((s) => ({ name: shortId(s.id), hint: s.hint })) : []) },
     { name: 'copy', args: '[code] [n]', hint: 'copy the last reply, or its code, to the clipboard', choices: (given) => (given.length === 0 ? ['code'] : []) },
     { name: 'undo', hint: 'put back the files the last turn edited' },
+    { name: 'diff', hint: 'what the editor has changed in this session' },
     { name: 'stop', args: '[job]', hint: 'stop a job working in the background', choices: (given) => (given.length === 0 ? running().map((id) => `j${id}`) : []) },
     { name: 'context', hint: 'how full the context is, and what it has cost' },
     { name: 'scorecard', hint: 'fetch the benchmarks routing reads, step by step' },
@@ -198,11 +201,23 @@ function branchOf(dir) {
   }
 }
 
-/** The session's route for the screen's margins: `opus · high`, `haiku`, or on auto what the router last chose. */
+/** The session's route for the screen's margins: `opus · high`, `haiku`, or on auto what the router last chose — and, when the conversation stayed where it was against the router's pick, why in a few words (`kept: follow-up`). */
 export function routeLine(session) {
   const dot = ({ model, effort }) => (effort && effort !== 'none' ? `${model} · ${effort}` : model);
   if (session.model !== 'auto') return dot(session);
-  return session.routed ? `auto → ${dot(session.routed)}` : 'auto';
+  return session.routed ? `auto → ${dot(session.routed)}${session.routed.kept ? ` · kept: ${session.routed.kept}` : ''}` : 'auto';
+}
+
+/**
+ * What the model is told of its route on auto: it cannot see the request it is sent in, and asked which model it was, it
+ * guessed ("Claude Opus, default effort", on haiku at low). Said as operator text with a turn, never in the system prompt:
+ * the route changes, and the prompt is the cached prefix. A conversation taken off auto is told once more, or the last
+ * route it heard would stand.
+ */
+function routeNote({ model, effort }, auto) {
+  const name = labelOf(model) ?? model;
+  const id = modelId(model);
+  return `<route>You are running on ${name}${id === name ? '' : ` (${id})`}${effort && effort !== 'none' ? ` at ${effort} effort` : ''}${auto ? ', picked by the router for this turn: it may change from turn to turn' : ', set by the user'}. Asked which model or effort you are, this is the answer.</route>`;
 }
 
 /** A route as the screen says it: the model, and the effort when it has one. */
@@ -277,7 +292,7 @@ const kilo = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` :
 export function contextReport({ contextTokens = 0, rows = [], turns = 0, calls = 0 }) {
   const full = Math.min(1, contextTokens / CONTEXT_FULL);
   const bar = `${'█'.repeat(Math.round(full * 20))}${'░'.repeat(20 - Math.round(full * 20))}`;
-  const band = contextTokens >= CONTEXT_FULL ? 'very large — /handoff now, or /new; the memory brings the thread back' : contextTokens >= CONTEXT_LARGE ? 'large — quality drops from here; finish the piece in hand, then /handoff' : 'room to spare';
+  const band = contextTokens >= CONTEXT_FULL ? 'very large — /handoff now, or /new; the memory brings the thread back' : contextTokens >= CONTEXT_LARGE ? 'large — every request reads all of it again; /handoff or /new when the piece in hand is done' : 'room to spare';
   const cost = rows.reduce((sum, row) => sum + row.cost, 0);
   const lines = [`**Context** ${kilo(contextTokens)} tokens · \`${bar}\` ${Math.round(full * 100)}% of ${kilo(CONTEXT_FULL)} · ${band}`, '', `**This session** ${turns} turn${turns === 1 ? '' : 's'} · ${calls} tool call${calls === 1 ? '' : 's'} · $${cost.toFixed(2)}`];
   if (rows.length === 0) return [...lines, '', 'No request has been made yet.'].join('\n');
@@ -346,6 +361,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   effort ??= model === 'auto' ? null : configured(db, 'chat.effort');
   /** On auto, the route the last turn ran on; null otherwise. */
   let routed = null;
+  /** On auto, the route the model was last told it runs on (`routeOf`): told with the first turn, and again only when it changes. */
+  let told = null;
   const system = chatSystem();
   const own = CHAT_TOOLS;
   /** The MCP servers of this process, once connected: their tools join the request, deferred, and their names the system prompt. */
@@ -429,6 +446,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     lastContext = saved?.contextTokens ?? 0;
     counts = { turns: 0, calls: 0 };
     costSaid = false;
+    told = null;
     project = null;
     seen = new Map();
     opened = new Set();
@@ -548,12 +566,15 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   function workspace() {
     const slug = currentProject(db, sessionId) ?? projectAt(db, cwd);
     if (slug && project?.slug !== slug) project = getProject(db, slug);
-    return contextFor(project ?? { path: scratchDir() }, { sandbox: sandboxOn(db), network: networkOn(db) });
+    const ctx = contextFor(project ?? { path: scratchDir() }, { sandbox: sandboxOn(db), network: networkOn(db) });
+    // The shell is told which conversation it is run from: "the user's latest message" is then this chat's, not whichever chat spoke last.
+    if (sessionId) ctx.env.SUMO_SESSION = sessionId;
+    return ctx;
   }
 
   /**
    * A question for the user. Memory is read first, and holds it back once if it may hold the answer. Then it waits on
-   * the user: a pick is kept as their decision, with the question; what they typed instead is their words, kept as a turn is.
+   * the user: a pick is told to the model and kept in the transcript, never as a turn; what they typed instead is their words, kept as a turn is.
    */
   async function askUser(input) {
     const line = (v) => safeForTerminal(String(v ?? '')).replace(/\s+/g, ' ').trim();
@@ -566,11 +587,10 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     const stopped = new Promise((resolve) => stopper.signal.addEventListener('abort', () => resolve('no'), { once: true }));
     const answer = await Promise.race([ask({ question, options, signal: stopper.signal }), stopped]);
     const picked = options.find((o) => o.label === answer?.label);
-    if (picked) {
-      // A pick is the user's decision in the model's wording: kept beside what they typed, with the question it answers.
-      recordTurn(db, { sessionId, text: `${question} → ${picked.label}`, now: now() });
-      return { content: `The user chose: ${picked.label}` };
-    }
+    // A pick is the user's decision in the MODEL's words — the question and the option are both its own — so it is no
+    // turn of theirs: kept as one, the model wrote "the user's latest message" itself, and the memory pass cited it.
+    // The transcript holds the pick, as this tool's result. Only what they typed is a turn.
+    if (picked) return { content: `The user chose: ${picked.label}` };
     const text = typeof answer?.text === 'string' ? answer.text.trim() : '';
     if (!text) return { content: 'no answer: the user turned the question away. Do not ask it again; decide it yourself and say what you assumed, or carry on another way.', isError: true };
     const brought = event('prompt', { prompt: text, context_tokens: lastContext });
@@ -637,7 +657,16 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         if (!project) throw new UsageError(`no project "${input.project ?? ''}" — the delegate call names one by its slug`);
         claim(agent, project.slug, !hasCommit(project.path));
         activity(`briefing a ${agent}…`);
-        const made = await newJob(db, { project: project.slug, title: input.title, agent, task: input.task, guide: input.guide, reviews: input.reviews ?? undefined, testsMayChange: Boolean(input.tests_may_change), attempts: input.attempts ?? 1, now: now() });
+        // A model the user named for this job is the job's route: nothing is routed, and the policy moves nothing ("I can't
+        // pick the model for this job": the chat, Nov 2026, while every job ran on opus at high effort).
+        let named;
+        if (typeof input.model === 'string' && input.model.trim()) {
+          const asked = parseRoute([input.model, input.effort].filter(Boolean).join(' '), { model: 'auto', effort: 'medium' }, db);
+          if (asked.model === 'auto') throw new UsageError('a job runs on one model: name it, or leave `model` out and the router picks');
+          // Whether the work is risky is still the router's to say (`newJob`): a model named must not switch its review off.
+          named = { model: asked.model, effort: asked.effort, reason: 'the user named the model' };
+        }
+        const made = await newJob(db, { project: project.slug, title: input.title, agent, task: input.task, guide: input.guide, reviews: input.reviews ?? undefined, testsMayChange: Boolean(input.tests_may_change), attempts: input.attempts ?? 1, route: named, now: now() });
         ({ job: { id }, warnings } = made);
         siblings = (made.jobs ?? []).slice(1).map((job) => job.id);
       }
@@ -962,7 +991,9 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       try {
         workspace();
         // Esc is heard while the router thinks: the turn ends now, and the router's late answer is let go unread.
-        const routing = route(db, { project, text });
+        // The route in hand goes with the turn: the conversation holds it unless the pick scores more (`holdRoute`, src/route.mjs).
+        // A session nobody has spoken in yet holds nothing: after /new the first turn is sized as a first turn is.
+        const routing = route(db, { project, text, current: spoken ? routed : null, contextTokens: lastContext, sessionId, now: now() });
         routing.catch(() => {});
         const stopped = new Promise((resolve) => stopper.signal.addEventListener('abort', () => resolve(null), { once: true }));
         chosen = await Promise.race([routing, stopped]);
@@ -978,9 +1009,13 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     }
     settleTail();
     // A resumed session is told so with its first turn. An automated turn is a report itself: nothing in it is the user's, so nothing of it is kept as theirs.
-    const injected = [note, ...(automated ? [] : [event('prompt', { prompt: said, context_tokens: lastContext, guide })])].filter(Boolean).join('\n');
+    // On auto so is the route, when it is not the one the model was last told: operator text after the conversation so far, so nothing cached is written again.
+    const on = model === 'auto' ? routed : told ? { model, effort } : null;
+    const running = on && routeOf(on) !== told ? routeNote(on, model === 'auto') : null;
+    const injected = [note, ...(automated ? [] : [event('prompt', { prompt: said, context_tokens: lastContext, guide })]), running].filter(Boolean).join('\n');
     noteGuides(injected);
     note = null;
+    if (running) told = routeOf(on);
     if (!automated) woken = 0;
     const pictures = images.flatMap(({ label, mediaType, data }) => [{ type: 'text', text: label }, { type: 'image', source: { type: 'base64', media_type: mediaType, data } }]);
     // What background jobs reported while nobody was looking rides in with the message, as blocks of its own: an event in the user's turn,
@@ -1092,6 +1127,26 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   }
 
   /**
+   * `/diff`: every file the editor has changed in this session, as it stood before the first turn that touched it
+   * (`before`, null for one the session created) and as it is now (`now`, null for one that is gone) — read from what
+   * /undo keeps of each file's start (src/tools.mjs `sessionStarts`), so a turn undone is no longer in it and a turn /undo
+   * has let go still is; `over` is the size of a file too large for its start to be kept, which has no `before`. The shell's
+   * changes are not seen, as /undo does not see them.
+   */
+  function changes() {
+    const now = (file) => {
+      try {
+        return readFileSync(file, 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    return sessionStarts(undoDir())
+      .map((start) => ({ ...start, now: now(start.target) }))
+      .filter((change) => change.over !== undefined || change.before !== change.now);
+  }
+
+  /**
    * `/handoff`: the model writes a hand-off of this session — the task, what is done, what was tried, the files and
    * the next step, by the instructions a job's compaction summarizes under — and a fresh session starts with it as its
    * first note, so a piece in hand survives the start. The request is this session's last; the session is then kept,
@@ -1129,33 +1184,46 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   }
 
   /** `! <command>`: the user runs it themselves, where the model would be refused; the model sees what it printed. */
-  async function shell(command) {
+  async function shellRun(command) {
     stopper = new AbortController();
     const run = await runCommand(command, { cwd: workspace().cwd, env: process.env, signal: stopper.signal });
-    const stopped = run.stopped === 'interrupted' ? `\n(${INTERRUPTED})` : '';
-    const output = run.error ?? cap(run.output.trimEnd(), undefined, run.omitted).toWellFormed() + stopped;
+    // How it ended, when not well, as the model's own shell says it: a failure that printed nothing is not "(no output)".
+    const failed = Boolean(run.error) || run.stopped !== null || run.status !== 0;
+    const ended = (text) => [text, run.stopped === 'interrupted' ? `(${INTERRUPTED})` : failed ? `(exit ${run.status ?? run.signal})` : ''].filter(Boolean).join('\n');
+    const output = run.error ?? ended(cap(run.output.trimEnd(), undefined, run.omitted).toWellFormed());
     // The user sees what their command printed; the model is given what a tool would have given it — without secrets, and well-formed.
-    const told = run.error ?? capRedacted(run.output.trimEnd(), undefined, run.omitted).toWellFormed() + stopped;
+    const told = run.error ?? ended(capRedacted(run.output.trimEnd(), undefined, run.omitted).toWellFormed());
     settleTail();
     params.messages.push({ role: 'user', content: [{ type: 'text', text: `I ran \`${redact(command).text}\` myself:\n${told || '(no output)'}` }] });
     spoken = true;
     persist();
-    return output;
+    return { output, failed };
   }
+  const shell = async (command) => (await shellRun(command)).output;
 
-  /** A slash command is a sentence the user did not have to type; unknown ones are said back. A path is not one: the word after the slash stands alone. */
+  /**
+   * A slash command is a sentence the user did not have to type; unknown ones are said back. A path is not one: the word
+   * after the slash stands alone — and so does a word no command is near, when a sentence follows it.
+   */
   function expand(line) {
     const m = /^\/(\w+)(?:\s+(.*))?$/s.exec(line);
     if (!m) return { text: line };
     const [, name, args = ''] = m;
+    // Words after a command that takes none are not dropped: `/new and then fix the login` would start over and lose the rest.
+    const alone = name === 'exit' || name === 'quit' || name === 'new' || name === 'clear' || name === 'memory' || name === 'undo' || name === 'context' || name === 'handoff' || name === 'config' || name === 'scorecard' || name === 'diff' || name === 'help';
+    if (alone && args.trim()) return { error: `/${name} takes nothing after it, so nothing was done — send /${name} alone, and the rest as a message of its own` };
     if (name === 'exit' || name === 'quit') return { control: 'quit' };
     if (name === 'new' || name === 'clear') return { control: 'new' };
-    if (name === 'memory' || name === 'undo' || name === 'context' || name === 'handoff' || name === 'config' || name === 'scorecard') return { control: name };
+    if (name === 'memory' || name === 'undo' || name === 'diff' || name === 'context' || name === 'handoff' || name === 'config' || name === 'scorecard') return { control: name };
     if (name === 'model' || name === 'resume' || name === 'mcp' || name === 'copy' || name === 'help' || name === 'stop' || name === 'export' || name === 'thinking') return { control: name, args: args.trim() };
     const make = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
+    // With nothing after it there is nothing to ask the model for: "Fix this: " alone would spend a turn on a guess.
+    if (make && !args.trim()) return { ...make(''), said: '', error: `/${name} needs ${commands.find((c) => c.name === name).args} after it, so nothing was sent` };
     if (make) return { ...make(args.trim()), said: args.trim() };
     // A command mistyped is answered with the one it is closest to, two keys off at most; one close to none, with them all.
     const close = closest(name, commands.map((c) => c.name));
+    // A word near no command with a sentence after it is a sentence that starts with a path: `/tmp is full, why?` is sent as it is.
+    if (!close && args.trim()) return { text: line };
     return { error: close ? `no command /${name} — did you mean /${close}?` : `no command /${name} — one of: ${commands.map((c) => `/${c.name}`).join(' ')}` };
   }
 
@@ -1272,6 +1340,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     tell,
     shell,
     undo,
+    changes,
+    shellRun,
     scorecard,
     expand,
     memoryPage,
@@ -1303,6 +1373,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     get params() {
       return params;
     },
+    /** The check a job at work is waiting on, as a line (`checks: make check (3m12s)`), or null: the job's row says it. */
+    jobActivity: (id) => activityOf(id)?.line ?? null,
     get contextTokens() {
       return lastContext;
     },
@@ -1421,7 +1493,12 @@ export async function chat(db, { model, effort, resume = null, send, input = pro
       // What a line cannot do is said in red, and the next line is read: a refused command does not end the chat.
       try {
         if (line.startsWith('!')) {
-          write(`${s.dim(await session.shell(line.slice(1).trim()))}\n`);
+          if (!line.slice(1).trim()) {
+            result('nothing to run — the command goes after the !');
+            continue;
+          }
+          const ran = await session.shellRun(line.slice(1).trim());
+          write(`${(ran.failed ? s.red : s.dim)(ran.output)}\n`);
           rule();
           continue;
         }
@@ -1452,6 +1529,13 @@ export async function chat(db, { model, effort, resume = null, send, input = pro
           const resumed = session.resume(args);
           write('\n');
           show('', resumed);
+          continue;
+        }
+        if (control === 'diff') {
+          // Piped, each file in a line with what it gained and lost; the screen draws the lines themselves.
+          const lines = (text) => (text ? text.replace(/\n$/, '').split('\n').length : 0);
+          const changed = session.changes();
+          result(changed.length === 0 ? NO_CHANGES : changed.map((c) => `${pathFrom(c.path, session.where().cwd)} — ${c.over !== undefined ? (c.past.bound === 'session' ? "not compared: the session's starts were full before it was first changed" : 'too large for its start to be kept, so not compared') : c.before === null ? `created, ${lines(c.now)} lines` : c.now === null ? `deleted, ${lines(c.before)} lines` : (({ regions, over: most, added, removed }) => (regions === null ? `changed, by more than ${most} lines` : `changed, +${added} −${removed}`))(changedRegions(c.before, c.now))}`).join('\n     '));
           continue;
         }
         if (control === 'model' || control === 'memory' || control === 'mcp' || control === 'undo') {

@@ -3,7 +3,10 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { createRenderer, explained, flow, header, highlight, linked, logoLines, markdownOf, messageAt, pickMessage, prompt, renderBlock, renderLine, renderTable, spinnerMessages, styles, sunset, toolView, transcript, withoutColourCodes, wrap } from '../src/tty.mjs';
+import { Box, render, Text } from 'ink';
+import { createElement as h } from 'react';
+import { changedRegions, createRenderer, explained, flow, header, highlight, linked, logoLines, markdownOf, messageAt, pickMessage, prompt, renderBlock, renderLine, renderTable, spinnerMessages, styles, sunset, toolView, transcript, visible, withoutColourCodes, wrap } from '../src/tty.mjs';
+import { fakeTty } from './fixtures/fake-tty.mjs';
 
 const on = styles(true);
 const off = styles(false);
@@ -606,5 +609,105 @@ describe('what a call came back with, on the screen', () => {
     assert.ok(line.text.length <= 400, `${line.text.length} characters`);
     assert.match(line.text, / …$/);
     assert.equal(toolView(call, { content: long, isError: false }, { full: true }).lines[0].text, long, 'in full, all of it');
+  });
+});
+
+describe('a diff of two versions of a file', () => {
+it('what /diff draws for a region is the region: over a few hundred small files, blank lines and missing last newlines among them, every count and every line drawn is the one that changed', () => {
+  // A generator with a seed, so a failure can be run again.
+  let seed = 20261129;
+  const random = (n) => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  const file = () => {
+    const lines = Array.from({ length: random(7) }, () => ['', '', 'a', 'b', 'c'][random(5)]);
+    return lines.length === 0 ? '' : lines.join('\n') + (random(3) === 0 ? '' : '\n');
+  };
+  const linesOf = (text) => (text === '' ? [] : text.replace(/\n$/, '').split('\n'));
+  // The longest run of lines both keep, by the table: what the fewest changes are measured against.
+  const kept = (a, b) => {
+    const t = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) t[i][j] = a[i - 1] === b[j - 1] ? t[i - 1][j - 1] + 1 : Math.max(t[i - 1][j], t[i][j - 1]);
+    return t[a.length][b.length];
+  };
+  const edit = { id: 'e', name: 'str_replace_based_edit_tool', input: { command: 'str_replace', path: 'f' } };
+  for (let n = 0; n < 400; n++) {
+    const [before, now] = [file(), file()];
+    const [a, b] = [linesOf(before), linesOf(now)];
+    const { regions, added, removed } = changedRegions(before, now);
+    const same = kept(a, b);
+    assert.deepEqual([added, removed], [b.length - same, a.length - same], `the fewest lines that changed: ${JSON.stringify([before, now])}`);
+    // Put in place of what went, a region after another, what came makes the file as it is now.
+    const made = [...a];
+    let drawnAdded = 0;
+    let drawnRemoved = 0;
+    for (const region of regions) {
+      const view = toolView(edit, { content: '', edit: region });
+      const went = view.lines.filter((l) => l.tone === 'del').map((l) => l.text.replace(/^ *\d+ - /, ''));
+      const came = view.lines.filter((l) => l.tone === 'add').map((l) => l.text.replace(/^ *\d+ \+ /, ''));
+      assert.deepEqual(view.stat, { added: region.added, removed: region.removed }, `the count beside the name is the region's: ${JSON.stringify([before, now, region])}`);
+      assert.deepEqual([came.length, went.length], [region.added, region.removed], `as many lines drawn as counted: ${JSON.stringify([before, now, view.lines])}`);
+      const from = region.line - 1 + region.lead;
+      assert.deepEqual(b.slice(from, from + came.length), came, `the lines that came, where the file has them now: ${JSON.stringify([before, now, region])}`);
+      assert.equal(view.detail, `f:${from + 1}`, 'and the line named beside the file is the first that changed');
+      drawnAdded += came.length;
+      drawnRemoved += went.length;
+      assert.deepEqual(made.slice(from, from + went.length), went, `the lines that went, where the file had them: ${JSON.stringify([before, now, region])}`);
+      made.splice(from, went.length, ...came);
+    }
+    assert.deepEqual(made, b, `the regions, applied, make the file: ${JSON.stringify([before, now, regions])}`);
+    assert.deepEqual([drawnAdded, drawnRemoved], [added, removed]);
+  }
+});
+
+it('past its cap a diff is said to be past it: no count is given that was not counted', () => {
+  const before = `${Array.from({ length: 1200 }, (_, i) => `row ${i}`).join('\n')}\n`;
+  const now = `${Array.from({ length: 1100 }, (_, i) => `other ${i}`).join('\n')}\n`;
+  assert.deepEqual(changedRegions(before, now), { regions: null, over: 1000 });
+  // One line out of place in a long file is a region, however long the file.
+  const moved = before.replace('row 7\n', '').replace('row 900\n', 'row 900\nrow 7\n');
+  assert.deepEqual(changedRegions(before, moved).regions.map((r) => [r.line, r.added, r.removed]), [[7, 0, 1], [900, 1, 0]]);
+});
+});
+
+describe('the columns a character takes', () => {
+  it('are never fewer than Ink draws: over the Basic Multilingual Plane and the wide ranges past it, a row of six of any character folds on the screen where the count says it does', async () => {
+    const scanned = [];
+    const span = (from, to) => {
+      for (let cp = from; cp <= to; cp++) {
+        const ch = String.fromCodePoint(cp);
+        // Not what a box ever holds, or what folds by other rules: controls, unassigned and private code points, surrogates, spaces.
+        if (!/[\p{C}\p{Z}]/u.test(ch)) scanned.push(ch);
+      }
+    };
+    span(0x21, 0xffff);
+    for (const [from, to] of [[0x16fe0, 0x16fff], [0x17000, 0x18dff], [0x18e00, 0x191ff], [0x1aff0, 0x1b2ff], [0x1d300, 0x1d37f], [0x1f100, 0x1f2ff], [0x1f300, 0x1faff], [0x20000, 0x2001f]]) span(from, to);
+    assert.ok(scanned.length > 60_000, `${scanned.length} characters scanned`);
+    const short = [];
+    for (let at = 0; at < scanned.length; at += 4096) {
+      const some = scanned.slice(at, at + 4096);
+      const tty = fakeTty({ columns: 12, rows: 10_000 });
+      // Six of each and a mark at the end, in a box twelve columns wide: one column each is one row, two is two.
+      const drawn = render(h(Box, { flexDirection: 'column', width: 12 }, ...some.map((ch, i) => h(Text, { key: i }, `${ch.repeat(6)}|`))), { stdout: tty.stdout, stdin: tty.stdin, debug: true, patchConsole: false, exitOnCtrlC: false });
+      const lines = tty.screen().split('\n');
+      drawn.unmount();
+      let line = 0;
+      for (const ch of some) {
+        let rows = 1;
+        while (line < lines.length && !lines[line].trimEnd().endsWith('|')) (line++, rows++);
+        line++;
+        const counted = visible(`${ch.repeat(6)}|`) > 12 ? 2 : 1;
+        if (rows > counted) short.push(`U+${ch.codePointAt(0).toString(16).toUpperCase()}`);
+      }
+    }
+    assert.deepEqual(short, [], 'characters Ink draws wider than they are counted');
+  });
+
+  it('counts a run of Hangul lead consonants as the screen draws it — two columns each — and a syllable built of its parts as one', () => {
+    assert.equal(visible('ᄀ'.repeat(900)), 1800);
+    assert.equal(visible('각'), 2);
+    assert.equal(visible('한글'), 4);
+    assert.equal(visible('䷀〈﹐\u{17000}\u{1f210}'), 10);
   });
 });

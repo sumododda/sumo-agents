@@ -71,6 +71,22 @@ test('every recorded miss is run again through today\'s search: what now finds s
   });
 });
 
+test('a recorded miss that is a question sumo was about to ask is left out of the score and counted apart: it was never a search', async () => {
+  await withDb(async (db) => {
+    const miss = (query, scope = 'global') => db.prepare('INSERT INTO search_misses (ts, query, scope) VALUES (?, ?, ?)').run(ago(10), query, scope);
+    said(db, 'that is right, go ahead with the deploy to staging');
+    for (const question of ['Is that right?', 'Shall I go ahead with the deploy?', ' Want me to do it? ']) miss(question);
+    miss('kubernetes ingress annotations');
+    miss('deploy staging');
+
+    const result = await memoryEval(db, { now: NOW, extract: never });
+    assert.deepEqual({ total: result.misses.total, found: result.misses.found, questions: result.misses.questions }, { total: 2, found: 1, questions: 3 }, 'counted, the three would have made it 4 of 5');
+    const lines = evalLines(result);
+    assert.equal(lines[0], 'search: 1 of 2 recorded misses now find something');
+    assert.equal(lines[1], '  left out: 3 that were questions sumo was about to ask, not searches');
+  });
+});
+
 test('the extractor is replayed on your own history: what you rejected or forgot must stay out, what you stated must be kept — filed-again junk and what it missed are named, and the score remembered', async () => {
   await withDb(async (db) => {
     const turns = {
@@ -181,7 +197,7 @@ test('sumo memory eval prints the numbers, and --json gives them as one object',
   assert.equal(run.code, 0, run.err);
   assert.match(run.out, /^search: 0 of 1 recorded misses now find something\n {2}still nothing: "kubernetes ingress annotations" \(global\)\nextractor [0-9a-f]{8}: not replayed — no memory with the turn it came from to replay yet\n$/);
   const json = JSON.parse(s.sumo(['memory', 'eval', '--json', '--limit', '3']).out);
-  assert.deepEqual({ misses: json.misses, score: json.score, worse: json.worse }, { misses: { total: 1, found: 0, still: [{ query: 'kubernetes ingress annotations', scope: 'global' }], stillMore: 0 }, score: null, worse: false });
+  assert.deepEqual({ misses: json.misses, score: json.score, worse: json.worse }, { misses: { total: 1, found: 0, questions: 0, still: [{ query: 'kubernetes ingress annotations', scope: 'global' }], stillMore: 0 }, score: null, worse: false });
   assert.equal(s.sumo(['memory', 'eval', '--limit', 'many']).code, 2);
 });
 

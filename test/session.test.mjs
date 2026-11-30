@@ -474,17 +474,16 @@ test('a session that has grown big says so once per band, with the compact hint 
   withSimba(s);
   const file = join(s.root, 'growing.jsonl');
   const session = { session_id: 'sess-big', cwd: '/Users/sumo/sumo-agents', transcript_path: file };
-  const hint = 'hint: focus on proj-simba; keep decisions and open job ids in a note; drop tool output and file contents.';
 
   grownTo(file, 40_000);
   assert.match(say(s, 'fix the briefing bug in simba', session).out, /^<project proj-simba>/);
   assert.equal(say(s, 'and the next bit', session).out, '', 'a small session is left alone');
 
   grownTo(file, 90_000);
-  assert.equal(
-    say(s, 'keep going', session).out,
-    `context: large — quality drops from here. Finish the piece in hand, then tell the user to type /handoff: a fresh session starts from your hand-off, and the memory block brings the thread back. ${hint}`,
-  );
+  const lean = say(s, 'keep going', session).out;
+  assert.match(lean, /^context: large — every request reads all of it again\. Hand heavy reading and searching to sub-agents/);
+  assert.match(lean, /for you alone: the screen shows the user the size, so do not mention it and do not suggest a fresh session\.$/);
+  assert.doesNotMatch(lean, /\/handoff|\/new|\/compact|tell the user/, 'the first band asks nothing of the user: the model said /handoff in reply after reply');
 
   grownTo(file, 100_000);
   assert.equal(say(s, 'and this too', session).out, '', 'the same band is not said twice');
@@ -494,7 +493,8 @@ test('a session that has grown big says so once per band, with the compact hint 
   grownTo(file, 155_000);
   assert.equal(
     say(s, 'one more thing', session).out,
-    'context: very large — start fresh now: note where you are (sumo job note; the end of the turn records "Left off"), then tell the user to type /handoff, which carries your hand-off into a fresh session, or /new. ' +
+    'context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that ' +
+      'a fresh session (/clear) starts from the memory block, and /compact with the hint below keeps this one going. Say it this once: never in a later reply. ' +
       'hint: focus on migrate to pnpm; keep decisions and open job ids in a note; drop tool output and file contents.',
   );
 });
@@ -507,12 +507,12 @@ test('a transcript that cannot be read never adds a line to the turn', () => {
   assert.deepEqual([run.code, run.out, run.err], [0, '', '']);
 });
 
-test('a task that ends in a big session ends with the nudge to start fresh', () => {
+test('a task that ends in a very large session ends with the nudge to start fresh; one merely large says nothing', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
   withSimba(s);
   const file = join(s.root, 'boundary.jsonl');
-  grownTo(file, 120_000);
+  grownTo(file, 160_000);
   say(s, 'start the pnpm migration in simba', { session_id: 'sess-boundary', cwd: '/x', transcript_path: file });
   const boundary = 'this session has grown large and the task just ended — a good moment for /new; the memory block brings the thread back.';
 
@@ -523,9 +523,9 @@ test('a task that ends in a big session ends with the nudge to start fresh', () 
   assert.equal(s.sumo(['job', 'abandon', '1']).out.trim(), `abandoned j1\n${boundary}`);
   assert.equal(s.sumo(['job', 'finish', '2', '--status', 'FAILED'], { input: '## Summary\npnpm broke the build.\n' }).out.trim(), `STATUS: FAILED — j2\n${boundary}`);
 
-  grownTo(file, 20_000);
+  grownTo(file, 120_000);
   assert.equal(s.sumo(['job', 'new', '--project', 'simba', '--title', 'third go'], { input: task }).code, 0);
-  assert.equal(s.sumo(['job', 'abandon', '3']).out.trim(), 'abandoned j3', 'a small session is not told to start over');
+  assert.equal(s.sumo(['job', 'abandon', '3']).out.trim(), 'abandoned j3', 'a session that is large, not very large, is not told to start over');
 });
 
 test('a search with no word in it is refused the same way for what the user said as for memories; a turn that opens with a path is kept', () => {

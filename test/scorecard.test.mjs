@@ -6,13 +6,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MODEL_IDS, modelId, pricesFrom, setModel } from '../src/catalog.mjs';
+import { allModels, MODEL_IDS, modelId, modelLines, pricesFrom, setModel } from '../src/catalog.mjs';
 import { createChat } from '../src/chat.mjs';
 import { openDb, setMeta } from '../src/db.mjs';
+import { costOf } from '../src/model.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
-import { chooseChatRoute, chooseRoute, EFFORTS, ledgerCost, pickRoute, routePolicy } from '../src/route.mjs';
-import { activeScorecard, readWritten, refreshScorecard, routeScore, savedScorecard, scorecardLines, scorecardReport, scorecardSummary, scorecardWriter } from '../src/scorecard.mjs';
+import { chooseChatRoute, chooseRoute, EFFORTS, explainRoute, ledgerCost, pickRoute, routePolicy, routingBy } from '../src/route.mjs';
+import { activeScorecard, costSource, readWritten, refreshScorecard, routeScore, savedScorecard, scorecardLines, scorecardReport, scorecardSummary, scorecardWriter } from '../src/scorecard.mjs';
 import { settingsPage } from '../src/settings.mjs';
 import { runUi } from '../src/ui.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
@@ -111,12 +112,12 @@ test("a written scorecard is read as places among Sumo's models, and a route's s
     const opusHigh = routeScore(card, 'opus', 'high', EFFORTS);
     assert.equal(opusHigh.sources, 3);
     assert.equal(opusHigh.score, 1, 'first in all three');
-    assert.equal(opusHigh.cost, 3.97, 'the cost is the first source that prices this route');
+    assert.deepEqual(opusHigh.costs, { cursorbench: 3.97, arena: 2.12 }, 'what a task costs on it, by each source that says: never one number of mixed units');
     // LMArena lists opus only at high: opus at medium borrows that place, so a source that skips an effort never lifts it, and does not price it.
     const opusMedium = routeScore(card, 'opus', 'medium', EFFORTS);
     assert.equal(opusMedium.sources, 3);
     assert.ok(opusMedium.score < opusHigh.score, 'a lower effort scores lower');
-    assert.equal(opusMedium.cost, 2.91, 'priced from its own effort, not the one it borrowed');
+    assert.deepEqual(opusMedium.costs, { cursorbench: 2.91 }, 'priced from its own effort, not the one it borrowed');
     assert.equal(routeScore(card, 'fable', 'high', EFFORTS), null, 'a model no source lists is not on the scorecard');
   });
 });
@@ -240,7 +241,7 @@ test('code picks the cheapest route that clears the kind\'s bar, at the effort t
   });
 });
 
-test('where the APIs give no cost, the ledger prices a route: its own jobs\' average, else its typical job at the model\'s prices', async () => {
+test('where the APIs give no cost, the ledger prices a route: what a job done on it has cost, else its typical job at the model\'s prices', async () => {
   await withCard(SOURCES, async (db, { root }) => {
     const card = savedScorecard();
     assert.equal(ledgerCost(db, 'worker'), null, 'no finished job: the benchmarks\' cost stands');
@@ -255,17 +256,17 @@ test('where the APIs give no cost, the ledger prices a route: its own jobs\' ave
     request(job('opus', 'high', 'running'), 'claude-opus-5-5', 9, { input: 1_000_000 });
     const ledger = ledgerCost(db, 'worker');
     const sonnet = ledger.own.get('sonnet/low');
-    assert.equal(sonnet.jobs, 2, 'a job still running is not counted');
-    assert.ok(Math.abs(sonnet.cost - 0.03) < 1e-12, 'the average of its finished jobs: ($0.05 + $0.01) / 2');
-    assert.deepEqual(ledger.typical, { input: 15_000, cached: 12_000, written: 0, output: 750 }, 'the typical finished job');
+    assert.equal(sonnet.jobs, 1, 'the one job done: a job still running is not counted, and one that failed got nothing done');
+    assert.ok(Math.abs(sonnet.cost - 0.06) < 1e-12, 'everything its finished jobs spent, over the one done: $0.05 + $0.01');
+    assert.deepEqual(ledger.typical, { input: 30_000, cached: 24_000, written: 0, output: 1500 }, 'what a job done took, the failed one\'s requests with it');
     const pick = pickRoute({ card, usable: ['haiku', 'sonnet', 'opus'], kind: 'routine', surface: 'one spot', highest: 'high', ledger });
     assert.equal(`${pick.model}/${pick.effort}`, 'sonnet/low');
-    assert.match(pick.why, /at \$0\.03 a job, by its 2 in the ledger, the cheapest of/);
-    // A route with no jobs of its own: the benchmarks' cost, scaled by how the ledger's routes compare with them (here $0.03 against
+    assert.match(pick.why, /at \$0\.06 a job, by its 1 done in the ledger, the cheapest of/);
+    // A route with no jobs of its own: the benchmarks' cost, scaled by how the ledger's routes compare with them (here $0.06 against
     // $0.37), so a dearer effort stays dearer — opus at medium costs more than opus at low, though neither was run.
     const hard = pickRoute({ card, usable: ['haiku', 'sonnet', 'opus'], kind: 'hard', surface: 'a few files', highest: 'high', ledger });
     assert.equal(`${hard.model}/${hard.effort}`, 'opus/medium');
-    assert.match(hard.why, /opus\/medium scores 0\.96 at \$0\.24 a job, from the benchmarks scaled to the ledger's \(×0\.081\), the cheapest of 2 that do$/);
+    assert.match(hard.why, /opus\/medium scores 0\.96 at \$0\.47 a job, from the benchmarks scaled to the ledger's \(×0\.16\), the cheapest of 2 that do$/);
   });
 });
 
@@ -354,10 +355,12 @@ test('routes of equal cost, or any of unknown cost, go to the lower rung — the
     const routine = pickRoute({ card, usable, kind: 'routine', surface: 'one spot', highest: 'high' });
     assert.equal(`${routine.model}/${routine.effort}`, 'sonnet/low');
   });
-  // The agent board alone prices only the efforts it lists: a priced route is not taken over one it does not price.
+  // The agent board alone scores and prices haiku only at high: its low and medium borrow that score, and cost at most as much. The
+  // bound ranks after the price it was taken from, so the route the board scored runs — not a lower effort on a score it never earned.
   await withCard({ cursorbench: { error: 'answered 503' }, arena: SOURCES.arena, intelligence: { error: 'answered 503' } }, async (db) => {
     const pick = pickRoute({ card: savedScorecard(), usable, kind: 'mechanical', surface: 'one spot', highest: 'high' });
-    assert.equal(`${pick.model}/${pick.effort}`, 'haiku/low', 'not haiku/high, the one route of three the board prices');
+    assert.equal(`${pick.model}/${pick.effort}`, 'haiku/high', pick.why);
+    assert.match(pick.why, /haiku\/high scores 0\.00 at \$0\.08 a task on the benchmarks, the cheapest of 9 that do$/);
   });
   // Every route at the same cost.
   const same = { entries: [entry('haiku', 'low', 0.3, 1), entry('sonnet', 'low', 0.4, 1), entry('opus', 'low', 0.5, 1)] };
@@ -396,7 +399,7 @@ test('a retry on the scorecard runs on the cheapest route that scores above the 
     const scoreOf = (model, effort) => routeScore(savedScorecard(), model, effort, EFFORTS)?.score ?? -1;
     assert.ok(scoreOf(route.model, route.effort) > scoreOf('haiku', 'medium'), `${route.model}/${route.effort}: ${route.reason}`);
     assert.equal(`${route.model}/${route.effort}`, 'haiku/high', 'the cheapest route that does');
-    assert.match(route.reason, /needs 0\.17, what haiku\/high scores a step smaller and more than 0\.08, what the attempt retried scores; haiku\/high scores 0\.17/);
+    assert.match(route.reason, /needs 0\.17, what haiku\/high scores a step smaller and 0\.05 more than 0\.08, what the attempt retried scores — or any more at its effort; haiku\/high scores 0\.17/);
     assert.doesNotMatch(route.reason, /policy:/, 'the ladder is not climbed as well');
   }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
 });
@@ -475,7 +478,7 @@ test("a model that takes no effort is priced by all its jobs, whatever effort th
     assert.deepEqual([...ledger.own.keys()].sort(), ['composer/*', 'grok/xhigh', 'haiku/medium']);
     const pick = pickRoute({ card: savedScorecard(), usable: ['haiku', 'composer', 'grok', 'opus'], kind: 'mechanical', surface: 'a few files', ledger });
     assert.equal(`${pick.model}/${pick.effort}`, 'composer/medium', pick.why);
-    assert.match(pick.why, /at \$0\.03 a job, by its 2 in the ledger/);
+    assert.match(pick.why, /at \$0\.03 a job, by its 2 done in the ledger/);
   });
 });
 
@@ -489,6 +492,8 @@ test('a scorecard written for another version of a model the router may pick is 
     routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'one spot', risky: false, model: 'sonnet', effort: 'low', reason: 'a fix' });
     const route = await chooseRoute(db, { agent: 'worker', project, task: 'fix the flag', title: 'fix' });
     assert.equal(`${route.model}/${route.effort}`, 'sonnet/low', 'sonnet is not left out of routing for want of a score');
+    assert.equal(route.reason, 'router: a fix; scorecard set aside (it scores another version of sonnet): by the rule', 'and the route says so');
+    assert.ok(scorecardLines(db, EFFORTS, { aside: routingBy(db, ['haiku', 'sonnet', 'opus']).aside }).includes("  set aside: it scores another version of sonnet — jobs and auto are routed by the router's rule until /scorecard, in a chat, writes it again"), 'so does sumo models, over the table it still draws');
     assert.ok(JSON.parse(readFileSync(join(root, 'router-saw.json'), 'utf8')).schema.properties.model, 'the router was asked to choose');
   }, routerEnv);
 });
@@ -498,15 +503,16 @@ test('setup writes no scorecard, and sumo models shows the one /scorecard wrote 
   const binDir = join(s.root, 'bin');
   mkdirSync(binDir);
   const none = s.sumo(['models']);
-  assert.match(none.out, /^scorecard: none written — \/scorecard, in a chat, has the strongest Claude model on read the benchmarks and write it$/m, none.out);
+  assert.match(none.out, /^scorecard: none written — jobs and auto are routed by the router's rule, over Claude's models alone; \/scorecard, in a chat, has the strongest Claude model on read the benchmarks and write one$/m, none.out);
   const first = s.sumo(['setup', '--bin-dir', binDir, '--no-model']);
   assert.equal(first.code, 0, first.err);
   assert.match(first.out, /^scorecard none written — \/scorecard, in a chat, has the strongest Claude model on write it; until then routing goes by its rule$/m, first.out);
 
   writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile(SOURCES)));
   const listed = s.sumo(['models']).out;
-  assert.match(listed, /^scorecard: written 2026-11-18 by fable\/max from cursorbench; arena; intelligence$/m, listed);
-  assert.match(listed, /^ {2}a score is where a model falls among haiku, sonnet, opus, fable, composer, grok, 0 to 1, averaged over the sources; a cost is one task's$/m);
+  assert.match(listed, /^scorecard: written 2026-11-18 \(\d+ days ago\) by fable\/max from cursorbench; arena; intelligence$/m, listed);
+  assert.doesNotMatch(listed, /set aside/, 'read by routing: nothing to say');
+  assert.match(listed, /^ {2}a score is where a model falls among haiku, sonnet, opus, fable, composer, grok, 0 to 1, averaged over the sources; a cost is one task's on cursorbench$/m);
   assert.match(listed, /^ {2}opus {3}low \d\.\d\d \$1\.17 · medium \d\.\d\d \$2\.91 · high 1\.00 \$3\.97 · xhigh 1\.00 · max 1\.00$/m, 'an effort no source prices has no cost');
   assert.match(listed, /^ {2}fable {2}not listed by any source$/m);
   assert.doesNotMatch(listed, /^ {2}composer /m, 'a model switched off — Cursor\'s, before Discover — is not on it');
@@ -552,7 +558,7 @@ test('/scorecard in the chat draws the writer\'s calls as steps, then what it sa
       const tty = fakeTty({ columns: 120 });
       const ui = runUi({ session, events, stdin: tty.stdin, stdout: tty.stdout, messages: ['Working'], cwd: '/work/here', logo: [], debug: true, progress: false });
       try {
-        await tty.type('/scorecard\r');
+        await tty.type('/scorecard', '\r');
         for (const end = Date.now() + 10_000; Date.now() < end && !/Saved: written/.test(tty.screen()); ) await new Promise((r) => setTimeout(r, 10));
         const screen = tty.screen();
         assert.match(screen, /write_scorecard/, screen);
@@ -661,4 +667,580 @@ test('a route of a Cursor model is avoided by its whole name, and a retry steps 
   assert.equal(retried.model, 'opus', 'the same model through Cursor is no step above it');
   const scout = routePolicy({ agent: 'scout', routed: { model: 'cursor/claude-haiku-5-5', effort: 'low' }, usable: ['cursor/claude-haiku-5-5', 'sonnet'] });
   assert.deepEqual([scout.model, scout.effort], ['sonnet', 'low'], 'the rules for a model hold for it through Cursor');
+});
+
+// The audit of Nov 29 2026: each of these was shown going wrong on the owner's own scorecard and ledger.
+
+test('a job that failed makes its route dearer, never cheaper — in this project and every other: a run is priced at all its finished jobs spent over the ones it got done, and a run that got none done has no price of its own', async () => {
+  await withCard(SOURCES, async (db, { root }) => {
+    for (const dir of ['a', 'b']) mkdirSync(join(root, dir));
+    const { project: a } = addProject(db, join(root, 'a'), { slug: 'alpha', now: '2026-11-18T12:00:00.000Z' });
+    const { project: b } = addProject(db, join(root, 'b'), { slug: 'beta', now: '2026-11-18T12:00:00.000Z' });
+    for (let i = 0; i < 4; i++) jobOn(db, a.slug, { model: 'sonnet', effort: 'high', cost: 1.2 });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'many interacting parts', risky: false, reason: 'a feature' });
+    const before = await chooseRoute(db, { agent: 'worker', project: b, task: 'x', title: 'x' });
+    assert.equal(`${before.model}/${before.effort}`, 'sonnet/high', before.reason);
+    // One worker on opus at high effort dies two cents in, in the other project.
+    jobOn(db, a.slug, { model: 'opus', effort: 'high', status: 'failed', cost: 0.02 });
+    const ledger = ledgerCost(db, 'worker');
+    assert.deepEqual([...ledger.own.keys()], ['sonnet/high'], 'opus at high effort has got no job done: no price of its own');
+    const after = await chooseRoute(db, { agent: 'worker', project: b, task: 'x', title: 'x' });
+    assert.equal(`${after.model}/${after.effort}`, 'sonnet/high', `not opus at high effort at two cents a job: ${after.reason}`);
+    assert.match(after.reason, /sonnet\/high scores \d\.\d\d at \$1\.20 a job, by its 4 done in the ledger/);
+    // A failure on a run that does get jobs done is what those jobs cost.
+    jobOn(db, a.slug, { model: 'sonnet', effort: 'high', status: 'failed', cost: 0.8 });
+    assert.ok(Math.abs(ledgerCost(db, 'worker').own.get('sonnet/high').cost - 1.4) < 1e-9, '$5.60 spent, four done');
+  }, routerEnv);
+});
+
+test("a benchmark's costs are read from one source — the one that prices the most routes — so the order the sources were written in changes no pick, and no route is cheapest by another board's dollar", async () => {
+  const asks = ['mechanical', 'routine', 'hard', 'novel'].flatMap((kind) => ASKS.map(([surface, risky]) => ({ kind, surface, risky })));
+  const usable = ['haiku', 'sonnet', 'opus'];
+  const picks = async (sources) => {
+    let out;
+    await withCard(sources, async () => {
+      out = asks.map((ask) => pickRoute({ card: savedScorecard(), usable, highest: 'high', ...ask })).map((p) => `${p.model}/${p.effort}`);
+    });
+    return out;
+  };
+  const forward = await picks(SOURCES);
+  const backward = await picks({ intelligence: SOURCES.intelligence, arena: SOURCES.arena, cursorbench: SOURCES.cursorbench });
+  assert.deepEqual(backward, forward);
+  // One board prices a single route, in its own cheap dollar; the other prices three.
+  const cheap = { entries: [entry('haiku', '*', 10), entry('sonnet', 'high', 50, 0.05), entry('opus', 'high', 60)] };
+  const dear = { entries: [entry('haiku', 'high', 10, 3), entry('sonnet', 'high', 50, 9), entry('opus', 'high', 60, 12)] };
+  await withCard({ cheap, dear }, async () => {
+    const card = savedScorecard();
+    assert.equal(costSource(['haiku', 'sonnet', 'opus'].map((m) => routeScore(card, m, 'high', EFFORTS))), 'dear');
+    const pick = pickRoute({ card, usable: ['sonnet', 'opus'], kind: 'mechanical', surface: 'many interacting parts' });
+    assert.match(pick.why, /sonnet\/high scores \d\.\d\d at \$9\.00 a task on the benchmarks/, 'priced on the board that prices opus too, not at five cents against its twelve dollars');
+  });
+});
+
+/** One board with fable on it, below opus at every effort: a worker's first attempt may not start there while opus is on. */
+const WITH_FABLE = {
+  cursorbench: {
+    entries: [
+      ...SOURCES.cursorbench.entries,
+      entry('fable', 'low', 0.4, 5.44), entry('fable', 'medium', 0.41, 7.05), entry('fable', 'high', 0.43, 9.08),
+    ],
+  },
+};
+
+test("a route the project's record is against is passed over only while another clears the bar: the bar is a requirement, the record a preference — so a larger ask never scores lower, and the policy has no first attempt to move back", async () => {
+  await withCard(WITH_FABLE, async (db, { root }) => {
+    const card = savedScorecard();
+    const usable = ['opus', 'fable'];
+    const scoreOf = (p) => routeScore(card, p.model, p.effort, EFFORTS).score;
+    for (const models of [usable, ['sonnet', ...usable]]) {
+      for (const avoid of ['opus/high', 'opus/medium', 'sonnet/high', 'fable/high']) {
+        for (const kind of ['mechanical', 'routine', 'hard', 'novel']) {
+          const picks = ASKS.map(([surface, risky]) => pickRoute({ card, usable: models, kind, surface, risky, highest: 'high', avoid: [avoid] }));
+          for (const [easier, harder] of [[0, 1], [2, 3], [4, 5], [0, 2], [2, 4], [1, 3], [3, 5]]) {
+            assert.ok(scoreOf(picks[harder]) >= scoreOf(picks[easier]), `against ${avoid}, ${kind}: ${picks[harder].why} — after — ${picks[easier].why}`);
+          }
+        }
+      }
+    }
+    // Opus at medium effort was picked a step smaller; of the routes at high, only opus scores as much — fable, the one the record is not against, does not.
+    const many = pickRoute({ card, usable, kind: 'hard', surface: 'many interacting parts', highest: 'high', avoid: ['opus/high'] });
+    assert.equal(`${many.model}/${many.effort}`, 'opus/high', 'the one route over the bar, record or no record');
+    assert.match(many.why, /opus\/high scores \d\.\d\d at \$3\.97 a task on the benchmarks, the cheapest of 1 that do — this project's record is against it, and no other route does$/);
+
+    // End to end: where a first attempt may not start is out of the pool, so the policy moves nothing after the pick.
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    for (const off of ['haiku', 'sonnet']) setModel(db, off, false, '2026-11-18T12:00:00.000Z');
+    jobOn(db, project.slug, { model: 'opus', effort: 'high', status: 'failed' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'many interacting parts', risky: false, reason: 'a design' });
+    const route = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 'x' });
+    assert.equal(`${route.model}/${route.effort}`, 'opus/high');
+    assert.doesNotMatch(route.reason, /policy:|fable/, route.reason);
+    assert.match(route.reason, /this project's record is against it, and no other route does$/);
+  }, routerEnv);
+});
+
+test("a route's record is its last five jobs as that agent: a scout's failure is nothing against a worker on the route, and jobs done since outweigh an old failure", async () => {
+  await withCard(SOURCES, async (db, { root }) => {
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'one spot', risky: false, reason: 'a fix' });
+    const worker = async () => {
+      const r = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 'x' });
+      return `${r.model}/${r.effort}`;
+    };
+    assert.equal(await worker(), 'sonnet/low');
+    jobOn(db, project.slug, { model: 'sonnet', effort: 'low', status: 'failed', agent: 'scout' });
+    assert.equal(await worker(), 'sonnet/low', "a scout's failed read is not a worker's record");
+    jobOn(db, project.slug, { model: 'sonnet', effort: 'low', status: 'failed' });
+    assert.notEqual(await worker(), 'sonnet/low', 'a worker failed there: passed over while another route clears the bar');
+    for (let i = 0; i < 2; i++) jobOn(db, project.slug, { model: 'sonnet', effort: 'low' });
+    assert.equal(await worker(), 'sonnet/low', 'two done since: the record is no longer against it');
+    // Five failures, then five done: the failures are out of the record.
+    for (let i = 0; i < 5; i++) jobOn(db, project.slug, { model: 'sonnet', effort: 'low', status: 'failed' });
+    assert.notEqual(await worker(), 'sonnet/low');
+    for (let i = 0; i < 5; i++) jobOn(db, project.slug, { model: 'sonnet', effort: 'low' });
+    assert.equal(await worker(), 'sonnet/low');
+  }, routerEnv);
+});
+
+test('a model a source scores only at high effort is not run at low on that score: a price that is only a bound ranks after the price it was taken from', async () => {
+  const bench = { entries: [entry('haiku', 'high', 10, 0.1), entry('sonnet', 'high', 50, 1), entry('opus', 'high', 60, 4), entry('opus', 'low', 30, 1.2)] };
+  await withCard({ bench }, async () => {
+    const pick = pickRoute({ card: savedScorecard(), usable: ['sonnet', 'opus'], kind: 'hard', surface: 'one spot' });
+    assert.equal(`${pick.model}/${pick.effort}`, 'sonnet/high', pick.why);
+    assert.match(pick.why, /sonnet\/high scores 0\.67 at \$1\.00 a task on the benchmarks, the cheapest/);
+  });
+});
+
+test("with only Cursor's models on and a scorecard saved, a turn on auto is routed like a job is: sorting, the router names no model", async () => {
+  await withCard(WITH_CURSOR, async (db, { root }) => {
+    setMeta(db, 'models.state', JSON.stringify(Object.fromEntries(['haiku', 'sonnet', 'opus', 'fable', 'composer', 'grok'].map((m) => [m, { on: ['composer', 'grok'].includes(m), note: 'set 2026-11-18' }]))));
+    routerSays(join(root, 'router-answer.json'), { kind: 'mechanical', surface: 'one spot', risky: false, reason: 'a typo' });
+    const turn = await chooseChatRoute(db, { project: null, text: 'fix the typo in the README heading' });
+    assert.equal(`${turn.model}/${turn.effort}`, 'composer/low', turn.reason);
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('a retry needs a real gain: a route two hundredths above the attempt retried is the same attempt again — it takes 0.05 more, or a stronger model at the same effort', async () => {
+  // Twenty-five routes in the order they score, a dollar dearer each: one step up the ruler is 0.042.
+  const order = ['haiku/low', 'haiku/medium', 'haiku/high', 'haiku/xhigh', 'haiku/max', 'sonnet/low', 'sonnet/medium', 'sonnet/high', 'grok/low', 'grok/medium', 'grok/high', 'grok/xhigh', 'composer/*',
+    'fable/low', 'fable/medium', 'sonnet/xhigh', 'opus/low', 'opus/medium', 'opus/high', 'sonnet/max', 'fable/high', 'fable/xhigh', 'opus/xhigh', 'fable/max', 'opus/max'];
+  const bench = { entries: order.map((route, i) => entry(...route.split('/'), i, i + 1)) };
+  await withCard({ bench }, async () => {
+    const card = savedScorecard();
+    const failed = { score: routeScore(card, 'opus', 'high', EFFORTS).score, effort: 'high' };
+    const retry = (usable) => pickRoute({ card, usable, kind: 'mechanical', surface: 'one spot', avoid: ['opus/high'], above: failed });
+    const both = retry(['sonnet', 'opus']);
+    assert.equal(`${both.model}/${both.effort}`, 'opus/xhigh', `not sonnet at max, one step up and cheaper: ${both.why}`);
+    assert.equal(both.climbed, true);
+    assert.match(both.why, /and 0\.05 more than 0\.75, what the attempt retried scores — or any more at its effort; opus\/xhigh scores 0\.92/);
+    const withFable = retry(['sonnet', 'opus', 'fable']);
+    assert.equal(`${withFable.model}/${withFable.effort}`, 'fable/high', 'a model that scores more at the same effort is a step up, by however little');
+    assert.equal(retry(['sonnet']).climbed, false, 'no route of sonnet is a real gain: the policy steps up the ladder instead');
+  });
+});
+
+test("sumo models shows a model only at the efforts it takes — Grok has no max, Composer one cell — says how old the scorecard is, and that one fetched before 0.8.2 is not read", async () => {
+  await withCard(WITH_CURSOR, async (db) => {
+    setMeta(db, 'models.state', CURSOR_ON);
+    const lines = scorecardLines(db, EFFORTS, { now: '2026-11-29T09:00:00.000Z' });
+    assert.equal(lines[0], 'scorecard: written 2026-11-18 (10 days ago) by fable/max from cursorbench');
+    const row = (model) => lines.find((l) => l.startsWith(`  ${model} `)).trim().replace(/ +/g, ' ');
+    assert.match(row('grok'), /^grok low \d\.\d\d \$1\.58 · medium \d\.\d\d \$3\.49 · high \d\.\d\d \$4\.69 · xhigh \d\.\d\d \$6\.01$/, 'its max is its xhigh said again');
+    assert.match(row('composer'), /^composer any effort \d\.\d\d \$0\.05$/, 'not the same cell five times');
+    assert.match(row('opus'), / · max \d\.\d\d \$13\.43$/);
+    const report = scorecardReport(db, { ok: true, by: 'fable/max', usd: 0.4, card: savedScorecard() }, EFFORTS);
+    assert.match(report, /^\| grok \|.*\| — \|$/m, 'the table keeps its columns: a dash under max');
+  }, () => ({ CURSOR_API_KEY: 'stand-in' }));
+  await withCard(null, async (db) => {
+    assert.match(scorecardLines(db, EFFORTS)[0], /^scorecard: none written — jobs and auto are routed by the router's rule, .* write one$/);
+    assert.match(scorecardLines(db, EFFORTS, { legacy: true })[0], / write one \(the one fetched before 0\.8\.2 is not read\)$/);
+  });
+});
+
+/** A listing with two models that stop short of Sumo's top efforts: GPT through Cursor takes none above high, Sonnet 4.6 has no xhigh. Each has a list price. */
+const listShort = (db) => {
+  setMeta(db, 'models.listed', JSON.stringify({
+    claude: [{ id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', efforts: ['low', 'medium', 'high', 'max'] }],
+    cursor: [{ id: 'gpt-5.5', label: 'GPT-5.5', base: [], efforts: ['low', 'medium', 'high'], at: { low: [], medium: [], high: [] } }],
+  }));
+  setMeta(db, 'models.prices', JSON.stringify({ 'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.1 }, 'cursor/gpt-5.5': { input: 1.25, output: 10, cacheRead: 0.1 } }));
+  // Read again, as every lookup with no database at hand reads it.
+  allModels(db);
+};
+/** Switches on exactly `on`, of every model known. */
+const onlyOn = (db, on) => {
+  for (const m of allModels(db)) setModel(db, m, on.includes(m), '2026-11-18T12:00:00.000Z');
+};
+
+test('a model that stops below the effort the work asks for is routed at its top effort: with only such models on, a risky turn and a retry still get a route with a model in it', async () => {
+  const bench = { entries: [entry('haiku', '*', 30), entry('sonnet', '*', 50), entry('opus', '*', 60), entry('cursor/gpt-5.5', 'low', 52, 0.4), entry('cursor/gpt-5.5', 'high', 58, 0.9)] };
+  await withCard({ bench }, async (db, { root }) => {
+    listShort(db);
+    onlyOn(db, ['cursor/gpt-5.5']);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    // Hard, risky, many interacting parts asks for xhigh: GPT takes high at most.
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'many interacting parts', risky: true, reason: 'touches auth' });
+    const chat = await chooseChatRoute(db, { project, text: 'rewrite the token refresh across the services, carefully please' });
+    assert.deepEqual({ model: chat.model, effort: chat.effort }, { model: 'cursor/gpt-5.5', effort: 'high' });
+    assert.match(chat.reason, /^touches auth; scorecard: hard, risky, many interacting parts needs /);
+    const failed = jobOn(db, project.slug, { model: 'cursor/gpt-5.5', effort: 'high', status: 'failed' });
+    const retry = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: failed });
+    assert.equal(`${retry.model}/${retry.effort}`, 'cursor/gpt-5.5/high', 'nothing is above it: its top effort again, never an effort it does not take');
+    assert.doesNotMatch(retry.reason, /undefined|null/);
+    assert.match(retry.reason, /; scorecard: /);
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test("a retry that scores well above the attempt retried has climbed, though no route clears the kind's bar: the policy does not send it back up the ladder to the model that failed", async () => {
+  // Opus is off but still on the ruler; fable, the dearest model on, scores below sonnet.
+  const bench = { entries: [entry('haiku', 'low', 20, 0.1), entry('haiku', 'high', 30, 0.3), entry('sonnet', 'low', 50, 0.4), entry('sonnet', 'high', 68, 1.2), entry('sonnet', 'max', 70, 2.5),
+    entry('opus', 'low', 90, 2), entry('opus', 'medium', 92, 3), entry('opus', 'high', 94, 4), entry('opus', 'xhigh', 96, 5), entry('opus', 'max', 100, 6), entry('fable', 'medium', 45, 5), entry('fable', 'high', 47, 8), entry('fable', 'max', 48, 12)] };
+  await withCard({ bench }, async (db, { root }) => {
+    setModel(db, 'opus', false, '2026-11-18T12:00:00.000Z');
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const failed = jobOn(db, project.slug, { model: 'fable', effort: 'medium', status: 'failed' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'novel', surface: 'one spot', risky: false, reason: 'a new algorithm' });
+    const route = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: failed });
+    assert.equal(`${route.model}/${route.effort}`, 'sonnet/max', route.reason);
+    assert.match(route.reason, /none does, and sonnet\/max scores best at 0\.58$/, 'the best route there is, and no policy after it');
+    // Of the routes under the bar, one that climbs is taken before a better-scored one that does not — and says it climbed.
+    const card = activeScorecard(db);
+    const pick = pickRoute({ card, usable: ['haiku', 'sonnet', 'fable'], kind: 'novel', surface: 'one spot', above: { score: routeScore(card, 'sonnet', 'max', EFFORTS).score, effort: 'max' } });
+    assert.equal(pick.climbed, false, 'nothing scores above sonnet at max: the policy steps up the ladder, as before');
+  }, routerEnv);
+});
+
+test("with a scorecard a reviewer needs at least what the judged job's route scores, and is not moved to its dearer model when that one scores less", async () => {
+  const bench = { entries: [entry('haiku', 'low', 20, 0.1), entry('haiku', 'high', 30, 0.3), entry('sonnet', 'low', 50, 0.4), entry('sonnet', 'high', 68, 1.2), entry('opus', 'low', 80, 1.2), entry('opus', 'medium', 90, 2.9), entry('opus', 'high', 100, 4),
+    entry('fable', 'low', 60, 5), entry('fable', 'medium', 70, 8), entry('fable', 'high', 75, 12)] };
+  await withCard({ bench }, async (db, { root }) => {
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const work = jobOn(db, project.slug, { model: 'fable', effort: 'medium' });
+    // Mechanical work in one spot would go to haiku: the judged job's route, at 0.56, is the bar.
+    routerSays(join(root, 'router-answer.json'), { kind: 'mechanical', surface: 'one spot', risky: false, reason: 'a small review' });
+    const route = await chooseRoute(db, { agent: 'reviewer', project, task: 'x', title: 'review', reviews: work });
+    assert.equal(`${route.model}/${route.effort}`, 'opus/medium', route.reason);
+    assert.match(route.reason, /scorecard: mechanical, one spot needs 0\.56, what the job it judges scores; opus\/medium scores 0\.89 at \$2\.90 a task on the benchmarks, the cheapest of 4 that do$/, 'picked at medium effort or above: nothing is moved after the pick');
+    assert.doesNotMatch(route.reason, /at least as strong/);
+  }, routerEnv);
+});
+
+test("a run's record is read over the run, whatever effort its jobs were labelled with: one failed Composer job at high does not outweigh ten done at low", async () => {
+  const bench = { entries: [entry('haiku', '*', 10, 0.1), entry('composer', '*', 50, 0.2), entry('sonnet', '*', 60, 1), entry('opus', '*', 100, 4)] };
+  await withCard({ bench }, async (db, { root }) => {
+    setMeta(db, 'models.state', CURSOR_ON);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'one spot', risky: false, reason: 'a small fix' });
+    const pick = async () => { const r = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't' }); return `${r.model}/${r.effort}`; };
+    assert.equal(await pick(), 'composer/low');
+    for (let i = 0; i < 5; i += 1) jobOn(db, project.slug, { model: 'composer', effort: 'low' });
+    jobOn(db, project.slug, { model: 'composer', effort: 'high', status: 'failed' });
+    for (let i = 0; i < 5; i += 1) jobOn(db, project.slug, { model: 'composer', effort: 'low' });
+    assert.equal(await pick(), 'composer/low', 'Composer takes no effort: low and high are one run, and its last five jobs are done');
+    for (const effort of ['medium', 'high', 'medium']) jobOn(db, project.slug, { model: 'composer', effort, status: 'failed' });
+    assert.equal(await pick(), 'sonnet/low', 'three of its last five failed, under whatever label');
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('a retry on the top model steps to the next effort that model takes — Sonnet 4.6, with no xhigh, goes from high to max, not to high again', async () => {
+  await withCard(null, async (db) => {
+    listShort(db);
+    const usable = ['haiku', 'sonnet', 'claude-sonnet-4-6'];
+    const step = (prev) => { const r = routePolicy({ agent: 'worker', routed: { model: 'haiku', effort: 'low' }, retryOf: { id: 1, status: 'failed', ...prev }, usable }); return `${r.model}/${r.effort}`; };
+    assert.equal(step({ model: 'claude-sonnet-4-6', effort: 'high' }), 'claude-sonnet-4-6/max');
+    assert.equal(step({ model: 'claude-sonnet-4-6', effort: 'max' }), 'claude-sonnet-4-6/max', 'at its top there is nothing above');
+    const grok = routePolicy({ agent: 'worker', routed: { model: 'haiku', effort: 'low' }, retryOf: { id: 1, status: 'failed', model: 'grok', effort: 'xhigh' }, usable: ['haiku', 'grok'] });
+    assert.equal(`${grok.model}/${grok.effort}`, 'grok/xhigh', "Grok's max is its xhigh said again: not a step");
+  });
+});
+
+test("the ledger's typical job is priced request by request: a job of many small requests is not put on Haiku's rate card for a prompt over 100K", async () => {
+  await withCard({ bench: { entries: [entry('haiku', '*', 50), entry('sonnet', '*', 60), entry('opus', '*', 100)] } }, async (db, { root }) => {
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    // One sonnet job done in ten requests, each a 30K prompt (20K of it read from the cache) and 1K out.
+    const id = jobOn(db, project.slug, { model: 'sonnet', effort: 'high' });
+    const each = { input_tokens: 10_000, cache_read_input_tokens: 20_000, output_tokens: 1_000 };
+    for (let i = 0; i < 10; i += 1) db.prepare(`INSERT INTO model_runs (ts, kind, model, input_tokens, output_tokens, cost_usd, ok, cache_read_tokens, cache_creation_tokens, job_id) VALUES ('now', 'worker', ?, 30000, 1000, ?, 1, 20000, 0, ?)`).run(MODEL_IDS.sonnet, costOf(MODEL_IDS.sonnet, each), id);
+    const ledger = ledgerCost(db, 'worker');
+    assert.equal(ledger.requests, 10);
+    const pick = pickRoute({ card: activeScorecard(db), usable: ['haiku'], kind: 'mechanical', surface: 'one spot', ledger });
+    assert.equal((10 * costOf(MODEL_IDS.haiku, each)).toFixed(2), '0.02');
+    assert.match(pick.why, /haiku\/low scores 0\.00 at \$0\.02 a job, the ledger's typical one at its prices/, 'not $0.09, the same tokens read as one prompt');
+  });
+});
+
+test('sumo models says for whom a scorecard is set aside: one that scores no model at or above jobs.floor still routes auto, and the line says so', async () => {
+  await withCard({ bench: { entries: [entry('haiku', '*', 30, 0.1), entry('sonnet', '*', 50, 0.4)] } }, async (db) => {
+    setMeta(db, 'config.jobs.floor', 'opus');
+    const { jobModels } = await import('../src/route.mjs');
+    const { usableJobModels } = await import('../src/catalog.mjs');
+    const [jobs, auto] = [routingBy(db, jobModels(db)).aside, routingBy(db, usableJobModels(db), 'auto').aside];
+    assert.equal(jobs, 'it scores none of the models jobs may run on');
+    assert.equal(auto, null);
+    assert.equal(scorecardLines(db, EFFORTS, { aside: jobs, auto })[1], "  set aside for jobs: it scores none of the models jobs may run on — jobs are routed by the router's rule, auto by the scorecard");
+    assert.match(scorecardLines(db, EFFORTS, { aside: jobs })[1], /^  set aside: .* — jobs and auto are routed by the router's rule until/, 'for both, as it read');
+  });
+  // The command itself, in a home of its own.
+  const s = sandbox();
+  s.sumo(['config']);
+  writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile({ bench: { entries: [entry('haiku', '*', 30, 0.1), entry('sonnet', '*', 50, 0.4)] } })));
+  s.sql((db) => db.prepare(`INSERT INTO meta(key, value) VALUES ('config.jobs.floor', 'opus') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run());
+  assert.match(s.sumo(['models']).out, /^  set aside for jobs: it scores none of the models jobs may run on — jobs are routed by the router's rule, auto by the scorecard$/m);
+});
+
+test('a scorecard file that is there and cannot be read is said to be unreadable, by sumo models and by a route\'s reason — not "none written"', async () => {
+  await withCard(null, async (db, { root }) => {
+    writeFileSync(paths().scorecard, JSON.stringify(cardFile(SOURCES)).slice(0, 80));
+    assert.equal(savedScorecard(), null);
+    assert.match(scorecardLines(db, EFFORTS)[0], /^scorecard: the file is there and cannot be read \(it is not JSON\) — jobs and auto are routed by the router's rule, over Claude's models alone; \/scorecard, in a chat, writes it again$/);
+    assert.equal(routingBy(db, ['haiku']).rule, 'scorecard unreadable (it is not JSON): by the rule');
+    writeFileSync(paths().scorecard, JSON.stringify({ by: 'me', sources: {} }));
+    assert.match(scorecardLines(db, EFFORTS)[0], /cannot be read \(it has no "at" or no "sources"\)/);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'one spot', risky: false, model: 'sonnet', effort: 'low', reason: 'small' });
+    assert.match((await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't' })).reason, /; scorecard unreadable \(it has no "at" or no "sources"\): by the rule$/);
+  }, routerEnv);
+});
+
+test("with no scorecard and only Cursor's models on, the router's refusal says that the rule routes Claude's models alone — not that no model is on", async () => {
+  await withCard(null, async (db, { root }) => {
+    setMeta(db, 'models.state', CURSOR_ON);
+    for (const m of ['haiku', 'sonnet', 'opus', 'fable']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'one spot', risky: false, model: 'sonnet', effort: 'low', reason: 'small' });
+    await assert.rejects(chooseChatRoute(db, { project: null, text: 'rename the helper in the cart module to something clearer' }), /^Error: no Claude model is on, and without a scorecard the router picks among Claude's alone — turn one on under API models, on the settings page \(sumo config\), or name a model: \/model <name>$/);
+    for (const m of ['composer', 'grok']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    await assert.rejects(chooseChatRoute(db, { project: null, text: 'rename the helper in the cart module to something clearer' }), /no model is on — turn one on under API models/);
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('the writer is refused an effort a model does not take: Grok has no max, and a model that takes none is written at *', async () => {
+  await withCard(null, async () => {
+    const { sources, problems } = readWritten({ sources: [{ name: 'Bench', url: 'https://example.com/bench', entries: [
+      { model: 'grok', effort: 'max', score: 50, as: 'Grok 4.7 (max)' },
+      { model: 'composer', effort: 'medium', score: 40, as: 'Composer 2.5' },
+      { model: 'grok', effort: 'xhigh', score: 49, as: 'Grok 4.7 (xhigh)' },
+      { model: 'composer', effort: '*', score: 40, as: 'Composer 2.5' },
+      { model: 'opus', effort: '*', score: 60, as: 'Claude Opus 5.5' },
+    ] }] }, ['opus', 'composer', 'grok']);
+    assert.deepEqual(problems, [
+      'Bench, "Grok 4.7 (max)": grok takes no max effort — one of low, medium, high, xhigh, or * for a row of the model itself',
+      'Bench, "Composer 2.5": composer takes no effort — write it at *',
+    ]);
+    assert.deepEqual(sources.bench.entries.map((e) => `${e.model}/${e.effort}`), ['grok/xhigh', 'composer/*', 'opus/*']);
+  });
+});
+
+test("sumo models says which of Cursor's models cannot run here: one switched on in a shell with no CURSOR_API_KEY", async () => {
+  await withCard(null, async (db) => {
+    setMeta(db, 'models.state', JSON.stringify({ composer: { on: true, note: 'found 2026-11-18' } }));
+    const line = (env, name) => modelLines(db, undefined, env).find((l) => l.startsWith(`${name} `)).replace(/ +/g, ' ');
+    assert.equal(line({}, 'composer'), 'composer on composer-2.5 found 2026-11-18 · through Cursor · no CURSOR_API_KEY in this shell: not run');
+    assert.equal(line({ CURSOR_API_KEY: 'stand-in' }, 'composer'), 'composer on composer-2.5 found 2026-11-18 · through Cursor');
+    assert.equal(line({}, 'grok'), 'grok off grok-4.7 not discovered yet · through Cursor', 'one that is off needs no key');
+  });
+});
+
+test('sumo route explain says the route code would pick for a sorting, for a job and for a turn on auto, and why — with no router asked and no job made', () => {
+  const s = sandbox();
+  s.sumo(['config']);
+  assert.match(s.sumo(['route', 'explain', 'hard', 'a', 'few', 'files']).out.trim(), /^no scorecard: by the rule — the router chooses, among Claude's models; \/scorecard, in a chat, writes one$/);
+  writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile(SOURCES)));
+  const run = s.sumo(['route', 'explain', 'hard', 'a', 'few', 'files']);
+  assert.equal(run.code, 0, run.err);
+  assert.deepEqual(run.out.trim().split('\n'), [
+    "a worker's first attempt: opus/medium — hard, a few files needs 0.88, what opus/low scores a step smaller; opus/medium scores 0.96 at $2.91 a task on the benchmarks, the cheapest of 2 that do",
+    'a turn on auto: opus/medium — hard, a few files needs 0.88, what opus/low scores a step smaller; opus/medium scores 0.96 at $2.91 a task on the benchmarks, the cheapest priced of 4 that do',
+  ]);
+  assert.match(s.sumo(['route', 'explain', 'routine', 'one spot', '--risky']).out, /^a worker's first attempt: \S+ — hard, risky, one spot needs /, 'the surface in one word or several; risky makes routine work hard');
+  assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM jobs`).get().n), 0);
+  for (const args of [['route'], ['route', 'explain'], ['route', 'explain', 'huge', 'one spot'], ['route', 'explain', 'hard', 'everywhere']]) {
+    const bad = s.sumo(args);
+    assert.equal(bad.code, 2, args.join(' '));
+    assert.match(bad.err, /sumo route explain <kind> <surface> \[--risky\]/);
+  }
+  assert.match(s.sumo(['help']).out, /sumo route explain <kind> <surface>/);
+});
+
+test('a retry on the scorecard is never stepped up the price ladder onto a route that scores less, nor back onto the run that failed: the best other run is taken, and the reason says what it is', async () => {
+  // Opus above fable at every effort, as on the owner's card; fable is the dearest model.
+  const bench = { entries: [entry('haiku', 'low', 20, 0.1), entry('haiku', 'high', 30, 0.3), entry('sonnet', 'low', 50, 0.4), entry('sonnet', 'high', 68, 1.2), entry('sonnet', 'max', 82, 2.5), entry('opus', 'low', 80, 1.2), entry('opus', 'medium', 88, 2.9),
+    entry('opus', 'high', 92, 4), entry('opus', 'xhigh', 96, 5), entry('opus', 'max', 100, 6), entry('fable', 'low', 60, 5), entry('fable', 'medium', 70, 8), entry('fable', 'high', 75, 12), entry('fable', 'max', 78, 20)] };
+  await withCard({ bench }, async (db, { root }) => {
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'many interacting parts', risky: false, reason: 'a hard bug' });
+    const failed = jobOn(db, project.slug, { model: 'opus', effort: 'max', status: 'failed' });
+    const route = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: failed });
+    assert.equal(`${route.model}/${route.effort}`, 'opus/xhigh', `not fable at max, which scores 0.54: ${route.reason}`);
+    assert.match(route.reason, /none does, and no other route scores what the attempt retried did — opus\/xhigh scores best of the others at 0\.92$/);
+    assert.doesNotMatch(route.reason, /policy:/);
+  }, routerEnv);
+  // The pick scores as much as the run that failed, on another run: kept, not moved back to the failed one up the ladder.
+  await withCard({ bench: { entries: [entry('opus', 'max', 90, 6), entry('opus', 'low', 50, 1), entry('fable', 'max', 90, 20), entry('fable', 'low', 40, 5)] } }, async (db, { root }) => {
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'one spot', risky: false, reason: 'a hard bug' });
+    const failed = jobOn(db, project.slug, { model: 'fable', effort: 'max', status: 'failed' });
+    const route = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: failed });
+    assert.equal(`${route.model}/${route.effort}`, 'opus/xhigh', route.reason);
+    assert.match(route.reason, /none does — opus\/xhigh scores 0\.83, no less than the attempt retried, on another run$/);
+  }, routerEnv);
+  // One run in all: it is kept, and said to be the only one.
+  await withCard({ bench: { entries: [entry('haiku', '*', 10, 0.1), entry('composer', '*', 50, 0.2), entry('opus', '*', 100, 4)] } }, async (db, { root }) => {
+    setMeta(db, 'models.state', JSON.stringify({ composer: { on: true, note: 'found 2026-11-18' } }));
+    for (const m of ['haiku', 'sonnet', 'opus', 'fable']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'a few files', risky: false, reason: 'a fix' });
+    const failed = jobOn(db, project.slug, { model: 'composer', effort: 'low', status: 'failed' });
+    const route = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: failed });
+    assert.equal(route.model, 'composer');
+    assert.match(route.reason, /none does, and composer\/medium, the run that failed, is the only route$/);
+    assert.doesNotMatch(route.reason, /policy:/);
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('where the scorecard picked and the policy moved the route, the reason says "the scorecard said", not the router: a retry of a job on a model the scorecard does not score climbs the ladder as before', async () => {
+  await withCard(SOURCES, async (db, { root }) => {
+    setMeta(db, 'models.state', CURSOR_ON);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const failed = jobOn(db, project.slug, { model: 'grok', effort: 'low', status: 'failed' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'mechanical', surface: 'one spot', risky: false, reason: 'a rename' });
+    const route = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: failed });
+    assert.match(route.reason, new RegExp(`; policy: a retry goes above j${failed}'s grok/low, which failed \\(the scorecard said haiku/low\\)$`));
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('a score level with the bar clears it whatever order the sources were written in: three places that average 0.55 are 0.55, not 0.5499999999999999', () => {
+  const placedAt = (model, effort, place, cost) => ({ model, id: modelId(model), effort, score: place, place, cost });
+  const three = { s0: { entries: [placedAt('opus', 'medium', 0.3, 2), placedAt('haiku', 'medium', 0.1, 1)] }, s1: { entries: [placedAt('opus', 'medium', 0.45, 2), placedAt('haiku', 'medium', 0.2, 1)] }, s2: { entries: [placedAt('opus', 'medium', 0.9, 2), placedAt('haiku', 'medium', 0.3, 1)] } };
+  const picks = [['s0', 's1', 's2'], ['s2', 's1', 's0'], ['s1', 's2', 's0']].map((order) => {
+    const card = { sources: Object.fromEntries(order.map((id) => [id, three[id]])) };
+    return [routeScore(card, 'opus', 'medium', EFFORTS).score, pickRoute({ card, usable: ['haiku', 'opus'], kind: 'hard', surface: 'a few files', highest: 'medium' }).why];
+  });
+  assert.equal(new Set(picks.map(([score]) => score)).size, 1, `one score whatever the order: ${picks.map(([score]) => score).join(', ')}`);
+  for (const [, why] of picks) assert.equal(why, 'hard, a few files needs 0.55; opus/medium scores 0.55 at $2.00 a task on the benchmarks, the cheapest of 1 that do');
+});
+
+test('where no model can run, sumo models and sumo route explain say so and what to do — nothing on, or Cursor\'s on in a shell with no CURSOR_API_KEY — not that the scorecard is set aside', () => {
+  const s = sandbox();
+  s.sumo(['config']);
+  writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile(WITH_CURSOR)));
+  const states = (on) => s.sql((db) => db.prepare(`INSERT INTO meta(key, value) VALUES ('models.state', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify(Object.fromEntries(['haiku', 'sonnet', 'opus', 'fable', 'composer', 'grok'].map((m) => [m, { on: on.includes(m), note: 'test' }])))));
+  const explain = (extraEnv) => s.sumo(['route', 'explain', 'routine', 'a few files'], { extraEnv }).out.trim();
+  states([]);
+  assert.equal(explain(), 'no route: no model is on — turn one on under API models, on the settings page (sumo config)');
+  assert.match(s.sumo(['models']).out, /^  no model can run here: no model is on — turn one on under API models, on the settings page \(sumo config\)$/m);
+  assert.doesNotMatch(s.sumo(['models']).out, /set aside/);
+  states(['composer', 'grok']);
+  const keyless = "Cursor's models are on, and this shell has no CURSOR_API_KEY — export it in the shell sumo starts from, or turn one of Claude's on under API models, on the settings page (sumo config)";
+  assert.equal(explain(), `no route: ${keyless}`);
+  assert.ok(s.sumo(['models']).out.includes(`\n  no model can run here: ${keyless}\n`));
+  assert.doesNotMatch(s.sumo(['models']).out, /set aside/);
+  assert.match(explain({ CURSOR_API_KEY: 'stand-in' }), /^a worker's first attempt: (composer|grok)\//, 'with the key they route');
+  // No scorecard either: still the first thing to fix.
+  writeFileSync(join(s.home, 'scorecard.json'), '{nope');
+  assert.equal(explain(), `no route: ${keyless}`);
+});
+
+test("a worker's first attempt stays on fable when jobs.floor is fable: opus is below the floor, and the opus-for-fable rule never takes a job under it — with a scorecard or without", async () => {
+  await withCard(null, async (db, { root }) => {
+    setMeta(db, 'config.jobs.floor', 'fable');
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'a few files', risky: false, model: 'fable', effort: 'medium', reason: 'a hard bug' });
+    assert.deepEqual(await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't' }), { model: 'fable', effort: 'medium', reason: 'router: a hard bug; no scorecard: by the rule', risky: false });
+    writeCard({ bench: { entries: [entry('haiku', '*', 10, 0.1), entry('sonnet', '*', 50, 1), entry('opus', '*', 80, 2), entry('fable', '*', 90, 5)] } });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'a few files', risky: false, reason: 'a hard bug' });
+    const scored = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't' });
+    assert.equal(`${scored.model}/${scored.effort}`, 'fable/medium', scored.reason);
+    assert.doesNotMatch(scored.reason, /policy:/);
+    // With the floor at opus or under, the rule is as it was.
+    assert.equal(routePolicy({ agent: 'worker', routed: { model: 'fable', effort: 'high' }, usable: ['haiku', 'sonnet', 'opus', 'fable'], floor: 'opus' }).model, 'opus');
+    assert.deepEqual(routePolicy({ agent: 'worker', routed: { model: 'fable', effort: 'high' }, usable: ['haiku', 'sonnet', 'opus', 'fable'], floor: 'fable' }), { model: 'fable', effort: 'high', policy: null });
+  }, routerEnv);
+});
+
+test("a reviewer's medium effort at least is part of the pick, not a move after it: the route is at medium or above and still scores what the judged job's does, where effort does not raise the score", async () => {
+  // Fable scores most at low and least at medium: moved from low to medium after the pick, the reviewer fell under the job it judged.
+  const bench = { entries: [entry('haiku', '*', 0), entry('fable', 'low', 70), entry('fable', 'medium', 50), entry('fable', 'high', 60), entry('fable', 'xhigh', 100)] };
+  await withCard({ bench }, async (db, { root }) => {
+    for (const m of ['sonnet', 'opus']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const work = jobOn(db, project.slug, { model: 'fable', effort: 'high' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'mechanical', surface: 'one spot', risky: false, reason: 'a small review' });
+    const route = await chooseRoute(db, { agent: 'reviewer', project, task: 'x', title: 'review', reviews: work });
+    assert.equal(`${route.model}/${route.effort}`, 'fable/high', route.reason);
+    assert.match(route.reason, /needs 0\.5, what the job it judges scores; fable\/high scores 0\.50 at an unknown cost, the lowest of 1 that do$/);
+    const card = activeScorecard(db);
+    assert.equal(pickRoute({ card, usable: ['haiku', 'fable'], kind: 'mechanical', surface: 'one spot', highest: 'high' }).effort, 'low', 'any other job of the sorting starts at low');
+    assert.equal(pickRoute({ card, usable: ['haiku', 'fable'], kind: 'mechanical', surface: 'one spot', highest: 'high', lowest: 'medium', atLeast: 0.5 }).effort, 'high');
+  }, routerEnv);
+});
+
+test('a retry of a retry never runs on a route the chain already failed on while one not yet tried may take the work, and says so plainly when every one has failed', async () => {
+  await withCard({ bench: { entries: [entry('haiku', '*', 10), entry('sonnet', '*', 90)] } }, async (db, { root }) => {
+    for (const m of ['haiku', 'opus', 'fable']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'many interacting parts', risky: false, reason: 'a hard bug' });
+    const failedOn = (route, retryOf = null) => Number(db.prepare(`INSERT INTO jobs (project, title, agent, status, created_at, updated_at, model, effort, retry_of) VALUES (?, 'x', 'worker', 'failed', 'now', 'now', ?, ?, ?)`).run(project.slug, route.model, route.effort, retryOf).lastInsertRowid);
+    const ran = [await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't' })];
+    let last = failedOn(ran[0]);
+    for (let i = 0; i < 3; i += 1) {
+      ran.push(await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: last }));
+      last = failedOn(ran.at(-1), last);
+    }
+    assert.deepEqual(ran.slice(0, 3).map((r) => `${r.model}/${r.effort}`), ['sonnet/high', 'sonnet/xhigh', 'sonnet/max'], 'not sonnet at high again while max is untried');
+    assert.equal(`${ran[3].model}/${ran[3].effort}`, 'sonnet/high');
+    assert.match(ran[3].reason, /none does, and every route this job may take has failed it: sonnet\/high, sonnet\/xhigh, sonnet\/max; running sonnet\/high again$/);
+  }, routerEnv);
+  // Without a scorecard, at the top of the ladder: the same route, and the reason does not say it goes above.
+  await withCard(null, async (db, { root }) => {
+    for (const m of ['haiku', 'sonnet', 'fable']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'a few files', risky: false, model: 'opus', effort: 'medium', reason: 'a hard bug' });
+    const up = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: jobOn(db, project.slug, { model: 'opus', effort: 'xhigh', status: 'failed' }) });
+    assert.match(up.reason, /policy: a retry goes above j1's opus\/xhigh, which failed \(the router said opus\/medium\)$/);
+    const top = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: jobOn(db, project.slug, { model: 'opus', effort: 'max', status: 'failed' }) });
+    assert.equal(`${top.model}/${top.effort}`, 'opus/max');
+    assert.match(top.reason, /policy: nothing is above j2's opus\/max, which failed: it runs there again \(the router said opus\/medium\)$/);
+    routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'a few files', risky: false, model: 'opus', effort: 'max', reason: 'a hard bug' });
+    const same = await chooseRoute(db, { agent: 'worker', project, task: 'x', title: 't', retryOf: 2 });
+    assert.match(same.reason, /policy: nothing is above j2's opus\/max, which failed: it runs there again$/, 'the router said that very route: there is no other to name');
+  }, routerEnv);
+});
+
+test("with a scorecard read a reviewer's pick stands though the judged job's model is switched off or unscored: it is not moved up the price ladder onto a model the card ranks lower, at an effort that model does not take", async () => {
+  const bench = { entries: [entry('haiku', 'low', 60, 1), entry('haiku', 'medium', 70, 1), entry('haiku', 'high', 75, 1), entry('cursor/big', 'xhigh', 40, 1), entry('cursor/big', 'max', 45, 1), entry('sonnet', 'medium', 80, 1), entry('opus', 'medium', 85, 1), entry('fable', 'medium', 90, 1)] };
+  await withCard({ bench }, async (db, { root }) => {
+    // A dear model that takes only xhigh and max, above sonnet on the price ladder and below haiku on the card.
+    setMeta(db, 'models.listed', JSON.stringify({ claude: [], cursor: [{ id: 'big', label: 'Big', base: [], efforts: ['xhigh', 'max'], at: {} }] }));
+    setMeta(db, 'models.prices', JSON.stringify({ 'cursor/big': { input: 4, output: 20, cacheRead: 0.1 } }));
+    onlyOn(db, ['haiku', 'cursor/big']);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const work = jobOn(db, project.slug, { model: 'sonnet', effort: 'medium' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'one spot', risky: false, reason: 'a review' });
+    const route = await chooseRoute(db, { agent: 'reviewer', project, task: 'x', title: 'review', reviews: work });
+    assert.equal(`${route.model}/${route.effort}`, 'haiku/high', route.reason);
+    assert.doesNotMatch(route.reason, /policy:/);
+    // Whatever the policy moves a route to, the effort kept with the job is the one that model is asked at.
+    const floored = routePolicy({ agent: 'worker', routed: { model: 'haiku', effort: 'medium' }, usable: ['haiku', 'cursor/big'], floor: 'cursor/big' });
+    assert.deepEqual(floored, { model: 'cursor/big', effort: 'xhigh', policy: 'jobs.floor is cursor/big (the router said haiku/medium)' });
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('a model whose every effort is above a first attempt\'s cap is routed at its lowest: with only it on, a worker, a scout and a reviewer each get a route with a model in it — and a jobs.floor naming a model no longer listed holds nothing, and says so', async () => {
+  const bench = { entries: [entry('haiku', '*', 20, 1), entry('sonnet', '*', 50, 2), entry('opus', '*', 90, 4), entry('cursor/big', 'xhigh', 80, 7), entry('cursor/big', 'max', 85, 9)] };
+  await withCard({ bench }, async (db, { root }) => {
+    setMeta(db, 'models.listed', JSON.stringify({ claude: [], cursor: [{ id: 'big', label: 'Big', base: [], efforts: ['xhigh', 'max'], at: {} }] }));
+    setMeta(db, 'models.prices', JSON.stringify({ 'cursor/big': { input: 4, output: 20, cacheRead: 0.1 } }));
+    onlyOn(db, ['cursor/big']);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const work = jobOn(db, project.slug, { model: 'cursor/big', effort: 'xhigh' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'novel', surface: 'many interacting parts', risky: true, reason: 'a new subsystem' });
+    for (const floor of ['haiku', 'cursor/gone']) {
+      setMeta(db, 'config.jobs.floor', floor);
+      for (const args of [{ agent: 'worker' }, { agent: 'scout' }, { agent: 'reviewer', reviews: work }]) {
+        const route = await chooseRoute(db, { project, task: 'x', title: 't', ...args });
+        assert.equal(`${route.model}/${route.effort}`, 'cursor/big/xhigh', `${args.agent}, jobs.floor ${floor}: ${route.reason}`);
+        assert.match(route.reason, /^router: a new subsystem; scorecard: .*cursor\/big\/xhigh scores /);
+        assert.doesNotMatch(route.reason, /\bnull\b|undefined|high effort at most/);
+        if (floor === 'cursor/gone') assert.match(route.reason, /; jobs\.floor is cursor\/gone, which is not on the job ladder now \(sumo models\): no floor is held$/);
+        else assert.doesNotMatch(route.reason, /jobs\.floor/);
+      }
+    }
+    assert.match(explainRoute(db, { kind: 'routine', surface: 'one spot' })[0], /^a worker's first attempt: cursor\/big\/xhigh — /);
+  }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
+});
+
+test('a reviewer sorted for a large surface still reaches what the judged job scores where effort lowers the score: the route under the surface\'s effort that reaches it is taken before one at it that does not', async () => {
+  // Haiku scores most at medium and less at high; sonnet is off, and only marks the ruler.
+  const bench = { entries: [entry('haiku', 'low', 50, 1), entry('haiku', 'medium', 80, 2), entry('haiku', 'high', 60, 3), entry('sonnet', '*', 70, 4)] };
+  await withCard({ bench }, async (db, { root }) => {
+    onlyOn(db, ['haiku']);
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    const work = jobOn(db, project.slug, { model: 'haiku', effort: 'medium' });
+    routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'many interacting parts', risky: false, reason: 'a wide review' });
+    const route = await chooseRoute(db, { agent: 'reviewer', project, task: 'x', title: 'review', reviews: work });
+    assert.equal(`${route.model}/${route.effort}`, 'haiku/medium', route.reason);
+    assert.match(route.reason, /needs 1, what the job it judges scores; none at high effort or above does — haiku\/medium scores 1\.00 at \$2\.00 a task on the benchmarks, the cheapest of 1 at medium or above that do$/);
+    // A job that is no review of another is weighed at the surface's effort, as before.
+    assert.equal(pickRoute({ card: activeScorecard(db), usable: ['haiku'], kind: 'routine', surface: 'many interacting parts', highest: 'high' }).effort, 'high');
+  }, routerEnv);
 });

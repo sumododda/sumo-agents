@@ -3,7 +3,7 @@ import { extractorVersion, memoryModel } from './ledger.mjs';
 import { UsageError } from './memory.mjs';
 import { dryExtract } from './rebuild.mjs';
 import { searchAll } from './search.mjs';
-import { clip, saysAs } from './text.mjs';
+import { clip, saysNearly } from './text.mjs';
 
 /**
  * `sumo memory eval`: memory measured on the owner's own history, so a change to the search or to the extractor is a
@@ -23,15 +23,24 @@ const JUNK_WITHIN_DAYS = 30;
 /** The last score of this extractor, and the last of another: `{ last, other }`, each `{ version, score, cases, at }`. */
 const KEPT = 'memory.eval';
 const SHOWN = 80;
+/** A recorded miss that is a question sentence: what sumo was about to ask the user, not words anyone searched for. */
+const QUESTION = /\?\s*$/;
 
 /**
  * Every recorded miss through today's search, as the one who asked would run it — same words, same scope — but
  * unrecorded (`record: false`): the search would count what it shows as used and keep a miss of its own, and an eval
  * that grew the list it measures would measure itself. A miss still found only loosely is still a miss, as the search
  * itself has it.
+ *
+ * A question is left out and counted (`questions`): until October 2026 the search made before a question went to the
+ * user kept its misses, so "Is that right?" and "Shall I go ahead?" are in the list — 37 of the owner's 101 — and
+ * each "finds something" today, by its ordinary words. They were sumo's questions, never searches, and counted they
+ * made the search look a third better than it is.
  */
 function replayMisses(db, now) {
-  const rows = db.prepare('SELECT query, scope, COUNT(*) AS times, MAX(ts) AS ts FROM search_misses GROUP BY query, scope ORDER BY ts DESC').all();
+  const recorded = db.prepare('SELECT query, scope, COUNT(*) AS times, MAX(ts) AS ts FROM search_misses GROUP BY query, scope ORDER BY ts DESC').all();
+  const rows = recorded.filter((miss) => !QUESTION.test(miss.query));
+  const questions = recorded.reduce((n, r) => n + r.times, 0) - rows.reduce((n, r) => n + r.times, 0);
   const still = [];
   for (const miss of rows) {
     const where = miss.scope === 'everywhere' ? { everywhere: true } : miss.scope.startsWith('project:') ? { project: miss.scope.slice('project:'.length) } : {};
@@ -47,7 +56,7 @@ function replayMisses(db, now) {
   }
   const total = rows.reduce((n, r) => n + r.times, 0);
   const missing = still.reduce((n, r) => n + r.times, 0);
-  return { total, found: total - missing, still: still.slice(0, STILL_SHOWN).map(({ query, scope }) => ({ query, scope })), stillMore: Math.max(0, still.length - STILL_SHOWN) };
+  return { total, found: total - missing, questions, still: still.slice(0, STILL_SHOWN).map(({ query, scope }) => ({ query, scope })), stillMore: Math.max(0, still.length - STILL_SHOWN) };
 }
 
 /**
@@ -79,7 +88,7 @@ const sameWords = (a, b) => Boolean(flat(a)) && Boolean(flat(b)) && (flat(a).inc
  * extractor's words, so the turn and the quote are compared first — or the same words the same way round.
  */
 const again = (memory, filed) =>
-  filed.existing === memory.id || (filed.turnId === memory.turn && sameWords(filed.quote, memory.quote)) || saysAs(memory.body, filed.body) || saysAs(filed.body, memory.body);
+  filed.existing === memory.id || (filed.turnId === memory.turn && sameWords(filed.quote, memory.quote)) || saysNearly(memory.body, filed.body) || saysNearly(filed.body, memory.body);
 
 /**
  * The extractor run again over the turns behind those memories, one turn a call, writing nothing (`extract` is
@@ -147,6 +156,7 @@ export function evalLines(result) {
   const { misses, version, replay, score, previous, worse } = result;
   const lines = [
     misses.total === 0 ? 'search: no search has been recorded as finding nothing' : `search: ${misses.found} of ${misses.total} recorded misses now find something`,
+    ...(misses.questions > 0 ? [`  left out: ${misses.questions} that were questions sumo was about to ask, not searches`] : []),
     ...misses.still.map((m) => `  still nothing: "${clip(m.query, SHOWN)}" (${m.scope})`),
     ...(misses.stillMore > 0 ? [`  … and ${misses.stillMore} more`] : []),
   ];
