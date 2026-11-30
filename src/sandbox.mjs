@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { paths } from './paths.mjs';
@@ -145,8 +145,15 @@ const GIT_FILE_MAX = 4096;
  */
 function smallFile(path) {
   try {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size <= GIT_FILE_MAX ? readFileSync(path, 'utf8') : null;
+    // Opened once, without waiting (a FIFO opened so returns at once), then judged and read through that descriptor:
+    // looked at by name and then opened by name, what is read could be a FIFO put there in between.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      return stat.isFile() && stat.size <= GIT_FILE_MAX ? readFileSync(fd, 'utf8') : null;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }

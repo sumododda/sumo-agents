@@ -371,6 +371,10 @@ What each release changed for you. The commit of each version has the full detai
   `learn` and the hooks.
 - **Sumo's own git is one git.** The worktree code, the project scan and the `@` file list refuse a repository that
   says its config is elsewhere, as jobs and verdicts already did.
+- **A file is looked at through the handle it is read by.** The `.git` file sumo reads before running git, the file
+  `--from-file` names and a job's live log were looked at by name and then opened by name: between the two it could
+  become another file — a pipe, which is waited on for ever. Each is opened once, without waiting, and judged and
+  read through that one descriptor.
 - **The Anthropic SDK is 1.10.0** (from 1.8.0), as Dependabot proposed; the range sumo asks for is unchanged.
 
 ## 0.8.2 — 2026-11-19

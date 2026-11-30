@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { createInterface } from 'node:readline';
 import { applyOps, legacyPick, turnOf } from './apply.mjs';
@@ -920,20 +920,27 @@ function fromFile(flags) {
   if (path === undefined) return null;
   if (!path.trim()) throw new UsageError('--from-file needs the path of a file');
   if (path === '-') throw new UsageError('--from-file takes the path of a file — text on stdin is read when --from-file is not given');
-  // Looked at before it is opened: a pipe with nobody writing would be waited on for ever, and a device has no end.
-  let kind;
+  // Opened once, without waiting — a pipe with nobody writing would be waited on for ever, and a device has no end —
+  // then judged and read through that one descriptor: looked at by name and opened by name, it could be another file by then.
+  let fd;
   try {
-    kind = statSync(path);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch (cause) {
-    throw new UsageError(`--from-file ${path} cannot be read: ${cause.code === 'ENOENT' ? 'no such file' : (cause.code ?? cause.message)}`);
+    // A socket cannot be opened at all (ENXIO, EOPNOTSUPP): said as what it is.
+    const what = cause.code === 'ENOENT' ? 'no such file' : cause.code === 'ENXIO' || cause.code === 'EOPNOTSUPP' ? null : (cause.code ?? cause.message);
+    throw new UsageError(what === null ? `--from-file ${path} is not a file: it is a socket` : `--from-file ${path} cannot be read: ${what}`);
   }
-  if (kind.isDirectory()) throw new UsageError(`--from-file ${path} cannot be read: it is a folder`);
-  if (!kind.isFile()) throw new UsageError(`--from-file ${path} is not a file: it is a ${kind.isFIFO() ? 'pipe' : kind.isSocket() ? 'socket' : 'device'}`);
   let text;
   try {
-    text = readFileSync(path, 'utf8');
+    const kind = fstatSync(fd);
+    if (kind.isDirectory()) throw new UsageError(`--from-file ${path} cannot be read: it is a folder`);
+    if (!kind.isFile()) throw new UsageError(`--from-file ${path} is not a file: it is a ${kind.isFIFO() ? 'pipe' : kind.isSocket() ? 'socket' : 'device'}`);
+    text = readFileSync(fd, 'utf8');
   } catch (cause) {
+    if (cause instanceof UsageError) throw cause;
     throw new UsageError(`--from-file ${path} cannot be read: ${cause.code ?? cause.message}`);
+  } finally {
+    closeSync(fd);
   }
   if (!text.trim()) throw new UsageError(`--from-file ${path} is empty`);
   return text;

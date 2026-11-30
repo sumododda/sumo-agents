@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { isSecretPath } from './guard.mjs';
 import { UsageError } from './memory.mjs';
@@ -232,7 +232,14 @@ function saidWhile(dir, prefix, command, run) {
   const live = join(dir, 'live.log');
   const say = (text) => {
     try {
-      if (existsSync(live)) appendFileSync(live, redact(text).text, { mode: 0o600 });
+      // Opened without making it, and written through that one descriptor: looked for first and then appended to by name,
+      // the file written could be another than the one seen.
+      const fd = openSync(live, constants.O_WRONLY | constants.O_APPEND);
+      try {
+        writeSync(fd, redact(text).text);
+      } finally {
+        closeSync(fd);
+      }
     } catch {
       // Nobody is told; the check runs all the same.
     }
