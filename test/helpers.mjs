@@ -147,8 +147,11 @@ export function sandbox() {
     });
   };
 
-  /** Raises one session event from outside the process: JSON on stdin. */
-  const hook = (event, payload, extraEnv) => sumo(['hook', event], { input: JSON.stringify(payload), extraEnv });
+  /** Raises one session event in this home, as sumo's chat does: what the handler hands back is `out`. */
+  const hook = (event, payload, extraEnv) => {
+    const run = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(REPO_ROOT, 'test', 'fixtures', 'session-event.mjs'), event], { env: { ...env, ...extraEnv }, input: JSON.stringify(payload), encoding: 'utf8' });
+    return { code: run.status, out: run.stdout, err: run.stderr };
+  };
 
   /** What the cheap model will answer next, in Claude Code's own envelope. */
   const modelWillSay = (ops, { isError = false } = {}) =>

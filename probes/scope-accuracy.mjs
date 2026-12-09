@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ENTRY, paths } from '../src/paths.mjs';
+import { ENTRY, paths, REPO_ROOT } from '../src/paths.mjs';
 import { modelFileOfUrl } from '../src/setup.mjs';
 import { leaveNothing } from './throwaway.mjs';
 
@@ -59,10 +59,12 @@ const root = mkdtempSync(join(tmpdir(), 'sumo-agents-probe-'));
 // Its llama-server stopped and its home removed however the probe ends: done, failed, or stopped with Ctrl-C.
 process.on('exit', () => leaveNothing(root));
 process.on('SIGINT', () => process.exit(130));
-const env = { ...process.env, SUMO_AGENTS_HOME: join(root, 'home'), SUMO_AGENTS_CLAUDE_LOCAL_SETTINGS: join(root, 'claude.json'), SUMO_AGENTS_SPAWN_LOG: join(root, 'spawn.log') };
+const env = { ...process.env, SUMO_AGENTS_HOME: join(root, 'home'), SUMO_AGENTS_SPAWN_LOG: join(root, 'spawn.log') };
 delete env.SUMO_AGENTS_SCRIBE;
 delete env.SUMO_AGENTS_MODEL_CMD;
 const sumo = (args, input) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ENTRY, ...args], { env, input, encoding: 'utf8' });
+/** One session event, raised as sumo's chat raises it. */
+const raise = (event, payload) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(REPO_ROOT, 'test', 'fixtures', 'session-event.mjs'), event], { env, input: JSON.stringify(payload), encoding: 'utf8' });
 
 // The local model and llama-server live in the real home; the throwaway one is pointed at the same files.
 const real = paths();
@@ -93,7 +95,7 @@ let session = null;
 for (const [index, [id, text]] of TURNS.entries()) {
   if (session !== null && id !== session) process.stdout.write(`session ${session}: ${sumo(['memory', 'run']).stdout.split('\n')[0]}\n`);
   session = id;
-  sumo(['hook', 'prompt', '--harness', 'claude'], JSON.stringify({ session_id: `probe-${id}`, prompt: text }));
+  raise('prompt', { session_id: `probe-${id}`, prompt: text });
   void index;
 }
 process.stdout.write(`session ${session}: ${sumo(['memory', 'run']).stdout.split('\n')[0]}\n\n`);

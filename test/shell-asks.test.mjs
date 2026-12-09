@@ -771,13 +771,12 @@ test('the disk does not tell Applications from applications: neither is opened f
   });
 });
 
-test("the gate before a tool lets sumo's own shell ask about a guarded command, and still refuses it on sight for another harness", async () => {
+test("the gate before a tool lets the shell ask about a guarded command, and still refuses on sight one no yes makes right", async () => {
   await withHome(freshHome(), {}, async () => {
     const db = openDb();
     try {
       const payload = { session_id: 's1', cwd: '/x', tool_name: 'bash', tool_input: { command: 'git clean -fd' } };
       assert.equal(handleEvent(db, 'pre-tool', payload), '');
-      assert.match(handleEvent(db, 'pre-tool', payload, undefined, { harness: 'claude' }), /git clean -f/);
       assert.match(handleEvent(db, 'pre-tool', { ...payload, tool_input: { command: 'cat .env' } }), /secret file/);
     } finally {
       db.close();

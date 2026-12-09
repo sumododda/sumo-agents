@@ -563,7 +563,7 @@ async function runInBackground(command, ctx, { env, jail }) {
  * The sumo commands the model's shell runs as sumo itself, outside the sandbox — the sandbox keeps sumo's memory,
  * settings and MCP servers read-only, so from inside it they could not be read or written at all. The CLI refuses there
  * what only the user does (settings, MCP servers, models), and a job's shell what only the chat does. Never routed:
- * what installs or starts things — setup, a job's run, a hook, the chat.
+ * what installs or starts things — setup, a job's run, the chat.
  */
 const SUMO_ROUTED = new Set(['search', 'add', 'learn', 'show', 'history', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'prime', 'memory', 'project', 'cost', 'config', 'mcp', 'models', 'route', 'export', 'doctor', 'job', 'help', 'version', '--version', '-v', '--help', '-h']);
 /** Of a job's commands, only those that read: verify and finish run the project's checks, which belong in the sandbox. */

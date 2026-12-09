@@ -117,7 +117,7 @@ test('sumo memory status reads as one pass: aligned, in words, without the names
   const out = s.sumo(['memory', 'status']).out;
   assert.match(out, /^ok {4}memory: /m);
   assert.match(out, /^model {6}\S/m);
-  assert.match(out, /^waiting {4}0 finished conversations to read · 0 spooled events · 0 quarantined turns$/m);
+  assert.match(out, /^waiting {4}0 finished conversations to read · 0 quarantined turns$/m);
   assert.match(out, /^filing {5}on$/m);
   assert.match(out, /^last tidy {2}never · weekly sweep: never$/m);
   assert.doesNotMatch(out, /scribe|dream|sessions waiting|runs by itself/i);
@@ -190,7 +190,7 @@ test('a change outside the project is asked with its path made safe: an escape i
   });
 });
 
-test('a report for a bug carries no memory text: the memory pass\'s and the hooks\' logs are counted, not quoted', () => {
+test('a report for a bug carries no memory text: the memory pass\'s log and the session events\' are counted, not quoted', () => {
   const s = sandbox();
   s.sumo(['config']);
   const [mkdirSync, writeFileSync] = [mkdirSyncFs, writeFileSyncFs];

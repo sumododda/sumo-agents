@@ -76,7 +76,7 @@ test('a sub-agent has its own context, so it is given the steps even if the main
   assert.equal(bash(s, 'gh pr create --fill', worker).out, '');
 });
 
-test('a project\'s workflow applies only once that project has come up; after a compaction the steps can come back', () => {
+test('a project\'s workflow applies only once that project has come up; after /new the steps can come back', () => {
   const s = sandbox();
   const dir = join(s.root, 'proj-simba');
   mkdirSync(dir);
@@ -89,9 +89,9 @@ test('a project\'s workflow applies only once that project has come up; after a 
   assert.ok(decision(bash(s, 'gh pr create --fill')).deny);
   assert.equal(bash(s, 'gh pr create --fill').out, '');
 
-  s.hook('session-start', { ...SESSION, source: 'compact' });
+  s.hook('session-start', { ...SESSION, source: 'new' });
   s.hook('prompt', { ...SESSION, prompt: 'back to simba' });
-  assert.ok(decision(bash(s, 'gh pr create --fill')).deny, 'the steps left the context with the compaction');
+  assert.ok(decision(bash(s, 'gh pr create --fill')).deny, 'the steps left the context with the fresh start');
 });
 
 test('a stated gate decides exactly which commands wait — no accidental matches, no near-misses', () => {
@@ -165,17 +165,11 @@ test('a memory from before gates existed upgrades in place and keeps working', (
   assert.match(s.sumo(['gate', 'm1', 'gh pr create']).out, /gates shell commands matching/);
 });
 
-test('a forgotten workflow stops triggering, and a broken memory never blocks a command', () => {
+test('a forgotten workflow stops triggering', () => {
   const s = sandbox();
   teachPr(s);
   s.sumo(['forget', 'm1']);
   assert.equal(bash(s, 'gh pr create --fill').out, '');
-
-  const broken = sandbox();
-  mkdirSync(broken.home, { recursive: true });
-  writeFileSync(join(broken.home, 'memory.db'), 'not a database');
-  const run = bash(broken, 'gh pr create --fill');
-  assert.deepEqual([run.code, run.out, run.err], [0, '', '']);
 });
 
 test('only sumo is let past the gate: a gated command chained to a sumo call still waits, and a sumo call is never judged by its own words', () => {

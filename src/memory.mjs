@@ -761,7 +761,7 @@ export function askRetire(db, id, command, { now = new Date().toISOString() } = 
   if (!retireAsked(db, id, command, now)) noteEvent(db, id, RETIRE_ASKED, { actor: 'model-shell', reason: command, now });
 }
 /** The request for `command` on this memory that still waits — asked within REQUEST_DAYS, not used since — as `{ ts }`, or null. */
-export function retireAsked(db, id, command, now = new Date().toISOString()) {
+function retireAsked(db, id, command, now = new Date().toISOString()) {
   const since = new Date(Date.parse(now) - REQUEST_DAYS * DAY_MS).toISOString();
   const asked = db.prepare('SELECT id, ts FROM memory_events WHERE memory_id = ? AND op = ? AND reason = ? AND ts >= ? ORDER BY id DESC LIMIT 1').get(id, RETIRE_ASKED, command, since);
   if (!asked) return null;
@@ -774,12 +774,16 @@ export function retiresAsked(db, now = new Date().toISOString()) {
   return rows.filter((r) => retireAsked(db, r.id, r.command, now)).map((r) => ({ ...r, memory: get(db, r.id) }));
 }
 /**
- * The user's message that answered: written on what it answered, as `t12`, so one yes answers one question.
- * `yesTo(db, turnId)` is the memory a turn was already the yes to, or null.
+ * A request the user answered by running `command` themselves: spent, so no block asks it again. One the command
+ * retired the memory for needs no word here — a memory no longer in force is not asked about.
  */
-export function noteYes(db, id, turnId, { op = RETIRE_APPROVED, now = new Date().toISOString() } = {}) {
-  noteEvent(db, id, op, { actor: 'model-shell', reason: `t${turnId}`, now });
+export function retireAnswered(db, id, command, { now = new Date().toISOString() } = {}) {
+  if (retireAsked(db, id, command, now)) noteEvent(db, id, RETIRE_APPROVED, { actor: 'user', reason: command, now });
 }
+/**
+ * The memory a turn of the user's was already the yes to, or null: the turn is written on what it answered, as `t12`,
+ * so one yes answers one question.
+ */
 export const yesTo = (db, turnId) => db.prepare(`SELECT memory_id AS id FROM memory_events WHERE reason = ? AND op IN ('confirmed', ?) ORDER BY id LIMIT 1`).get(`t${turnId}`, RETIRE_APPROVED)?.id ?? null;
 
 /** The conversation a held memory was saved in, when that was written down (`heldIn` of `add`), or null. */

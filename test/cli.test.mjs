@@ -171,7 +171,6 @@ test('help fits a terminal and says where to go next: per command, the docs, and
   const typo = s.sumo(['help', 'serch']);
   assert.equal(typo.code, 2);
   assert.equal(typo.err, 'sumo: no help for "serch" — did you mean "search"? the commands are in: sumo help\n');
-  assert.match(s.sumo(['hook', '--help']).out, /^sumo hook session-start\|prompt\|pre-tool\|stop\|session-end/);
 });
 
 test('options are read as everywhere else: --name=value, -n5, a misspelt flag suggested, and words a command does not use refused, never dropped', () => {
@@ -238,7 +237,7 @@ test('at a terminal, prime and project show read as text for a person: the tags 
   assert.match(card, /^demo-app · \S+/m);
   assert.match(card, /commands: test `npm test`/);
   for (const text of [block, card]) assert.doesNotMatch(text, /<\/?(?:sumo-memory|project)\b/);
-  // Piped — to a hook, a harness, the model — it is as the model reads it.
+  // Piped — to a script, another harness, the model — it is as the model reads it.
   assert.match(s.sumo(['prime']).out, /^<sumo-memory>\n[\s\S]*<\/sumo-memory>\n$/);
   assert.match(s.sumo(['project', 'show', 'demo-app']).out, /^<project demo-app> [\s\S]*<\/project>\n$/);
 });

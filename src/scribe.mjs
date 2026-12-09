@@ -48,7 +48,7 @@ export function shouldRun(db, { now }) {
 }
 
 /**
- * Starts `sumo <args>` and lets go of it, so the hook that asked returns at once.
+ * Starts `sumo <args>` and lets go of it, so the session that asked goes on at once.
  * SUMO_AGENTS_SPAWN_LOG records the request instead of acting on it, which is
  * how the tests check *that* a run was asked for without racing a real one.
  */

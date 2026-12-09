@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contextUse } from '../src/sessions.mjs';
@@ -101,8 +101,8 @@ test('a session starts with the core block, and the first mention of a project b
   assert.match(first.out, /rule m\d+: never push to main; always open a PR/);
   assert.equal(say(s, 'and then run the simba tests').out, '', 'the card is shown once per session');
 
-  s.hook('session-start', { ...SESSION, source: 'compact' });
-  assert.match(say(s, 'back to simba').out, /^<project proj-simba>/, 'after a compaction the card has to come back');
+  s.hook('session-start', { ...SESSION, source: 'new' });
+  assert.match(say(s, 'back to simba').out, /^<project proj-simba>/, 'after /new the card has to come back');
 });
 
 test('a session whose context was cleared is shown a project\'s card again; one only resumed still has it', () => {
@@ -114,8 +114,8 @@ test('a session whose context was cleared is shown a project\'s card again; one 
 
   s.hook('session-start', { ...SESSION, source: 'resume' });
   assert.equal(say(s, 'and then run the simba tests').out, '', 'a resumed session still holds the card');
-  s.hook('session-start', { ...SESSION, source: 'clear' });
-  assert.match(say(s, 'back to simba').out, /^<project proj-simba>/, '/clear wiped the context, and the card with it');
+  s.hook('session-start', { ...SESSION, source: 'new' });
+  assert.match(say(s, 'back to simba').out, /^<project proj-simba>/, '/new wiped the context, and the card with it');
 });
 
 test('what the user types is kept word for word — minus secrets, slash commands and worker briefs', () => {
@@ -144,17 +144,30 @@ test('the memory pass is started when a conversation ends — never by a turn en
   assert.notEqual(s.sql((db) => db.prepare('SELECT ended_at FROM sessions').get().ended_at), null);
 });
 
-test('a broken memory never breaks the session: hooks exit 0, print nothing, and leave a log', () => {
+test('sumo hook is gone, and a line left in Claude Code\'s settings breaks nothing there: it exits 0 with nothing on stdout, says on stderr what to take out, and reads and keeps nothing — whatever the memory\'s state', () => {
   const s = sandbox();
+  for (const [event, payload] of [['session-start', SESSION], ['prompt', { ...SESSION, prompt: 'always squash-merge' }], ['pre-tool', { ...SESSION, tool_name: 'Bash', tool_input: { command: 'rm -rf /' } }], ['stop', { ...SESSION, last_assistant_message: 'Done.' }], ['session-end', SESSION]]) {
+    const run = s.sumo(['hook', event], { input: JSON.stringify(payload) });
+    assert.deepEqual([run.code, run.out], [0, ''], `${event}: an exit code or a word on stdout would block the prompt or reach the model`);
+    assert.match(run.err, /^sumo: sumo hook was removed — sumo no longer hears Claude Code, and nothing was kept\. Take the sumo hook lines out of the "hooks" in ~\/\.claude\/settings\.json \(or the project's \.claude\/settings\.json\)\n$/, event);
+  }
+  assert.equal(existsSync(join(s.home, 'memory.db')), false, 'no database was opened, let alone written');
+  assert.equal(existsSync(join(s.home, 'spool')), false);
+
+  // Nor does a memory that cannot be opened turn it into a failure.
   mkdirSync(s.home, { recursive: true });
   writeFileSync(join(s.home, 'memory.db'), 'this is not a database');
+  const broken = s.sumo(['hook', 'prompt'], { input: 'not json at all' });
+  assert.deepEqual([broken.code, broken.out], [0, '']);
 
-  for (const [event, payload] of [['session-start', SESSION], ['prompt', { ...SESSION, prompt: 'hello' }], ['stop', SESSION], ['session-end', SESSION]]) {
-    const run = s.hook(event, payload);
-    assert.deepEqual([run.code, run.out, run.err], [0, '', ''], event);
-  }
-  assert.equal(s.sumo(['hook', 'prompt', '--harness', 'claude'], { input: 'not json at all' }).code, 0);
-  assert.match(readFileSync(join(s.home, 'logs', 'hook.log'), 'utf8'), / session-start: /);
+  // It is no command to offer: not in the help, not a help topic, not a completion, not a did-you-mean.
+  assert.doesNotMatch(s.sumo(['help']).out, /hook/);
+  const topic = s.sumo(['help', 'hooks']);
+  assert.equal(topic.code, 2);
+  assert.match(topic.err, /no help for "hooks"/);
+  assert.doesNotMatch(topic.err, /did you mean "hook/);
+  assert.doesNotMatch(s.sumo(['completion', 'zsh']).out, /\bhooks?\b/);
+  assert.doesNotMatch(s.sumo(['hoook']).err, /did you mean "hook"/);
 });
 
 test('the writer files what the user really said, drops what it cannot prove, and ignores one-off requests', () => {
@@ -468,7 +481,7 @@ test('an error Claude Code wrote in the reply\'s place does not make a big sessi
   assert.deepEqual(contextUse(file), { tokens: 170_003, model: 'claude-opus-5' });
 });
 
-test('a session that has grown big says so once per band, with the compact hint ready to paste', () => {
+test('a session that has grown big says so once per band, the second with what a fresh start should keep', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
   withSimba(s);
@@ -494,7 +507,7 @@ test('a session that has grown big says so once per band, with the compact hint 
   assert.equal(
     say(s, 'one more thing', session).out,
     'context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that ' +
-      'a fresh session (/clear) starts from the memory block, and /compact with the hint below keeps this one going. Say it this once: never in a later reply. ' +
+      '/handoff carries the work into a fresh session (/new starts bare). Say it this once: never in a later reply. ' +
       'hint: focus on migrate to pnpm; keep decisions and open job ids in a note; drop tool output and file contents.',
   );
 });

@@ -53,16 +53,15 @@ export function askLines(db, { scopes, beside = [], now, held: maxHeld, notices:
     return text.length <= ASK_BODY_MAX ? `"${text}"` : `m${m.id}, a ${m.type === 'procedure' ? 'workflow' : m.type} too long for this line: sumo show m${m.id}`;
   };
   const out = held.map((m) => `Ask the user (then sumo confirm|reject m${m.id}): ${HELD_ASKS[m.held_for] ?? HELD_ASKS.outside} ${said(m)}`);
-  // What the model's shell asked to do to a memory of the user's own, where no screen could ask (Claude Code): put
-  // to them here, with the command their yes lets through.
+  // What the model's shell asked to do to a memory of the user's own, where no screen could ask (another harness's
+  // shell): put to them here, with the command the chat then runs — which its panel asks them about.
   const requests = retiresAsked(db, now).filter((r) => scopes.includes(r.memory.scope));
   for (const r of requests) out.push(`Ask the user: ${r.command.replace(/^sumo /, '')} ${said(r.memory).startsWith('"') ? said(r.memory) : `(its words: sumo show m${r.id})`}? — if they say yes: ${r.command}`);
-  // Asked in this conversation: a yes typed in it may answer (`asked:m12`, `asked:retire:m12` beside the cards it was shown).
+  // Asked in this conversation: a yes typed in it may answer (`asked:m12` beside the cards it was shown).
   // Written here, not through sessions.mjs, which reads this file: the same row `markInjected` writes.
   if (session) {
     const mark = db.prepare('INSERT OR REPLACE INTO session_injections (session_id, slug, ts) VALUES (?, ?, ?)');
     for (const m of held) mark.run(session, `asked:m${m.id}`, now);
-    for (const r of requests) mark.run(session, `asked:retire:m${r.id}`, now);
   }
   // An asking is a day it was asked on: the block is built again by every /new and every `sumo prime`, and three of
   // those in one morning must not retire a notice nobody answered because nobody saw it. The user's day, not UTC's:

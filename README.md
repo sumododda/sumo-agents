@@ -47,7 +47,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   memory and raises two memories that say one thing, or cannot both be true, for you to settle. A project's
   facts are read again when its files change. A trap an agent filed that nobody was shown in 45 days is let go,
   history kept. `sumo memory status` says how it is doing, `sumo memory check` tests it, and `sumo memory run
-  --tidy` tidies now. To have Claude Code heard too, `sumo help hooks` prints the lines to add to its settings.
+  --tidy` tidies now. Memory hears sumo's chat only: nothing said in another tool is kept, and what a model
+  there saves with `sumo add` is held until you confirm it — in the chat, or with `sumo confirm <id>` at your terminal.
 - `/fix`, `/feature` and `/review` load a short written procedure for that kind of work. They also load on
   their own when your message asks for one.
 - Big work is delegated without being asked. A row for the job appears under the box, you keep talking,
@@ -143,7 +144,7 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   `sumo backup restore` puts it back (or `sumo backup restore <file>`), keeping the damaged one aside. Over a
   database that is fine, it says what would be lost and asks first (`--yes` in a script).
 - `sumo forget <id> --purge` erases a memory for good, with the turn it came from and every turn and reply that says
-  it whole (a phrase of five words or more), from every backup and set-aside copy and the spool too; it shows the
+  it whole (a phrase of five words or more), from every backup and set-aside copy too; it shows the
   memory, lists each turn and reply that will go, and asks you to type its id (`--yes` in a script). A conversation
   that only mentions part of it stays: `sumo search "<words>" --turns` finds it, and `sumo forget --purge t12` erases
   that one turn or reply (`r3`) the same way.
@@ -203,8 +204,8 @@ npm uninstall -g sumo-agents
 model's server, removes the `sumo` links on your PATH that run this sumo, and removes what `sumo setup` made in
 `~/.sumo-agents` — anything else you put there is left, and named. It refuses a home that is your home folder or above.
 
-Sumo writes nothing else: no shell profile, no other tool's settings. If you added `sumo hook` to a harness's hook
-configuration yourself, remove those lines there. llama.cpp stays installed: `brew uninstall llama.cpp` if you want.
+Sumo writes nothing else: no shell profile, no other tool's settings. If an older sumo had you add `sumo hook`
+lines to Claude Code's settings, remove them there. llama.cpp stays installed: `brew uninstall llama.cpp` if you want.
 
 ## Learn more
 

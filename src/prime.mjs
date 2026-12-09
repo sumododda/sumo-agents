@@ -1,11 +1,9 @@
 import { homedir } from 'node:os';
 import { askLines, noLongerAsked } from './card.mjs';
-import { getMeta, setMeta } from './db.mjs';
+import { getMeta } from './db.mjs';
 import { paths } from './paths.mjs';
 import { isScratch, listProjects, SCRATCH_DAYS } from './projects.mjs';
 import { filingState, memoryModel } from './ledger.mjs';
-import { lastHeard } from './sessions.mjs';
-import { spoolWaitingSince } from './spool.mjs';
 import { ago, clip, estimateTokens } from './text.mjs';
 
 const LINE_MAX = 120;
@@ -19,8 +17,6 @@ const MAX_CONFIRM = 3;
 const PRIME_BUDGET = 800;
 const MAX_NOTICES = 2;
 const SCRIBE_FAILURES_TO_WARN = 3;
-/** An event waiting in the spool this long is said in the block: the next thing said should have replayed it. */
-const SPOOL_WAIT_SAID_MS = 3_600_000;
 /** A preference never used, and said more days ago than this, is the first to leave the block when room is short. */
 const UNUSED_DAYS = 60;
 
@@ -45,7 +41,7 @@ export function prime(db, { budget, project = null, session = null, now = new Da
   // What is asked of the user is sized after their own rules: guesses the model's shell holds once took the room of
   // the rules themselves. One question is always put; the rest take what the rules leave, and are counted if they do not fit.
   const asked = toConfirm(db, { project, session, now });
-  const sections = [workflows(db), projectsLine(db, project), leftOff(db, now), jobs(db, now), [], warnings(db, now)];
+  const sections = [workflows(db), projectsLine(db, project), leftOff(db, now), jobs(db, now), [], warnings(db)];
   const ASKS = 4;
   // Where the work with no project goes is said every time, and is not something remembered.
   const remembered = sections.flat().length + asked.length;
@@ -183,50 +179,7 @@ function toConfirm(db, { project = null, session = null, now }) {
   return waiting.length > 0 ? [...asked, `No longer asked, waiting on the memory page (sumo memory): ${waiting.join(', ')}`] : asked;
 }
 
-/** Where it is kept that a sumo command was run from inside Claude Code, and when: the evidence that it is in use. */
-const USED_CLAUDE = 'used.claude';
-/** The stamp is renewed this often at most: a command pays one read for it, and a write an hour. */
-const USE_STAMPED_EVERY_MS = 3_600_000;
-/** Claude Code used this much later than it was last heard is Claude Code not being heard: a prompt comes before a command. */
-const UNHEARD_AFTER_MS = 86_400_000;
-/** A use this old is a harness the user left, not one that is failing now. */
-const LEFT_DAYS = 60;
-const DAY_MS = 86_400_000;
-
-/**
- * Notes that a sumo command is being run from inside Claude Code (`CLAUDECODE=1`, which it sets in its shell) — never
- * from sumo's own chat or a job started there. Called by the command line for the commands that open memory, never by
- * a hook: a hook running is the hearing itself, not evidence of use without it.
- */
-export function noteUsedFrom(db, env = process.env, now = new Date().toISOString()) {
-  if (env.CLAUDECODE !== '1' || env.SUMO_TOOL || env.SUMO_JOB) return;
-  const last = getMeta(db, USED_CLAUDE);
-  if (!last || Date.parse(now) - Date.parse(last) >= USE_STAMPED_EVERY_MS) setMeta(db, USED_CLAUDE, now);
-}
-
-/**
- * Whether memory is still hearing the user, judged on evidence of use and never on silence alone. Capture once stopped
- * for five weeks — the hook lines had gone from Claude Code — while sumo commands went on being run from it: that is
- * the failure, and `deaf` is 'claude' when a command was run from Claude Code more than a day after the last turn
- * heard from it (or with none ever heard). Silence by itself is a holiday: back after eight days, nothing has been
- * missed. sumo's own chat records in process and cannot go deaf, so its silence, however long, is only said. `fix`
- * says what to do, `heard` when each harness was last heard, `used` when a command last ran from Claude Code.
- */
-export function heartbeat(db, now = new Date().toISOString()) {
-  const heard = { claude: lastHeard(db, 'claude'), sumo: lastHeard(db, 'sumo') };
-  const lastAt = lastHeard(db);
-  const used = getMeta(db, USED_CLAUDE);
-  const inUse = used && Date.parse(now) - Date.parse(used) <= LEFT_DAYS * DAY_MS;
-  if (inUse && (!heard.claude || Date.parse(used) - Date.parse(heard.claude) > UNHEARD_AFTER_MS)) {
-    const days = heard.claude ? Math.floor((Date.parse(now) - Date.parse(heard.claude)) / DAY_MS) : null;
-    const since = days === null ? 'no turn has ever come from it' : `no turn has come from it for ${days} day${days === 1 ? '' : 's'}`;
-    const fix = `Claude Code is not being heard: sumo commands are run from it and ${since}, so what is said there is not kept. Its hook lines are missing or failing — sumo help hooks prints them, and logs/hook.log says what failed`;
-    return { heard, lastAt, used, deaf: 'claude', fix };
-  }
-  return { heard, lastAt, used, deaf: null, fix: '' };
-}
-
-function warnings(db, now) {
+function warnings(db) {
   const out = [];
   // AGENTS.md says a background writer files what the user says; with it off, nothing does unless the model is told.
   if (memoryModel(db) === 'off') {
@@ -239,17 +192,7 @@ function warnings(db, now) {
   if (failures >= SCRIBE_FAILURES_TO_WARN) out.push(`Warning: the background memory writer has failed ${failures} times in a row — nothing new is being remembered. Tell the user; sumo memory status shows why.`);
   // Paused for another reason — most of what it filed thrown out — nothing new is filed either, and it is said as plainly.
   else if (filing.paused) out.push(`Warning: the memory pass has stopped filing by itself — ${filing.reason}. Tell the user.`);
-  // What waits in the spool is replayed by the next event that gets through: still there an hour on, it is not getting through.
-  const spool = spoolWaitingSince();
-  const waited = spool.since === null ? 0 : Date.parse(now) - spool.since;
-  if (waited > SPOOL_WAIT_SAID_MS) {
-    const hours = Math.floor(waited / 3_600_000);
-    out.push(`Warning: ${spool.waiting} thing${spool.waiting === 1 ? '' : 's'} said in a session ${spool.waiting === 1 ? 'is' : 'are'} still waiting to be written to memory, the oldest for ${hours} hour${hours === 1 ? '' : 's'} — the database could not take them. Tell the user; sumo memory check says where they wait and why.`);
-  }
   const backup = getMeta(db, 'backup.failed');
   if (backup) out.push(`Warning: the weekly backup could not be written (${backup}). Tell the user; sumo backup tries again.`);
-  // A harness in use and not heard is said where every session starts: the one place it cannot hide.
-  const beat = heartbeat(db, now);
-  if (beat.deaf) out.push(`Warning: ${beat.fix}. Tell the user.`);
   return out;
 }

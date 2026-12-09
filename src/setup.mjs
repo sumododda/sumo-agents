@@ -59,7 +59,7 @@ const RETIRED = {
 };
 
 /**
- * The launcher exists because hooks and sub-agents run where a version
+ * The launcher exists because sub-agents and scripts run where a version
  * manager's `node` is not on PATH and the repo's location is unknown. It pins
  * both as absolute paths, so `sumo` means the same thing everywhere.
  */
@@ -291,7 +291,7 @@ export async function setup({ binDir, link = true, modelSource, noModel = false 
   const scorecardLine = scorecardState();
   db.close();
 
-  // Written aside and renamed in, so a hook running the launcher mid-setup never reads half a script.
+  // Written aside and renamed in, so a command running the launcher mid-setup never reads half a script.
   const staged = `${p.launcher}.${process.pid}.tmp`;
   writeFileSync(staged, launcherScript(), { mode: 0o755 });
   chmodSync(staged, 0o755);
@@ -390,7 +390,7 @@ export async function doctor() {
       configured: ['chat.model', 'memory.model'].map((key) => [key, setting(key)]),
       sandbox: setting('shell.sandbox'),
     };
-    // Loaded here: the hooks reach this module for its settings, and only doctor needs the checks.
+    // Loaded here: every command reaches this module for its settings, and only doctor needs the checks.
     const { memoryCheck, memoryHealth, memoryHealthLine } = await import('./check.mjs');
     stored.memory = memoryHealthLine(memoryHealth(db));
     stored.checks = memoryCheck(db);
@@ -427,13 +427,15 @@ export async function doctor() {
     true,
   );
 
+  const spool = leftSpool();
+  if (spool) check(false, 'a spool is left from when sumo heard Claude Code: nothing reads it now', `it holds what was said there and never reached memory — delete it: rm -r ${spool}`, true);
+
   // A crash in the last week is said, with where it was written: what it says is the start of a bug report.
   const crash = latestCrash(new Date(Date.now() - CRASH_SHOWN_MS));
   if (crash) check(false, `crash on ${crash.at.toISOString().slice(0, 19).replace('T', ' ')}: ${crash.said}`, `${crash.file}; sumo doctor --report bundles it for a bug report`, true);
 
-  // Memory, in one line: whether the user is being heard and filed, and scans gone stale. Claude Code in use and not
-  // heard is a failure — capture once stopped for 35 days behind a line marked ok; silence alone is not. Then each
-  // check of the layer itself.
+  // Memory, in one line: when the user was last heard and filed, and scans gone stale. Conversations left unread for
+  // two days are a failure; silence alone is not. Then each check of the layer itself.
   if (stored.memory) check(stored.memory.ok, stored.memory.label, stored.memory.fix, !stored.memory.fail);
   for (const c of stored.checks ?? []) check(c.ok, `memory: ${c.label}`, c.fix);
 
@@ -466,7 +468,7 @@ export async function doctor() {
 
   const launcherOk = existsSync(p.launcher) && readFileSync(p.launcher, 'utf8') === launcherScript();
   check(launcherOk, 'launcher points at this repo and this node', 'run: sumo setup');
-  check(launcherOk && launcherRuns(), 'launcher runs the way a hook would call it', 'run: sumo setup');
+  check(launcherOk && launcherRuns(), 'launcher runs with a bare environment', 'run: sumo setup');
 
   const herdr = commandOnPath('herdr');
   // Optional: without it a job still runs in the chat; only the tab that shows it as it works is not opened.
@@ -559,14 +561,23 @@ function codeVersion() {
 
 /** How many of the places others can read doctor names before it says how many more. */
 const LOOSE_SHOWN = 5;
+/**
+ * The spool of a sumo that still heard Claude Code — what its hooks could not write at once waited there — when one is
+ * left in the home: its path, else null. Nothing reads it now, and a purge does not search it.
+ */
+export function leftSpool() {
+  const at = join(paths().home, 'spool');
+  return existsSync(at) ? at : null;
+}
+
 /** How far back doctor looks for a crash to say. */
 const CRASH_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
 /** The folders of the home whose every file and folder holds the user's words or settings. */
-const PRIVATE_TREES = ['logs', 'backups', 'scribe', 'spool'];
+const PRIVATE_TREES = ['logs', 'backups', 'scribe'];
 
 /**
  * What in the home others can read, by full path: the home and its own files; everything in the logs, the backups,
- * the scribe's folder and the spool; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
+ * and the scribe's folder; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
  * worktree holds a copy of a project whose files keep their own modes. The models, the launcher's folder and scratch (a
  * project) are not the user's words. Only group and other bits count: what the owner may do is the owner's.
  */
@@ -640,7 +651,7 @@ export function makePrivate(home = paths().home) {
  * part is redacted, and nothing is sent anywhere: it is printed, for the user to read before they share it.
  */
 /**
- * The logs that hold the user's own words — what the memory pass saved or dropped, what a hook was handed — and their
+ * The logs that hold the user's own words — what the memory pass saved or dropped, what a session event failed on — and their
  * older generations. A report counts them; it never quotes them.
  */
 const WORDS_LOGS = /^(?:scribe|hook)\.log(?:\.\d+)?$/;
@@ -649,8 +660,8 @@ const FAILURE_SHOWN = 160;
 
 /**
  * A words log, counted: for the memory pass's, its passes and failures and the last failure's own line — the line a pass
- * writes about itself, never the "saved" and "dropped" lines under it, which quote what was said; for the hooks', its
- * entries and the first line of the last.
+ * writes about itself, never the "saved" and "dropped" lines under it, which quote what was said; for the session
+ * events' (hook.log), its entries and the first line of the last.
  */
 function countedLog(file, name) {
   let text = '';
@@ -676,7 +687,7 @@ export async function reportOf(doctorLines, { now = new Date() } = {}) {
     `# sumo ${VERSION || 'unknown'} report`,
     `node: ${process.versions.bun ? `bun ${process.versions.bun}` : process.version} · ${process.platform} ${process.arch}`,
     `written: ${now.toISOString()} — redacted, and sent nowhere: read it before you share it`,
-    "memory text is left out: the memory pass's and the hooks' logs are counted here, not quoted",
+    "memory text is left out: the memory pass's log and the session events' (hook.log) are counted here, not quoted",
     '',
     '## doctor',
     ...doctorLines,
@@ -789,7 +800,7 @@ export function config(key, value) {
   }
 }
 
-/** Runs the launcher the way a hook would — bare environment, no PATH help — to prove it works end to end. */
+/** Runs the launcher with a bare environment — no PATH help — to prove it works end to end. */
 function launcherRuns() {
   try {
     return execFileSync(paths().launcher, ['help'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).startsWith('sumo');
@@ -798,7 +809,10 @@ function launcherRuns() {
   }
 }
 
-/** What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. */
+/**
+ * What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. `spool` is
+ * from before the hooks for Claude Code were removed: a home made then may still hold one.
+ */
 const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db']);
 const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name);
 
@@ -888,6 +902,6 @@ export function uninstall(plan, { keepMemory = true, now = new Date() } = {}) {
   for (const name of readdirSync(plan.home).filter(madeHere)) rmSync(join(plan.home, name), { recursive: true, force: true });
   if (plan.kept.length === 0) rmSync(plan.home, { recursive: true, force: true });
   lines.push(`removed what sumo made in ${plan.home}${plan.kept.length > 0 ? ` — left in place, not sumo's: ${plan.kept.join(', ')}` : ''}`);
-  lines.push("last: npm uninstall -g sumo-agents (or delete the clone you built it from), and take out any `sumo hook` lines you added to a harness's hooks");
+  lines.push("last: npm uninstall -g sumo-agents (or delete the clone you built it from), and take out any `sumo hook` lines an older sumo had you add to Claude Code's settings");
   return lines;
 }

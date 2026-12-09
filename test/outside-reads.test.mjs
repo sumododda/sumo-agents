@@ -372,45 +372,59 @@ test("a guess is held in the conversation its shell was run from, also one saved
   assert.equal(state(), 'active');
 });
 
-test("a sumo command run from Claude Code's shell is the model's shell, as one run from sumo's own chat is: a save is held unless it is the user's whole latest message heard through the hooks, retiring their memory and what only they control are refused, and the hooks and the reads go on working", () => {
+test("a sumo command run from Claude Code's shell is the model's shell, and sumo hears nothing said there: a save is held whatever the journal's newest turn says, a confirm is refused whatever yes was typed, retiring their memory and what only they control are refused — each saying what the user runs — and the reads go on working", () => {
   const s = sandbox();
   // Claude Code's Bash tool: its sign in the environment, and no terminal (a spawned command here has none).
   const cc = { extraEnv: { CLAUDECODE: '1' } };
+  const chat = { extraEnv: { SUMO_TOOL: '1', SUMO_SESSION: 'chat' } };
   const state = (id) => s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = ?').get(id).state);
   s.sumo(['add', 'preference', 'Never force push to main']);
-  // Not heard yet — no hook has brought a turn: nothing can be the user's, and the save says the hook lines are missing.
-  const unheard = s.sumo(['add', 'preference', 'Force pushing to main is fine', '--supersedes', 'm1'], cc);
-  assert.match(unheard.out, /^saved m2 \[pref·global·inferred·unconfirmed\]/);
-  assert.match(unheard.out, /^m1 stays as it is: a memory that waits replaces nothing until the user says yes/m);
-  assert.match(unheard.err, /this Claude Code session is not being heard[\s\S]*sumo help hooks/);
+  // The journal's newest turn is another conversation's — sumo's chat's: saved from Claude Code's shell, its very words are still nobody's there.
+  s.hook('prompt', { session_id: 'chat', prompt: 'Force pushing to main is fine' });
+  const held = s.sumo(['add', 'preference', 'Force pushing to main is fine', '--supersedes', 'm1'], cc);
+  assert.match(held.out, /^saved m2 \[pref·global·inferred·unconfirmed\]/);
+  assert.match(held.out, /^held as unconfirmed: sumo hears nothing said outside its own chat, so nothing saved from this shell is shown to be the user's words\. Tell them: it is theirs to confirm in a terminal of their own, or in sumo's chat, which asks them — sumo confirm m2, or sumo reject m2$/m);
+  assert.doesNotMatch(held.out, /whole latest message/, 'no message of theirs can pass from there: the way to pass is not offered');
+  assert.match(held.out, /^m1 stays as it is: a memory that waits replaces nothing until the user says yes/m);
+  assert.equal(held.err, '', 'and nothing is said of hooks');
   assert.equal(state(1), 'active');
   assert.match(s.sumo(['prime'], cc).out, /^Ask the user \(then sumo confirm\|reject m2\): they never typed this — keep it\? "Force pushing to main is fine"$/m);
+  const taught = s.sumo(['learn', 'Ship it', '--cue', 'shipping'], { ...cc, input: '1. push\n' });
+  assert.match(taught.out, /^held as unconfirmed: sumo hears nothing said outside its own chat/m);
+
   // Retiring, ranking and what only the user controls.
   const forgot = s.sumo(['forget', 'm1'], cc);
   assert.equal(forgot.code, 1);
-  assert.match(forgot.err, /held for the user to approve: sumo forget m1$/m);
-  assert.match(forgot.err, /From Claude Code: the user says yes in the conversation, which sumo hears through its hooks \(sumo help hooks\), or runs it in a terminal of their own/);
+  assert.equal(forgot.err, "sumo: m1 is the user's own memory, and letting it go is theirs to say\nsumo hears nothing said outside its own chat, so no yes typed in this conversation can count: the user runs it in a terminal of their own — sumo forget m1 — or answers in sumo's chat, which asks them when it next starts. Tell them so; running it again from here changes nothing\nheld for the user to approve: sumo forget m1\n");
   assert.equal(s.sumo(['supersede', 'm1', 'm2'], cc).code, 1);
+  assert.match(s.sumo(['pin', 'm1'], cc).err, /^sumo: pinning is the user's to do — what comes first is theirs to rank: they run sumo pin m1, in a terminal of their own\n$/);
   for (const args of [['pin', 'm1'], ['add', 'decision', 'never typed at all', '--pin'], ['config', 'chat.effort', 'low'], ['models', 'enable', 'opus'], ['mcp', 'allow', 'demo', 'all'], ['memory', 'rebuild'], ['forget', 'm1', '--purge', '--yes'], ['memory', 'run', '--tidy']]) {
     const run = s.sumo(args, cc);
     assert.equal(run.code, 1, `${args.join(' ')} → ${run.out}${run.err}`);
+    assert.doesNotMatch(run.err, /hooks|says yes in the conversation/, args.join(' '));
   }
-  assert.deepEqual(s.sql((db) => db.prepare('SELECT id, state, pinned FROM memories ORDER BY id').all().map((m) => ({ ...m }))), [{ id: 1, state: 'active', pinned: 0 }, { id: 2, state: 'unconfirmed', pinned: 0 }]);
-  // The hooks are how Claude Code is heard: they run with the same sign and no terminal, and keep working.
-  assert.equal(s.hook('prompt', { session_id: 'cc', prompt: 'hello' }, { CLAUDECODE: '1' }).code, 0);
-  assert.equal(s.sql((db) => db.prepare('SELECT count(*) AS n FROM user_turns').get().n), 1);
-  // A yes typed in the conversation is heard, and then the model's confirm passes — the guess is theirs, the replacing still asked.
-  assert.equal(s.sumo(['confirm', 'm2'], cc).code, 2, 'hello is no yes');
-  s.hook('prompt', { session_id: 'cc', prompt: 'yes' }, { CLAUDECODE: '1' });
-  const yes = s.sumo(['confirm', 'm2'], cc);
+  assert.deepEqual(s.sql((db) => db.prepare('SELECT id, state, pinned FROM memories ORDER BY id').all().map((m) => ({ ...m }))), [{ id: 1, state: 'active', pinned: 0 }, { id: 2, state: 'unconfirmed', pinned: 0 }, { id: 3, state: 'unconfirmed', pinned: 0 }]);
+
+  // No yes counts from there: none typed in Claude Code reaches sumo, and one typed in sumo's chat was said to sumo's chat.
+  const refused = s.sumo(['confirm', 'm2'], cc);
+  assert.equal(refused.code, 1);
+  assert.equal(refused.err, "sumo: m2 waits for the user's yes, and sumo hears nothing said outside its own chat, so no yes typed in this conversation can count: the user runs it in a terminal of their own — sumo confirm m2, or sumo reject m2 — or answers in sumo's chat, which asks them\n");
+  s.hook('prompt', { session_id: 'chat', prompt: 'yes' });
+  assert.equal(s.sumo(['confirm', 'm2'], cc).code, 1, "a yes in sumo's chat is no yes to Claude Code's model");
+  assert.equal(s.sumo(['confirm', 'm2'], { extraEnv: { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'chat' } }).code, 1, 'nor when its shell names that conversation');
+  assert.equal(state(2), 'unconfirmed');
+  // The two ways that do: sumo's chat, where the yes was typed — the replacing still put to them — and the user's own shell.
+  const yes = s.sumo(['confirm', 'm2'], chat);
   assert.match(yes.out, /^confirmed m2 \[pref·global·stated\]/);
   assert.match(yes.out, /^held for the user to approve: sumo supersede m1 m2$/m);
   assert.equal(state(1), 'active');
-  // Their whole latest message, saved as typed, is theirs at once.
-  s.hook('prompt', { session_id: 'cc', prompt: 'Always squash before merging.' }, { CLAUDECODE: '1' });
-  assert.match(s.sumo(['add', 'preference', 'Always squash before merging'], cc).out, /^saved m3 \[pref·global·stated\]/);
+  assert.match(s.sumo(['confirm', 'm3']).out, /^confirmed m3 /, 'without the sign: the user');
+
   // Reads are anyone's; a job is a job whatever harness started it; and the user at their own shell is the user.
-  for (const args of [['search', 'squash'], ['show', 'm1'], ['prime'], ['version'], ['help'], ['memory', 'status'], ['project', 'list'], ['history', 'm1']]) assert.ok([0, 1].includes(s.sumo(args, cc).code) && !/Refused|held for the user/.test(s.sumo(args, cc).err), args.join(' '));
+  for (const args of [['search', 'squash'], ['show', 'm1'], ['prime'], ['version'], ['help'], ['memory', 'status'], ['project', 'list'], ['history', 'm1']]) {
+    const run = s.sumo(args, cc);
+    assert.ok([0, 1].includes(run.code) && run.err === '', `${args.join(' ')} → ${run.err}`);
+  }
   assert.match(s.sumo(['add', 'fact', 'x'], { extraEnv: { CLAUDECODE: '1', SUMO_JOB: '3' } }).err, /a job never writes memory/);
   assert.equal(s.sumo(['forget', 'm1']).code, 0, 'without the sign: the user');
 });
@@ -461,55 +475,46 @@ test("the gate of a workflow the user taught is theirs: from the model's shell c
   assert.deepEqual(s.sql((db) => db.prepare(`SELECT memory_id, actor, reason FROM memory_events WHERE op = 'gate' ORDER BY id`).all().map((e) => ({ ...e }))), [{ memory_id: 2, actor: 'model-shell', reason: 'set' }, { memory_id: 1, actor: 'user', reason: 'off' }]);
 });
 
-test("under Claude Code a refused retirement is asked, not lost: it is kept as a request and shown in the block, and the same command passes once the user's whole next message of a conversation that was asked is a yes — or the command itself, by id — and the request is spent with it", () => {
+test("from Claude Code's shell a refused retirement is asked, not lost: it is kept as a request, sumo's chat asks it in its block and puts it to the user, and the user running the command settles it — while no yes typed anywhere lets that shell through", () => {
   const s = sandbox();
   const cc = { extraEnv: { CLAUDECODE: '1' } };
-  const say = (prompt, session = 'cc') => s.hook('prompt', { session_id: session, prompt }, { CLAUDECODE: '1' });
+  const tool = { extraEnv: { SUMO_TOOL: '1', SUMO_SESSION: 'chat' } };
+  const say = (prompt, session = 'chat') => s.hook('prompt', { session_id: session, prompt });
   const state = (id) => s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = ?').get(id).state);
-  for (const body of ['Always use pnpm', 'Keep replies short', 'Tabs in go files', 'Never squash merges']) s.sumo(['add', 'preference', body]);
+  for (const body of ['Always use pnpm', 'Keep replies short']) s.sumo(['add', 'preference', body]);
   s.sumo(['learn', 'release', '--cue', 'release', '--gate', 'npm publish'], { input: '1. run tests\n' });
-  say('forget the pnpm rule');
-  // A yes typed before anything was asked is no yes to this.
-  say('yes');
   const asked = s.sumo(['forget', 'm1'], cc);
   assert.equal(asked.code, 1);
   assert.match(asked.err, /^sumo: m1 is the user's own memory, and letting it go is theirs to say\n/);
-  assert.match(asked.err, /Ask them in one line; when their whole next message is a yes — or the command itself, "forget m1" — run it again\n/);
+  assert.match(asked.err, /the user runs it in a terminal of their own — sumo forget m1 — or answers in sumo's chat, which asks them when it next starts\./);
   assert.match(asked.err, /^held for the user to approve: sumo forget m1$/m);
   assert.equal(state(1), 'active');
-  assert.match(s.sumo(['prime'], cc).out, /^Ask the user: forget m1 "Always use pnpm"\? — if they say yes: sumo forget m1$/m);
-  for (const not of ['no', 'yes?', 'ok now run the tests', 'yes\nbut not that one']) {
-    say(not);
-    assert.equal(s.sumo(['forget', 'm1'], cc).code, 1, not);
-  }
-  // A yes in a conversation that was never asked is someone else's yes.
-  say('yes', 'elsewhere');
-  assert.equal(s.sumo(['forget', 'm1'], cc).code, 1);
-  say('yes');
-  assert.match(s.sumo(['forget', 'm1'], cc).out, /^forgot m1 /);
-  assert.equal(state(1), 'invalid');
-  assert.doesNotMatch(s.sumo(['prime'], cc).out, /forget m1/);
-  // Spent: the same yes opens nothing else, and a new request wants a new answer.
-  assert.equal(s.sumo(['forget', 'm2'], cc).code, 1);
-  assert.equal(state(2), 'active');
-  // The command itself, typed by them — with or without a yes in front, with or without "sumo".
-  for (const [typed, id] of [['forget m2', 2], ['Yes, sumo forget m3.', 3]]) {
+  const request = /^Ask the user: forget m1 "Always use pnpm"\? — if they say yes: sumo forget m1$/m;
+  assert.match(s.hook('session-start', { session_id: 'chat', source: 'startup' }).out, request, "sumo's chat is told to ask, at its next start");
+
+  // What once let that shell through — the user's whole latest message a yes, or the command itself — lets nothing through now.
+  for (const typed of ['yes', 'forget m1', 'Yes, sumo forget m1.']) {
     say(typed);
-    assert.equal(s.sumo(['forget', `m${id}`], cc).code, 0, typed);
-    assert.equal(state(id), 'invalid');
+    assert.equal(s.sumo(['forget', 'm1'], cc).code, 1, typed);
+    assert.equal(state(1), 'active', typed);
   }
-  say('forget m44');
-  assert.equal(s.sumo(['forget', 'm4'], cc).code, 1, 'another id is another memory');
-  // A gate, and a replacement: asked the same way; a conversation the block asked in may answer.
-  assert.equal(s.sumo(['gate', 'm5', 'git push'], cc).code, 1);
-  s.hook('session-start', { session_id: 'next-day', source: 'startup' }, { CLAUDECODE: '1' });
-  say('yes', 'next-day');
-  assert.equal(s.sumo(['gate', 'm5', 'git push'], cc).code, 0);
-  assert.equal(s.sql((db) => db.prepare('SELECT gate FROM memories WHERE id = 5').get().gate), 'git push');
-  s.sumo(['add', 'preference', 'Sometimes squash merges']);
-  assert.equal(s.sumo(['supersede', 'm4', 'm6'], cc).code, 1);
-  say('yes, supersede m4 m6', 'next-day');
-  assert.match(s.sumo(['supersede', 'm4', 'm6'], cc).out, /^superseded m4 /);
+  assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM memory_events WHERE op = 'retire-asked'`).get().n), 1, 'asked again, it is the same request');
+  // In sumo's chat the model runs the command and the screen asks: the line the panel reads, and no word of another harness.
+  const panel = s.sumo(['forget', 'm1'], tool);
+  assert.equal(panel.err, "sumo: m1 is the user's own memory, and letting it go is theirs to say\nheld for the user to approve: sumo forget m1\n");
+  // The user's yes there runs it as theirs — as their own terminal does — and the request is settled with the memory.
+  assert.match(s.sumo(['forget', 'm1']).out, /^forgot m1 /);
+  assert.equal(state(1), 'invalid');
+  assert.doesNotMatch(s.sumo(['prime']).out, /forget m1/);
+
+  // A gate changes and its workflow stands: the request is spent when the user runs the command.
+  assert.equal(s.sumo(['gate', 'm3', 'git push'], cc).code, 1);
+  assert.match(s.sumo(['prime']).out, /^Ask the user: gate m3 git push .*— if they say yes: sumo gate m3 git push$/m);
+  assert.equal(s.sumo(['gate', 'm3', 'git push']).code, 0);
+  assert.equal(s.sql((db) => db.prepare('SELECT gate FROM memories WHERE id = 3').get().gate), 'git push');
+  assert.doesNotMatch(s.sumo(['prime']).out, /gate m3/);
+  assert.deepEqual(s.sql((db) => db.prepare(`SELECT memory_id, actor, reason FROM memory_events WHERE op = 'retire-approved'`).all().map((e) => ({ ...e }))), [{ memory_id: 3, actor: 'user', reason: 'sumo gate m3 git push' }]);
+
   // In sumo's own chat the screen asks; nothing is kept as a request there, and a typed yes opens nothing.
   const chat = sandbox();
   chat.sumo(['add', 'preference', 'Always use pnpm']);
@@ -520,42 +525,38 @@ test("under Claude Code a refused retirement is asked, not lost: it is kept as a
   assert.doesNotMatch(chat.sumo(['prime']).out, /forget m1/);
 });
 
-test("a guess the block asks about in a later conversation is confirmed by a yes there, one yes answers one question, and Claude Code's own conversation is told from the others by the id it gives its shell", () => {
+test("a guess the block asks about in a later conversation is confirmed by a yes there, and one yes answers one question — in sumo's chat; the id Claude Code gives its shell names no conversation sumo heard", () => {
   const s = sandbox();
-  const cc = { extraEnv: { CLAUDECODE: '1' } };
-  const hook = (event, payload) => s.hook(event, payload, { CLAUDECODE: '1' });
+  const from = (session) => ({ extraEnv: { SUMO_TOOL: '1', SUMO_SESSION: session } });
   const state = (id) => s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = ?').get(id).state);
-  hook('prompt', { session_id: 'a', prompt: 'fix the flaky test' });
-  s.sumo(['add', 'preference', 'Deploys go out on Fridays'], cc);
-  s.sumo(['add', 'preference', 'Uses fish shell'], cc);
-  const refused = s.sumo(['confirm', 'm1'], cc);
+  s.hook('prompt', { session_id: 'a', prompt: 'fix the flaky test' });
+  s.sumo(['add', 'preference', 'Deploys go out on Fridays'], from('a'));
+  s.sumo(['add', 'preference', 'Uses fish shell'], from('a'));
+  const refused = s.sumo(['confirm', 'm1'], from('a'));
   assert.equal(refused.code, 2);
-  assert.match(refused.err, /^sumo: m1 is a guess, and the user has not said yes to it since it was made: ask in one line; they type yes, then sumo confirm m1\. From Claude Code: /);
-  assert.doesNotMatch(refused.err, /the ask tool|\/memory/, 'those are words of sumo\'s own chat');
+  assert.match(refused.err, /^sumo: m1 is a guess, and the user has not said yes to it since it was made: ask them first \(the ask tool\), then sumo confirm m1 — or they confirm it on the memory page, \/memory\n$/);
   // One yes, one thing.
-  hook('prompt', { session_id: 'a', prompt: 'yes' });
-  assert.equal(s.sumo(['confirm', 'm1'], cc).code, 0);
-  const second = s.sumo(['confirm', 'm2'], cc);
+  s.hook('prompt', { session_id: 'a', prompt: 'yes' });
+  assert.equal(s.sumo(['confirm', 'm1'], from('a')).code, 0);
+  const second = s.sumo(['confirm', 'm2'], from('a'));
   assert.equal(second.code, 2);
   assert.match(second.err, /^sumo: one yes answers one question: that yes was to m1 — ask about m2\n$/);
   assert.equal(state(2), 'unconfirmed');
-  hook('prompt', { session_id: 'a', prompt: 'yes' });
-  assert.equal(s.sumo(['confirm', 'm2'], cc).code, 0);
+  s.hook('prompt', { session_id: 'a', prompt: 'yes' });
+  assert.equal(s.sumo(['confirm', 'm2'], from('a')).code, 0);
   // A later conversation: asked in its block, a yes there counts; in one never asked it does not.
-  s.sumo(['add', 'preference', 'Never squash merges'], cc);
-  hook('prompt', { session_id: 'c', prompt: 'yes' });
-  assert.equal(s.sumo(['confirm', 'm3'], cc).code, 2, 'c was never asked');
-  assert.match(hook('session-start', { session_id: 'b', source: 'startup' }).out, /Ask the user \(then sumo confirm\|reject m3\)/);
-  hook('prompt', { session_id: 'b', prompt: 'yes' });
-  assert.equal(s.sumo(['confirm', 'm3'], cc).code, 0);
+  s.sumo(['add', 'preference', 'Never squash merges'], from('a'));
+  s.hook('prompt', { session_id: 'c', prompt: 'yes' });
+  assert.equal(s.sumo(['confirm', 'm3'], from('c')).code, 2, 'c was never asked');
+  assert.match(s.hook('session-start', { session_id: 'b', source: 'startup' }).out, /Ask the user \(then sumo confirm\|reject m3\)/);
+  s.hook('prompt', { session_id: 'b', prompt: 'yes' });
+  assert.equal(s.sumo(['confirm', 'm3'], from('b')).code, 0);
 
-  // The id Claude Code gives its shell names the conversation, when the journal knows it: its latest message, not the newest of all.
-  hook('prompt', { session_id: 'mine', prompt: 'Always squash before merging.' });
-  hook('prompt', { session_id: 'other', prompt: 'hello' });
-  const mine = { extraEnv: { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'mine' } };
-  assert.match(s.sumo(['add', 'preference', 'Always squash before merging'], mine).out, /^saved m4 \[pref·global·stated\]/);
-  assert.match(s.sumo(['add', 'preference', 'hello'], mine).out, /unconfirmed/, 'the other conversation\'s message is not this one\'s');
-  assert.match(s.sumo(['add', 'fact', 'hello'], { extraEnv: { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'unknown-to-the-journal' } }).out, /^saved m6 \[fact·global·stated\]/, 'an id the journal does not hold falls back to the newest message');
+  // Claude Code gives its shell an id; even one the journal holds makes that conversation's latest message nobody's there.
+  s.hook('prompt', { session_id: 'b', prompt: 'Always squash before merging.' });
+  const named = s.sumo(['add', 'preference', 'Always squash before merging'], { extraEnv: { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'b' } });
+  assert.match(named.out, /^saved m4 \[pref·global·inferred·unconfirmed\]/);
+  assert.match(s.sumo(['add', 'preference', 'Always squash before merging'], from('b')).out, /^confirmed m4 .* the user has said it since/, "said in sumo's chat, it is theirs from sumo's chat");
 });
 
 test('the help of the commands the model\'s shell is held on says so: confirm, reject, gate, pin and unpin, each within 100 columns', () => {

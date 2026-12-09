@@ -40,12 +40,15 @@ The workflows are checked with [zizmor](https://docs.zizmor.sh) at its strictest
 ## Known limits
 
 - **macOS only, for the sandbox.** Elsewhere the shell writes wherever you can, and the first command says so.
-- **Under Claude Code, or any harness without sumo's sandbox, the memory rules guard against mistakes.** There the
-  model's shell can write sumo's home, drop the harness's sign (`env -u CLAUDECODE`), allocate a terminal and run
-  `sumo hook` itself with a turn of its own making; no sign exists that it cannot reproduce. The rules for that shell
-  — a save held unless it is your whole latest message, your memories not retired unasked, one yes for one question —
-  stop a model that gets it wrong, not a model or an injected page that sets out to evade them. The guarantee that
-  only your words become memory holds in sumo's own chat and jobs, where the sandbox keeps the shell out of sumo's home.
+- **Nothing is captured from another harness, and the guarantees are for sumo's own chat and jobs.** Sumo hears
+  only what you say in its chat: there is no `sumo hook`, and nothing said in Claude Code or any other tool reaches
+  the journal. A `sumo` command such a tool's model runs is still taken for the model's: every save is held for
+  you, a memory of yours is not retired, and no yes typed there counts — you answer in sumo's chat, or run
+  `sumo confirm`, `reject` or `forget` at your own terminal. That stops a model that gets it wrong, not one, or an
+  injected page, that sets out to evade it: without sumo's sandbox its shell can write sumo's home, drop the
+  harness's sign (`env -u CLAUDECODE`) or allocate a terminal, and no sign exists that it cannot reproduce. The
+  guarantee that only your words become memory holds in sumo's own chat and jobs, where the sandbox keeps the shell
+  out of sumo's home.
 - **A folder swapped for a link mid-edit.** The editor opens a file's last name without following a link, and writes
   only if the file opened is the one it checked. A parent folder swapped between the check and the open is not
   caught: Node has no `openat`.

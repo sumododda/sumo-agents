@@ -2,8 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { openDb } from '../src/db.mjs';
-import { handleEvent } from '../src/hooks.mjs';
-import { ensureSession, endSession, lastHeard, recordReply, recordTurn, replyText, sessionJournal, sessionsAwaitingExtraction, turnsAwaitingExtraction, turnText } from '../src/sessions.mjs';
+import { ensureSession, endSession, lastHeard, recordReply, recordTurn, sessionJournal, sessionsAwaitingExtraction, turnsAwaitingExtraction } from '../src/sessions.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 import { sandbox } from './helpers.mjs';
 
@@ -53,7 +52,7 @@ test('a secret is taken out of a turn and a reply before the cut, so no half of 
   });
 });
 
-test('the same turn or reply written twice — an event replayed — is one row; said again at another moment it is another', async () => {
+test('the same turn or reply written twice is one row; said again at another moment it is another', async () => {
   await journal((db) => {
     const count = (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
     const first = recordTurn(db, { sessionId: 's1', text: 'always squash-merge', now: at(0) });
@@ -66,30 +65,25 @@ test('the same turn or reply written twice — an event replayed — is one row;
     assert.equal(recordReply(db, { sessionId: 's1', text: 'Done: merges are squashed.', now: at(1) }), reply);
     assert.equal(count('replies'), 1);
 
-    // As the spool hands it back: the words as they were kept — a secret gone, a long paste cut, an emoji at the cut.
-    for (const [i, text] of ['my key is sk-abcdefghijklmnopqrstuvwxyz123456', `${'z'.repeat(63_999)}😀 past the cut`, 'plain words'].entries()) {
+    // Also what is redacted or cut on its way in: the digest is of the words as kept.
+    for (const [i, text] of ['my key is sk-abcdefghijklmnopqrstuvwxyz123456', `${'z'.repeat(63_999)}😀 past the cut`].entries()) {
       const id = recordTurn(db, { sessionId: 's1', text, now: at(10 + i) });
-      const said = turnText(text);
-      assert.equal(recordTurn(db, { sessionId: 's1', now: at(10 + i), kept: said }), id, `replayed: ${text.slice(0, 20)}`);
-      const row = db.prepare('SELECT text, full_len, redacted FROM user_turns WHERE id = ?').get(id);
-      assert.deepEqual({ ...row }, { text: said.text, full_len: said.fullLen, redacted: said.redacted ? 1 : 0 });
+      assert.equal(recordTurn(db, { sessionId: 's1', text, now: at(10 + i) }), id, `again: ${text.slice(0, 20)}`);
       const answered = recordReply(db, { sessionId: 's1', text, now: at(10 + i) });
-      assert.equal(recordReply(db, { sessionId: 's1', now: at(10 + i), kept: replyText(text) }), answered);
+      assert.equal(recordReply(db, { sessionId: 's1', text, now: at(10 + i) }), answered);
     }
-    assert.equal(count('user_turns'), 5);
-    assert.equal(count('replies'), 4);
+    assert.equal(count('user_turns'), 4);
+    assert.equal(count('replies'), 3);
   });
 });
 
-test('a turn replayed late leaves the session\'s newest time as it is, and a slash command or a brief is still no turn', async () => {
+test('a turn written with an earlier time leaves the session\'s newest time as it is, and a slash command or a brief is no turn', async () => {
   await journal((db) => {
     recordTurn(db, { sessionId: 's1', text: 'now', now: at(60) });
-    recordTurn(db, { sessionId: 's1', now: at(5), kept: turnText('earlier, from the spool') });
+    recordTurn(db, { sessionId: 's1', text: 'earlier, written late', now: at(5) });
     assert.equal(db.prepare('SELECT last_turn_at FROM sessions WHERE id = ?').get('s1').last_turn_at, at(60));
     for (const text of ['/clear', '/code-review high', 'JOB: run `sumo job brief 3`', '   ']) {
-      assert.equal(turnText(text), null, text);
       assert.equal(recordTurn(db, { sessionId: 's1', text, now: at(61) }), null, text);
-      assert.equal(recordTurn(db, { sessionId: 's1', now: at(61), kept: { text } }), null, `${text}, replayed`);
     }
     assert.equal(recordReply(db, { sessionId: 's1', text: '  ', now: at(61) }), null);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n, 2);
@@ -130,24 +124,22 @@ test('a turn is stamped with the project the session is about — the one it nam
   assert.equal(s.sql((db) => db.prepare('SELECT project FROM replies').get()).project, 'simba');
 });
 
-test('a session is written down with who drives it: the harness a hook came from, or sumo\'s own chat — and the user was last heard per harness', async () => {
+test('a session is written down as sumo\'s own, and the user was last heard at the newest turn — or at a later prompt that left none', async () => {
   const s = sandbox();
-  s.hook('prompt', { ...SESSION, prompt: 'from the hook' });
-  assert.equal(s.sql((db) => db.prepare('SELECT harness FROM sessions WHERE id = ?').get('sess-a')).harness, 'claude');
+  s.sumo(['config']);
+  assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM sessions').get()).n, 0);
+  s.hook('prompt', { ...SESSION, prompt: 'from the chat' });
+  assert.equal(s.sql((db) => db.prepare('SELECT harness FROM sessions WHERE id = ?').get('sess-a')).harness, 'sumo');
 
-  await withHome(s.home, { SUMO_AGENTS_SPAWN_LOG: `${s.root}/spawned.log` }, () => {
-    const db = openDb();
-    try {
-      assert.equal(lastHeard(db, 'sumo'), null, 'never, in its own chat');
-      handleEvent(db, 'prompt', { session_id: 'chat-1', prompt: 'from the chat' }, at(90));
-      assert.equal(db.prepare('SELECT harness FROM sessions WHERE id = ?').get('chat-1').harness, 'sumo');
-      assert.equal(lastHeard(db, 'sumo'), at(90));
-      const hooked = db.prepare('SELECT ts FROM user_turns WHERE session_id = ?').get('sess-a').ts;
-      assert.equal(lastHeard(db, 'claude'), hooked);
-      assert.equal(lastHeard(db), [hooked, at(90)].sort().at(-1), 'with no harness named: whoever spoke last');
-    } finally {
-      db.close();
-    }
+  await journal((db) => {
+    assert.equal(lastHeard(db), null, 'never');
+    // A conversation Claude Code's hooks once wrote is still in the journal, and still when the user was heard.
+    ensureSession(db, { id: 'once', harness: 'claude', now: at(0) });
+    recordTurn(db, { sessionId: 'once', text: 'from Claude Code, before', now: at(0) });
+    assert.equal(lastHeard(db), at(0));
+    recordTurn(db, { sessionId: 's1', text: 'from the chat', now: at(90) });
+    assert.equal(lastHeard(db), at(90));
+    assert.deepEqual(db.prepare('SELECT id, harness FROM sessions ORDER BY id').all().map((r) => ({ ...r })), [{ id: 'once', harness: 'claude' }, { id: 's1', harness: 'sumo' }]);
   });
 });
 
@@ -156,8 +148,8 @@ test('a conversation is read back in the order it was said: turns and replies by
     recordTurn(db, { sessionId: 's1', text: 'second question', now: at(10) });
     recordReply(db, { sessionId: 's1', text: 'second answer', now: at(11) });
     recordReply(db, { sessionId: 's1', text: 'first answer', now: at(1) });
-    // Replayed from the spool: the newest id, the oldest time. And a reply in the same instant as its turn comes after it.
-    recordTurn(db, { sessionId: 's1', now: at(0), kept: turnText('first question') });
+    // Written late: the newest id, the oldest time. And a reply in the same instant as its turn comes after it.
+    recordTurn(db, { sessionId: 's1', text: 'first question', now: at(0) });
     recordTurn(db, { sessionId: 's1', text: 'third question', now: at(20) });
     recordReply(db, { sessionId: 's1', text: 'third answer', now: at(20) });
     ensureSession(db, { id: 's2', now: at(0) });
@@ -209,8 +201,8 @@ test('a conversation is owed to the memory pass once it is over — ended, or si
     assert.deepEqual(turnsAwaitingExtraction(db, 's1', ['e2', 'e1']), []);
 
     // A turn written late (its id past what was covered) is owed; a session with no turn never is.
-    recordTurn(db, { sessionId: 's1', now: at(2), kept: turnText('one more, from the spool') });
-    assert.deepEqual(turnsAwaitingExtraction(db, 's1', 'e1').map((t) => t.text), ['one more, from the spool']);
+    recordTurn(db, { sessionId: 's1', text: 'one more, written late', now: at(2) });
+    assert.deepEqual(turnsAwaitingExtraction(db, 's1', 'e1').map((t) => t.text), ['one more, written late']);
     ensureSession(db, { id: 'empty', now: at(0) });
     endSession(db, 'empty', at(1));
     assert.deepEqual(owed('e1', at(600), { includeOpen: true }), ['s1']);
