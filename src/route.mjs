@@ -20,6 +20,17 @@ const KINDS = ['mechanical', 'routine', 'hard', 'novel'];
 const SURFACES = ['one spot', 'a few files', 'many interacting parts'];
 
 /**
+ * The test for `risky`, told the same way to every job's sorter. "Touches security, credentials, money, migrations or
+ * concurrency" was read as "is near": on the owner's last forty jobs (Dec 9 2026) 29 were called risky — a read-only tab, a
+ * review of a one-function fix, fixes to one page's state among them — and with a scorecard risky alone takes a worker from
+ * the routine route to the strongest. `does` is what the job does to such code; `near` is what is merely beside it.
+ */
+const RISKY = (does, near) =>
+  `risky: true only when a mistake would be costly and hard to notice or undo, because ${does} authentication or access control, how ` +
+  'credentials or secrets are handled, how real money is moved or recorded, a migration or deletion of stored data, or concurrent writers ' +
+  `of shared data. Work that is only near such code is not risky: ${near}.`;
+
+/**
  * Each router prompt: who is being routed, the kinds to sort the work into, and the rule from kind and surface to a route.
  * With a scorecard saved (src/scorecard.mjs) the same prompt is asked for the sorting alone, and code picks the route
  * (`pickRoute`); with none, the router still chooses by the rule, as it always has. The rule stays in the prompt either way:
@@ -27,9 +38,16 @@ const SURFACES = ['one spot', 'a few files', 'many interacting parts'];
  * "many interacting parts" and risky, and the same prompt with it sorted the change as routine, in one spot.
  */
 const JOB_KINDS =
-  'kind: mechanical (typos, renames, comments, constants, tests for a pure function), routine (an ordinary feature or fix with a clear spec), ' +
-  'hard (design, a bug whose cause is unknown, or reviewing risky code), novel (new algorithms, subtle concurrency, deep security review). ' +
-  'surface: how much code the job touches. risky: true when it touches security, credentials, money, migrations or concurrency.';
+  'Sort by the reasoning the work asks for, never by how much the product matters: most jobs are routine. ' +
+  'kind: mechanical (no decisions: typos, renames, comments, constants, tests for a pure function), routine (the brief says what to build or ' +
+  'fix and the way is known: a feature, a screen, a fix whose cause is known, a list of review findings — however many files), hard (the way ' +
+  'must be found: design, a bug whose cause is unknown, or reviewing risky code), novel (rare: new algorithms, subtle concurrency, deep ' +
+  'security review). A review is the kind of the change it judges. ' +
+  'surface: what this job itself changes, never the size of the repository: one spot (a function, a file), a few files, many interacting ' +
+  'parts (the change spans components that must agree). ' +
+  RISKY('the job itself changes or judges', 'a screen, a read-only view, the state or polling of a page, a call to an API already signed in to, documents') +
+  ' Examples: a new screen over an existing API, with its model, route and tests — routine, many interacting parts, not risky. A review of a ' +
+  'one-function fix — routine, one spot, not risky. A new table with its migration and store methods — routine, a few files, risky.';
 /** Each kind's model in the router's rule, Claude's four from the cheapest. */
 const RULE = [['mechanical', 'haiku'], ['routine', 'sonnet'], ['hard', 'opus'], ['novel', 'fable']];
 
@@ -53,13 +71,25 @@ function nearestOn(may, model) {
   return MODELS.slice(at).find((x) => may.includes(x)) ?? MODELS.slice(0, at).reverse().find((x) => may.includes(x));
 }
 
-const ROUTER_SYSTEM = (models) =>
+/**
+ * What follows the rule. Where the router chooses the route (no scorecard), it is the one that adds what risky and the
+ * project's record ask for. Where it only sorts (`classify`), code adds both (`pickRoute`, `troubled`), and a sorter told
+ * "risky makes a routine job hard" did it too: the work came back hard, risky, and was raised again from there — even a
+ * scout's, which code never hardens — with a history it is not shown named in its reasons.
+ */
+const CHOOSES = (hardens) =>
+  ` risky raises the effort one step (low, medium, high, xhigh, max)${hardens ? ` and makes a routine ${hardens} hard` : ''}. History lists ` +
+  'only the routes that failed or drew Important review findings on this project: for work like that, go above them.';
+const SORTS =
+  ' You only sort: code picks the route from your answer, and itself adds what risky calls for. So give the kind and the surface the work ' +
+  'has without its risk — routine work that is risky is still routine — and name no model or effort.';
+
+const ROUTER_SYSTEM = (models, classify) =>
   'You assign a coding job to a model and an effort level. Answer with JSON only. First classify the job, then choose. ' +
   JOB_KINDS +
   modelRule(models) +
-  ' Effort follows surface: low for one spot, ' +
-  'medium for a few files, high for many interacting parts. risky raises the effort one step (low, medium, high, xhigh, max) and makes a ' +
-  'routine job hard. History lists only the routes that failed or drew Important review findings on this project: for work like that, go above them.';
+  ' Effort follows surface: low for one spot, medium for a few files, high for many interacting parts.' +
+  (classify ? SORTS : CHOOSES('job'));
 
 /**
  * The same grammar read for a scout, which reads and reports and changes nothing: the kinds above are told in terms of
@@ -71,16 +101,16 @@ const SCOUT_KINDS =
   'summarizing code: what a project does, how a feature works, which endpoints exist, which dependencies are behind — however large or ' +
   'unfamiliar the project), hard (it must judge: an audit of security or correctness, a review, a hunt for the cause of a bug), novel ' +
   '(almost never: only reasoning nobody has written down, such as proving a concurrent algorithm correct). surface: how much code must be ' +
-  'read. risky: true when what is judged is security, credentials, money, migrations or concurrency.';
+  'read. ' +
+  RISKY('what it must judge is', 'finding, describing or researching, whatever topics the reading passes');
 const SCOUT = 'The job is done by a scout: it reads code and reports, and changes nothing.';
-const SCOUT_ROUTER_SYSTEM = (models) =>
+const SCOUT_ROUTER_SYSTEM = (models, classify) =>
   `You assign a reading job to a model and an effort level. ${SCOUT} Answer with JSON only. First classify the job, then choose. ` +
   SCOUT_KINDS +
   modelRule(models) +
   ' Effort follows surface: low for one spot, ' +
-  'medium for a few files or a whole project read for a summary, high when many interacting parts must be judged together. risky raises the ' +
-  'effort one step (low, medium, high, xhigh, max). History lists only the routes that failed or drew Important review findings on this ' +
-  'project: for work like that, go above them.';
+  'medium for a few files or a whole project read for a summary, high when many interacting parts must be judged together.' +
+  (classify ? SORTS : CHOOSES(null));
 
 /**
  * The answer shape: the models that are on and the efforts every one of them takes. The classification comes
@@ -610,7 +640,7 @@ function unsorted(why, rule) {
 }
 
 const askRouter = (db, { agent, project, task, title, retryOf }, { classify = false } = {}) =>
-  askFor(db, (agent === 'scout' ? SCOUT_ROUTER_SYSTEM : ROUTER_SYSTEM)(jobModels(db, { claude: true })), routerPrompt(db, { agent, project, task, title, retryOf }, { classify }), jobModels(db, { claude: !classify }), { classify });
+  askFor(db, (agent === 'scout' ? SCOUT_ROUTER_SYSTEM : ROUTER_SYSTEM)(jobModels(db, { claude: true }), classify), routerPrompt(db, { agent, project, task, title, retryOf }, { classify }), jobModels(db, { claude: !classify }), { classify });
 
 /**
  * The sorting model asked once: `{ ok, kind, surface, risky, model, effort, reason }`, or `{ ok: false, error }` when it could

@@ -282,6 +282,10 @@ test('with a scorecard saved the router only sorts the job, is not shown the mod
     const saw = JSON.parse(readFileSync(join(root, 'router-saw.json'), 'utf8'));
     assert.deepEqual(Object.keys(saw.schema.properties), ['kind', 'surface', 'risky', 'reason'], 'no model or effort to name');
     assert.match(saw.system, /^You assign a coding job .* Model follows kind: haiku for mechanical/, 'the same prompt: its rule keeps the sorting to scale');
+    // What risky and the project's record add is code's to add, once: a sorter told to add it as well sorted routine work hard.
+    assert.match(saw.system, /high for many interacting parts\. You only sort: code picks the route from your answer, and itself adds what risky calls for\./);
+    assert.doesNotMatch(saw.system, /makes a routine job hard|raises the effort|go above them/);
+    assert.match(saw.system, /most jobs are routine\..*risky: true only when a mistake would be costly and hard to notice or undo, because the job itself changes or judges /);
     assert.doesNotMatch(saw.prompt, /^models:|^history:/m);
 
     const chat = await chooseChatRoute(db, { project, text: 'why does the retry ignore the limit?' });
