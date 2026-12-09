@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A live measurement, not a test: scripted conversations go through the real hooks, the memory pass reads each one when
+// A live measurement, not a test: scripted conversations go through the session events the chat raises, the memory pass reads each one when
 // it is over and tidies at the end, and what memory ends up holding is judged. It answers one question — over time, does
 // memory stay right: a correction replaces what it corrects and stays in history, a thing said twice is one memory, two
 // that cannot both be true are raised, a request for work is never filed, nothing is held as a guess, and every memory
@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { ENTRY, paths } from '../src/paths.mjs';
+import { ENTRY, paths, REPO_ROOT } from '../src/paths.mjs';
 import { leaveNothing } from './throwaway.mjs';
 import { modelFileOfUrl } from '../src/setup.mjs';
 import { overlap } from '../src/text.mjs';
@@ -172,7 +172,7 @@ export function summary(runs, counts = []) {
   return [...lines, '', held, ...noise].join('\n');
 }
 
-/** One fresh home: the conversations through the real hooks, the memory pass when each is over, a tidy at the end. */
+/** One fresh home: the conversations through the session events, the memory pass when each is over, a tidy at the end. */
 function runOnce(model) {
   const root = mkdtempSync(join(tmpdir(), 'sumo-agents-memprobe-'));
   // Its llama-server stopped and its home removed, however the run ends.
@@ -188,6 +188,8 @@ function runIn(root, model) {
   delete env.SUMO_AGENTS_SCRIBE;
   delete env.SUMO_AGENTS_MODEL_CMD;
   const sumo = (args, input) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ENTRY, ...args], { env, input, encoding: 'utf8' });
+  /** One session event, raised as sumo's chat raises it. */
+  const raise = (event, payload) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(REPO_ROOT, 'test', 'fixtures', 'session-event.mjs'), event], { env, input: JSON.stringify(payload), encoding: 'utf8' });
 
   // The local model and llama-server live in the real home; the throwaway one is pointed at the same files.
   const real = paths();
@@ -214,13 +216,13 @@ function runIn(root, model) {
   let session = null;
   // A conversation is read once, when it is over.
   const close = () => {
-    sumo(['hook', 'session-end'], JSON.stringify({ session_id: `probe-${session}` }));
+    raise('session-end', { session_id: `probe-${session}` });
     said.push(`session ${session}: ${sumo(['memory', 'run']).stdout.split('\n')[0]}`);
   };
   for (const [id, text] of TURNS) {
     if (session !== null && id !== session) close();
     session = id;
-    sumo(['hook', 'prompt'], JSON.stringify({ session_id: `probe-${id}`, prompt: text, cwd: join(root, 'slate') }));
+    raise('prompt', { session_id: `probe-${id}`, prompt: text, cwd: join(root, 'slate') });
   }
   close();
   said.push(sumo(['memory', 'run', '--tidy']).stdout.split('\n')[0]);

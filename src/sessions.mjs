@@ -30,8 +30,12 @@ const BANDS = [
   { band: 'watch', from: 60_000 },
 ];
 
-/** Hooks can arrive in any order and a session can outlive a restart, so every write starts by making sure the row exists. */
-export function ensureSession(db, { id, harness = 'claude', cwd = null, transcriptPath = null, now }) {
+/**
+ * Events can arrive in any order and a session can outlive a restart, so every write starts by making sure the row
+ * exists. `harness` is who drives the session: sumo's own chat and jobs. A row that says 'claude' was written when
+ * Claude Code's hooks still fed the journal, and stays as it is.
+ */
+export function ensureSession(db, { id, harness = 'sumo', cwd = null, transcriptPath = null, now }) {
   db.prepare(
     `INSERT INTO sessions (id, harness, cwd, transcript_path, started_at) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
@@ -57,25 +61,10 @@ function journalText(raw) {
 }
 
 /**
- * What the user typed, as the journal would keep it — `{ text, fullLen, redacted }` — or null when it is nothing
- * the journal records (a slash command, a `JOB:` brief, an empty line). For whoever must keep a turn somewhere
- * else first (the spool): the words leave here already redacted and cut.
+ * What the user typed, as the journal keeps it — `{ text, fullLen, redacted }` — or null when it is nothing the
+ * journal records (a slash command, a `JOB:` brief, an empty line).
  */
-export const turnText = (raw) => (notSaid(String(raw ?? '').trim()) ? null : journalText(raw));
-/** The same for the assistant's reply; null only when it said nothing. */
-export const replyText = (raw) => journalText(raw);
-
-/**
- * Words kept somewhere else first, on their way into the journal. They were redacted and cut when they were kept;
- * they are redacted again here, since a file is not the hand that wrote it, and never cut a second time — a cut of a
- * cut would be other words, and another digest.
- */
-function fromKept(kept) {
-  if (typeof kept?.text !== 'string' || !kept.text.trim()) return null;
-  const cleaned = redact(kept.text.trim());
-  const text = cleaned.text.length > JOURNAL_MAX_CHARS + CUT.length ? `${head(cleaned.text, JOURNAL_MAX_CHARS)}${CUT}` : cleaned.text;
-  return { text, fullLen: Number.isInteger(kept.fullLen) && kept.fullLen >= 0 ? kept.fullLen : text.length, redacted: kept.redacted === true || cleaned.count > 0 };
-}
+const turnText = (raw) => (notSaid(String(raw ?? '').trim()) ? null : journalText(raw));
 
 /** One journal row's digest: its session, its time and its words as kept. The same event written twice is the same row. */
 const shaOf = (sessionId, ts, text) => createHash('sha256').update(`${sessionId}\n${ts}\n${text}`).digest('hex');
@@ -89,33 +78,31 @@ function projectAsOf(db, sessionId, at) {
  * Stores what the user typed, word for word and whole (the first 64,000 characters of a longer paste, the cut
  * marked, `full_len` saying how long it was) — the ground truth every derived memory points back to. It is stamped
  * with the project the session was about, and with a digest of its session, time and words: the same turn written
- * again — an event replayed from the spool — inserts nothing and returns the row already there. Returns the turn id,
- * or null when there was nothing worth keeping (a slash command, a worker's brief, an empty line).
- *
- * `kept` is for a replay: `{ text, fullLen, redacted }` as `turnText` made them when the event was set aside.
+ * again inserts nothing and returns the row already there. Returns the turn id, or null when there was nothing worth
+ * keeping (a slash command, a worker's brief, an empty line).
  */
-export function recordTurn(db, { sessionId, text, now, kept = null }) {
-  const said = kept ? fromKept(kept) : turnText(text);
+export function recordTurn(db, { sessionId, text, now }) {
+  const said = turnText(text);
   if (!said || notSaid(said.text)) return null;
   const sha = shaOf(sessionId, now, said.text);
   const { changes, lastInsertRowid } = db
     .prepare('INSERT OR IGNORE INTO user_turns (session_id, ts, text, redacted, project, full_len, sha) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(sessionId, now, said.text, said.redacted ? 1 : 0, projectAsOf(db, sessionId, now), said.fullLen, sha);
   if (Number(changes) === 0) return db.prepare('SELECT id FROM user_turns WHERE sha = ?').get(sha).id;
-  // A turn replayed late is older than what the session has heard since: the newest time stays.
+  // A turn written with an earlier time than the session's newest leaves that newest time as it is.
   db.prepare("UPDATE sessions SET last_turn_at = MAX(COALESCE(last_turn_at, ''), ?), dream_state = 'pending' WHERE id = ?").run(now, sessionId);
   return Number(lastInsertRowid);
 }
 
 /**
  * Stores the assistant's final reply of a turn in the journal, beside the user's turns: redacted like a turn, whole
- * up to 64,000 characters, stamped with the session's project, and with the same kind of digest, so a replay inserts
- * nothing twice. It is what search falls back on and what the memory pass reads for context — never itself a memory:
+ * up to 64,000 characters, stamped with the session's project, and with the same kind of digest, so the same reply
+ * written again inserts nothing. It is what search falls back on and what the memory pass reads for context — never itself a memory:
  * only the user's words are. The session's row must exist (`ensureSession`). Returns the reply id, or null when
  * nothing was said.
  */
-export function recordReply(db, { sessionId, text, now, kept = null }) {
-  const said = kept ? fromKept(kept) : replyText(text);
+export function recordReply(db, { sessionId, text, now }) {
+  const said = journalText(text);
   if (!said) return null;
   const sha = shaOf(sessionId, now, said.text);
   const { changes, lastInsertRowid } = db
@@ -125,30 +112,10 @@ export function recordReply(db, { sessionId, text, now, kept = null }) {
 }
 
 /**
- * A session heard of late: an event that could not be written when it happened, replayed with the time it happened.
- * Unlike `ensureSession` it never reopens a session that has ended since — the event is from before that — and an
- * older start replaces a newer one.
- */
-export function heardSession(db, { id, harness = 'claude', cwd = null, transcriptPath = null, now }) {
-  db.prepare(
-    `INSERT INTO sessions (id, harness, cwd, transcript_path, started_at) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       cwd = COALESCE(cwd, excluded.cwd),
-       transcript_path = COALESCE(transcript_path, excluded.transcript_path),
-       started_at = MIN(started_at, excluded.started_at)`,
-  ).run(id, harness, cwd, transcriptPath, now);
-}
-
-/** A goodbye replayed late: the session ended then, unless it has been heard from since or has ended already. */
-export function endedThen(db, id, at) {
-  db.prepare('UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL AND COALESCE(last_turn_at, started_at) <= ?').run(at, id, at);
-}
-
-/**
  * One conversation as the journal holds it, in the order it was said: the user's turns and the assistant's final
  * replies of a session, each `{ kind: 'turn' | 'reply', id, session_id, ts, text, project, full_len }`. `id` is the
- * row's own in `user_turns` or `replies` (the two count separately). Ordered by time, not by id: a turn replayed
- * from the spool has a late id and its own time; at the same instant the turn comes before the reply.
+ * row's own in `user_turns` or `replies` (the two count separately). Ordered by time, not by id: at the same instant
+ * the turn comes before the reply.
  */
 export function sessionJournal(db, sessionId) {
   return db
@@ -199,25 +166,20 @@ export function turnsAwaitingExtraction(db, sessionId, version) {
 
 /**
  * When the user was last heard: the time of the newest turn in the journal — or of a later prompt that left no turn
- * (`noteHeard`) — or null when there is none. With a
- * `harness` — 'claude' for what came in through `sumo hook`, 'sumo' for sumo's own chat — only that one's sessions:
- * a harness whose hook lines are gone goes quiet while the other keeps talking.
+ * (`noteHeard`) — or null when there is none.
  */
-export function lastHeard(db, harness = null) {
-  const said = db.prepare('SELECT MAX(t.ts) AS at FROM user_turns t JOIN sessions s ON s.id = t.session_id WHERE (? IS NULL OR s.harness = ?)').get(harness, harness).at ?? null;
-  const stamped = db.prepare(`SELECT MAX(value) AS at FROM meta WHERE key LIKE ? ESCAPE '\\'`).get(`${HEARD_AT}${harness ?? '%'}`).at ?? null;
+export function lastHeard(db) {
+  const said = db.prepare('SELECT MAX(ts) AS at FROM user_turns').get().at ?? null;
+  const stamped = db.prepare('SELECT value AS at FROM meta WHERE key = ?').get(HEARD_AT)?.at ?? null;
   return said !== null && stamped !== null ? (said > stamped ? said : stamped) : (said ?? stamped);
 }
 
-/** Where the time of a harness's last prompt that left no turn is kept: `heard_at.claude`, `heard_at.sumo`. */
-const HEARD_AT = 'heard\\_at.';
+/** Where the time of the chat's last prompt that left no turn is kept. */
+const HEARD_AT = 'heard_at.sumo';
 
-/**
- * A prompt that is nothing the journal keeps — a slash command, a brief — is still the harness being heard: its time
- * is kept, so days of `/compact` and `/clear` are not read as hook lines gone missing.
- */
-export function noteHeard(db, harness, now) {
-  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)').run(`heard_at.${harness}`, now);
+/** A prompt that is nothing the journal keeps — a slash command, a brief — is still sumo's chat in use: its time is kept. */
+export function noteHeard(db, now) {
+  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)').run(HEARD_AT, now);
 }
 
 /**
@@ -460,14 +422,12 @@ const inK = (tokens) => `${Math.round(tokens / 1000)}k`;
  * leaner, and not a word of it to the user: the screen shows the size, and a model told at 60k to "tell the user to
  * type /handoff" said so in reply after reply (the owner, Nov 29 2026: "handoff keeps on bugging me in every
  * session"). Only the second reaches the user, as one line at the end of one reply. No figure: a count of its own
- * tokens is what makes a model cut its work short. Another harness has no /handoff: there the line names its own
- * commands, and the hint is one a `/compact` can be given as it stands.
+ * tokens is what makes a model cut its work short.
  */
-export function contextNudge(band, focus, harness = 'sumo') {
+export function contextNudge(band, focus) {
   if (band !== 'act') return 'context: large — every request reads all of it again. Hand heavy reading and searching to sub-agents, and keep decisions and open job ids in a note. This is for you alone: the screen shows the user the size, so do not mention it and do not suggest a fresh session.';
   const hint = `hint: focus on ${focus}; keep decisions and open job ids in a note; drop tool output and file contents.`;
-  const fresh = harness === 'sumo' ? '/handoff carries the work into a fresh session (/new starts bare)' : 'a fresh session (/clear) starts from the memory block, and /compact with the hint below keeps this one going';
-  return `context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that ${fresh}. Say it this once: never in a later reply. ${hint}`;
+  return `context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that /handoff carries the work into a fresh session (/new starts bare). Say it this once: never in a later reply. ${hint}`;
 }
 
 /**

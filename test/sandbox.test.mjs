@@ -139,13 +139,11 @@ test('the guarded files — read later by the shell, a tool or an editor — are
   const places = guardedPlaces([root], { home: join(scratch, 'nohome'), sumo: join(scratch, 'nosumo'), env: { PATH: '' } });
   assert.deepEqual(
     places.filter((place) => place.startsWith(`${join(scratch, 'nosumo')}/`)),
-    [...['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'spool', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json'].map((n) => join(scratch, 'nosumo', n))],
+    [...['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json'].map((n) => join(scratch, 'nosumo', n))],
     "sumo's own by name, whether or not they are there",
   );
   // Every guarded name directly under the project, there or not: a file the shell made would be read later all the same.
   for (const name of ['.envrc', '.vscode', '.npmrc', '.claude', '.mcp.json', 'lefthook.yml']) assert.ok(places.includes(join(root, name)), name);
-  // The spool is replayed into the journal as what the user said: a line the shell could add there would be the user's words.
-  assert.equal(guardedWhy(join(scratch, 'nosumo', 'spool', 'events.jsonl'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
   // A lock naming a live process stops every memory pass; a saved session is picked up again as the conversation itself.
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'scribe.lock'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'logs', 'sessions', 'x.state.json'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");

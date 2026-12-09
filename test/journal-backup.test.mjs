@@ -1,13 +1,13 @@
 // The journal in the copies: a backup and a restore carry the replies, the ledger of passes and each memory's
 // history; and a purge reaches the replies a backup holds, as it does the database's own.
 import assert from 'node:assert/strict';
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { HAS_PTY, sandbox } from './helpers.mjs';
 
-/** A conversation heard through the hooks: what the user said, and what the assistant answered. */
+/** A conversation as the chat's events write it: what the user said, and what the assistant answered. */
 function conversation(s, id, said, answered) {
   s.hook('prompt', { session_id: id, prompt: said });
   s.hook('stop', { session_id: id, last_assistant_message: answered });
@@ -88,7 +88,7 @@ function holding(dir, word, under = '') {
 const DOOR = 'the garage door code is zebra-4417-quokka';
 const FILED = { op: 'add', type: 'fact', scope: 'global', topic: 'home', body: 'The garage door code is zebra-4417-quokka', turn: 1, quote: DOOR, keys: [] };
 
-test('a purge erases every turn and reply that says the memory, in any conversation — from the database, each backup with what its passes proposed, and the spool', () => {
+test('a purge erases every turn and reply that says the memory, in any conversation — from the database, each backup with what its passes proposed; a spool left by an older sumo is named, not searched', () => {
   const s = sandbox();
   conversation(s, 'a', `remember ${DOOR}`, `Noted — ${DOOR}.`);
   conversation(s, 'a', 'and the bins go out on thursday', 'Thursday for the bins, got it.');
@@ -98,15 +98,16 @@ test('a purge erases every turn and reply that says the memory, in any conversat
   s.modelWillSay([FILED]);
   assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m1 /);
   s.sumo(['backup']);
-  // A turn that could not be written, still waiting, and one set aside as unreadable: both say it.
+  // Left from when sumo heard Claude Code: a turn its hook could not write, which nothing reads any more.
   mkdirSync(join(s.home, 'spool'), { recursive: true });
-  const waiting = (text) => JSON.stringify({ v: 1, at: new Date().toISOString(), event: 'prompt', harness: 'claude', session_id: 'c', text });
-  writeFileSync(join(s.home, 'spool', 'events.jsonl'), `${waiting(`once more: ${DOOR}`)}\n${waiting('something else entirely')}\n`);
-  writeFileSync(join(s.home, 'spool', 'events.bad.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), why: 'no time it happened', line: JSON.stringify({ v: 1, event: 'prompt', session_id: 'd', text: `again, ${DOOR}` }) })}\n`);
+  writeFileSync(join(s.home, 'spool', 'events.jsonl'), `${JSON.stringify({ v: 1, at: new Date().toISOString(), event: 'prompt', harness: 'claude', session_id: 'c', text: `once more: ${DOOR}` })}\n`);
 
   const purged = s.sumo(['forget', 'm1', '--purge', '--yes']);
   assert.equal(purged.code, 0, purged.err);
-  assert.match(purged.out, /^purged m1 — erased, not recoverable, with the sentence it came from and 1 more turn that says it and 2 replies of sumo's that said it back, and from 1 backup, and 2 lines of the spool$/m);
+  assert.match(purged.out, /^purged m1 — erased, not recoverable, with the sentence it came from and 1 more turn that says it and 2 replies of sumo's that said it back, and from 1 backup$/m);
+  assert.ok(purged.out.includes(`\nnot searched: the spool left from when sumo heard Claude Code, which nothing reads now — delete it: rm -r ${join(s.home, 'spool')}\n`), 'what a purge cannot vouch for it names');
+  assert.deepEqual(holding(s.home, 'quokka'), ['spool/events.jsonl'], 'and only there are the words left');
+  rmSync(join(s.home, 'spool'), { recursive: true });
   assert.equal(purged.out.split('\n').filter((l) => /^ {2}[tr]\d+ · /.test(l)).length, 4, 'each row that went is listed');
   assert.match(purged.out, /\nother mentions may remain — find them: sumo search "<words>" --turns, erase one: sumo forget --purge t12\n$/);
   assert.deepEqual(holding(s.home, 'quokka'), [], 'no file under the home holds the words');
@@ -118,7 +119,6 @@ test('a purge erases every turn and reply that says the memory, in any conversat
     const copy = inCopy(join(s.home, 'backups', file), (db) => ({ turns: db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n, replies: db.prepare('SELECT COUNT(*) AS n FROM replies').get().n, ops: db.prepare('SELECT ops_json FROM extractions').all().map((r) => r.ops_json) }));
     assert.deepEqual(copy, { turns: 2, replies: 2, ops: [null] }, 'the copy lost the same rows, and what the pass proposed');
   }
-  assert.equal(readFileSync(join(s.home, 'spool', 'events.jsonl'), 'utf8').trim().split('\n').length, 1, 'the other event still waits');
 });
 
 test('a purge of a memory with no turn behind it — saved by sumo add — still erases the turn and the reply that say it whole, and lists them', () => {
@@ -146,7 +146,7 @@ test('a purge takes no conversation that merely holds a short memory\'s few word
   assert.match(s.sumo(['search', 'migration plan backfill']).out, /t2 \[you said\]/);
 });
 
-test('one turn or reply is erased for good by its id — sumo forget --purge t2 — shown first, from the backups and the spool too: how a mention the memory\'s purge left is taken out', () => {
+test('one turn or reply is erased for good by its id — sumo forget --purge t2 — shown first, from the backups too: how a mention the memory\'s purge left is taken out', () => {
   const s = sandbox();
   conversation(s, 'a', `remember ${DOOR}`, 'Noted.');
   conversation(s, 'a', 'zebra-4417-quokka also opens the side gate', 'Good to know: zebra-4417-quokka, side gate too.');
@@ -155,8 +155,6 @@ test('one turn or reply is erased for good by its id — sumo forget --purge t2 
   s.modelWillSay([FILED]);
   assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m1 /);
   s.sumo(['backup']);
-  mkdirSync(join(s.home, 'spool'), { recursive: true });
-  writeFileSync(join(s.home, 'spool', 'events.jsonl'), `${JSON.stringify({ v: 1, at: new Date().toISOString(), event: 'prompt', harness: 'claude', session_id: 'a', text: 'zebra-4417-quokka also opens the side gate' })}\n`);
 
   const first = s.sumo(['forget', 'm1', '--purge', '--yes']);
   assert.match(first.out, /^purged m1 — erased, not recoverable, with the sentence it came from, and from 1 backup\n {2}t1 · /);
@@ -170,7 +168,7 @@ test('one turn or reply is erased for good by its id — sumo forget --purge t2 
   assert.equal(s.sumo(['forget', 't2']).code, 2, 'a turn is never merely forgotten');
   const turn = s.sumo(['forget', '--purge', 't2', '--yes']);
   assert.equal(turn.code, 0, turn.err);
-  assert.match(turn.out, /^purged t2 — erased, not recoverable, and from 1 backup, and 1 line of the spool\n$/);
+  assert.match(turn.out, /^purged t2 — erased, not recoverable, and from 1 backup\n$/);
   const reply = s.sumo(['forget', '--purge', 'r2', '--yes']);
   assert.match(reply.out, /^purged r2 — erased, not recoverable, and from 1 backup\n$/);
   assert.deepEqual(holding(s.home, 'quokka'), []);

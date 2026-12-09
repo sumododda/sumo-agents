@@ -1,5 +1,5 @@
-// What a command loads before it does anything. `sumo hook <event>` runs on every prompt when sumo is wired into a
-// harness, and `--version`, `help`, `search` and `memory status` should answer at once: none of them may load the API's
+// What a command loads before it does anything. A model runs `sumo search` and `sumo add` in the middle of its work,
+// and `--version`, `help` and `memory status` should answer at once: none of them may load the API's
 // SDK, the screen's Ink and React, the chat or the agent loop before it needs them. Read from the static imports, so it
 // is exact and costs nothing to run; a heavy module is reached only through a dynamic import() where it is used.
 import assert from 'node:assert/strict';
@@ -30,10 +30,10 @@ function staticGraph(entry) {
 
 // The Cursor SDK is 2.5 MB of one file: loaded by the Cursor lane and Discover only, through import().
 const HEAVY_PACKAGES = ['@anthropic-ai/sdk', '@cursor/sdk', 'ink', 'react'];
-// The job commands' own module is light (no SDK, no screen): measured, `--version` and `hook prompt` start in ~60 ms with it.
+// The job commands' own module is light (no SDK, no screen): measured, `--version` and `search` start in ~60 ms with it.
 const HEAVY_MODULES = ['src/chat.mjs', 'src/loop.mjs', 'src/ui.mjs', 'src/herdr.mjs', 'src/page.mjs'];
 
-for (const entry of ['bin/sumo.mjs', 'src/cli.mjs', 'src/hooks.mjs']) {
+for (const entry of ['bin/sumo.mjs', 'src/cli.mjs']) {
   test(`${entry} loads none of the heavy modules until a command uses them: the SDK, Ink, React, the chat, the loop, the screen`, () => {
     const { modules, packages } = staticGraph(join(REPO_ROOT, entry));
     assert.deepEqual(packages.filter((p) => HEAVY_PACKAGES.includes(p)), [], `reached statically: ${packages.join(', ')}`);

@@ -227,7 +227,6 @@ test("from the model's shell a rebuild only shows its difference: letting memori
   assert.equal(dry.code, 0, dry.err);
   assert.match(dry.out, /^derived, no longer supported: 4$/m);
   assert.equal(s.sumo(['memory', 'check'], { extraEnv: { SUMO_TOOL: '1' } }).err, '');
-  assert.match(s.sumo(['help', 'hooks'], { extraEnv: { SUMO_TOOL: '1' } }).out, /hook session-start/);
   assert.equal(rows(s, `SELECT id FROM memories WHERE state = 'active'`).length, 4);
 });
 

@@ -968,11 +968,12 @@ test('the same secret paths are known by name, for the file tool and for a chang
   }
 });
 
-test('the hook refuses before anything else runs — for a shell command and for the file tool alike', () => {
+test('the gate before a tool refuses before anything else runs — for a shell command no yes makes right and for the file tool alike', () => {
   const s = sandbox();
-  const held = decision(s.hook('pre-tool', { ...SESSION, tool_name: 'Bash', tool_input: { command: 'git reset --hard' } }));
+  const held = decision(s.hook('pre-tool', { ...SESSION, tool_name: 'Bash', tool_input: { command: 'cat .env' } }));
   assert.ok(held.deny);
-  assert.match(held.deny, /^Refused: `git reset --hard` throws away/);
+  assert.match(held.deny, /^Refused: .*secret file/);
+  assert.equal(s.hook('pre-tool', { ...SESSION, tool_name: 'Bash', tool_input: { command: 'git reset --hard' } }).out, '', "what is the user's to decide is let through to the shell tool, which asks them");
 
   const read = decision(s.hook('pre-tool', { ...SESSION, tool_name: 'Read', tool_input: { file_path: '/work/proj/.env' } }));
   assert.ok(read.deny);

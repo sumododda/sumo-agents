@@ -181,8 +181,8 @@ export const turnOf = (raw) => (isPlain(raw) ? Number(/^t?(\d+)$/i.exec(String(r
 // A week past the day 0.9.0 was made, since a home on 0.8.2 keeps recording picks until it is upgraded.
 const PICKS_KEPT_UNTIL = '2026-12-08T00:00:00.000Z';
 /**
- * Whether a turn is such a pick: one line with an arrow in it, from sumo's own chat (harness `sumo` — another
- * harness's turns come through its hooks, typed), recorded before the chat stopped keeping them. Both sides of the
+ * Whether a turn is such a pick: one line with an arrow in it, from sumo's own chat (harness `sumo` — a turn that
+ * Claude Code's hooks once wrote was typed), recorded before the chat stopped keeping them. Both sides of the
  * arrow are the model's words: nothing is cited from it, and it is never the user's latest message. No migration —
  * the journal keeps what it kept; it is only not taken for theirs.
  */

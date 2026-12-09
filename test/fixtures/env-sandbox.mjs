@@ -8,8 +8,8 @@ import { join } from 'node:path';
 // FORCE_COLOR as the user's, so every line a test reads would be coloured at a terminal and plain in CI: it is taken
 // away here, before any test runs. A test about colour sets it itself.
 delete process.env.FORCE_COLOR;
-// Run from inside Claude Code, the suite carries its CLAUDECODE=1, and a memory command would say on stderr that the
-// harness is not being heard: a test about that line sets the variable itself.
+// Run from inside Claude Code, the suite carries its CLAUDECODE=1, and a command of sumo's would be taken for another
+// harness's model's — its saves held, its forgets refused: a test about that shell sets the variable itself.
 delete process.env.CLAUDECODE;
 // Run inside Herdr, the suite carries the pane's HERDR_ENV and ids, and every job delegated in it would open a real tab
 // in the user's workspace, watching a home that is gone a moment later: hundreds were. A test about Herdr hands the

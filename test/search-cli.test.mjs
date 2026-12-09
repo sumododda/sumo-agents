@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { sandbox } from './helpers.mjs';
 
 const DAY = '2026-11-10';
-/** Journal rows written straight in, as the hooks would have: `[who, words, project]`, a minute apart. */
+/** Journal rows written straight in, as the chat would have: `[who, words, project]`, a minute apart. */
 function talk(s, sessionId, lines) {
   s.sumo(['config']); // first touch creates the database
   s.sql((db) => {

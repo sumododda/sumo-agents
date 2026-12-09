@@ -132,7 +132,7 @@ test('doctor says a recent crash, and --report bundles what is needed to read a 
   const s = sandbox();
   s.sumo(['config']);
   sumoAfter(s.home, `setTimeout(() => { throw new Error('report me'); }, 30);`, ['help']);
-  // A log that is still quoted, its last 50 lines: the memory pass's and the hooks' are counted instead (they hold what was said).
+  // A log that is still quoted, its last 50 lines: the memory pass's and the session events' are counted instead (they hold what was said).
   writeFileSync(join(s.home, 'logs', 'llama-server.log'), `${Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n')}\ntoken=${PLANTED_KEY}\n`, { mode: 0o600 });
   writeFileSync(join(s.home, 'mcp.json'), JSON.stringify({ mcpServers: { slack: { url: 'https://mcp.slack.com/mcp', headers: { Authorization: `Bearer ${PLANTED_SLACK}` } } } }), { mode: 0o600 });
 

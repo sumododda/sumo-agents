@@ -4,6 +4,27 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+- **Sumo hears its own chat, and nothing else: the hooks for Claude Code are removed.** `sumo hook <event>` and
+  `sumo help hooks` are gone, with the spool that kept what a hook could not write, the "last heard from Claude
+  Code" row and failure in `sumo memory status`, `check` and `sumo doctor`, the warning in the memory block, and the
+  line a memory command printed inside a Claude Code that was not heard. The journal takes your turns from sumo's
+  chat alone. What Claude Code's hooks wrote before stays in the journal and in search, as it is.
+  **If you added the hook lines to Claude Code's settings, take them out**: the four `sumo hook …` commands under
+  `"hooks"` in `~/.claude/settings.json`, or in a project's `.claude/settings.json`. Left in, they break nothing:
+  `sumo hook` now exits 0, prints nothing on stdout, reads and keeps nothing, and says on stderr that it was
+  removed — an error there would have blocked every prompt you typed in Claude Code. A `spool` folder left in
+  `~/.sumo-agents` is read by nothing now: `sumo doctor` names it with the command that deletes it, a purge says it
+  was not searched, and `sumo uninstall` still takes it away.
+- **From another tool's shell, nothing is yours until you say so yourself.** A `sumo` command run by Claude Code's
+  model is still the model's, not yours. But sumo no longer hears what you type there, so nothing typed there can
+  vouch for it: every `sumo add` and `sumo learn` from that shell is held, `sumo confirm` is refused, and forgetting,
+  replacing or re-gating a memory of yours is refused and written down as a request. You answer in sumo's chat —
+  its next session asks, and its panel takes your key — or at your own terminal with `sumo confirm`, `sumo reject`
+  or `sumo forget`; each refusal says which command. Before, your whole latest message in Claude Code could make a
+  save yours at once, and a typed "yes" could confirm a guess or let a retirement through. A request to change a
+  workflow's gate is settled when you run that `sumo gate` yourself. In sumo's chat nothing changes.
+- `sumo prime` stays: it prints the memory block for a script or another tool, which gets none by itself now.
+
 ## 0.9.0 — 2026-11-30
 
 - **A refusal becomes a question you can answer.** Three things the model was told to have you do by hand are now

@@ -1,6 +1,6 @@
 /**
  * The SDK, loaded the first time a request is to be made, not when this module is: it is a third of every command's
- * start, and most commands — a hook on every prompt, a search, the memory status — never call the API. The same ES
+ * start, and most commands — a search, a save, the memory status — never call the API. The same ES
  * module the rest of the process imports, so its error classes are the ones `instanceof` is checked against.
  */
 let sdk = null;

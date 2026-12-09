@@ -23,7 +23,7 @@ test('setup creates a private home, a private database and a launcher that runs'
   assert.equal(mode(join(s.home, 'memory.db')), 0o600);
   assert.equal(readlinkSync(join(binDir, 'sumo')), join(s.home, 'bin', 'sumo'));
 
-  // The launcher must work with nothing helpful on PATH — that is how a hook calls it.
+  // The launcher must work with nothing helpful on PATH — that is how a script or a sub-agent calls it.
   const viaLauncher = spawnSync(join(binDir, 'sumo'), ['help'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
   assert.equal(viaLauncher.status, 0, viaLauncher.stderr);
   assert.match(viaLauncher.stdout, /^sumo — /);
