@@ -187,7 +187,7 @@ What each release changed for you. The commit of each version has the full detai
   models that are on, and each the cheapest that is on until you pick one — no model's name is written in code.
   **Routing › Sorted by** (`route.model`) sorts a job or a turn on auto: its kind, its size, whether it is risky; the
   check for a job going round in circles asks it too. **Memory › Filed by** (`memory.model`) files what you say, and now
-  also tidies memory and judges look-alikes, which only the local model did before. One of Cursor's models is shown
+  also tidies memory, which only the local model did before. One of Cursor's models is shown
   there and cannot be picked: it holds an answer to no schema. These calls cost money, a fraction of a cent each, and
   `sumo cost` shows them under their own names: `router`, `circling check`, `memory pass`. A pick you made that is
   switched off since, and the `local` an earlier Sumo stored, read as cheapest. Only a model known to hold an answer to

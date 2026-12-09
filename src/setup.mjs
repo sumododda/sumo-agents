@@ -53,7 +53,7 @@ const RETIRED = {
   'chat.motion': 'chat.motion is now chat.screen — Chat › Screen, still, on the settings page (sumo config)',
   'chat.plain': 'chat.plain is now chat.screen — Chat › Screen, plain, on the settings page (sumo config)',
   ...Object.fromEntries(['model.url', 'model.source', 'model.repo', 'model.file'].map((key) => [key, `${key} is no longer a setting: Sumo has no local model now — Routing › Sorted by and Memory › Filed by, on the settings page (sumo config), pick the models that do its work`])),
-  'prime.budget': 'prime.budget is no longer a setting: the memory block every session starts with holds 800 tokens; the rest is found by search',
+  'prime.budget': 'prime.budget is no longer a setting: the memory block every session starts with holds every rule and 600 tokens of the rest; what is left is found by search',
   'scratch.days': 'scratch.days is no longer a setting: a scratch folder nothing is written in for 14 days is deleted',
   'jobs.escalate': 'jobs.escalate is no longer a setting: a worker\'s first attempt that fails is always retried once, one step up',
   'guides.auto': 'guides.auto is no longer a setting: a guide always rides in with a message that asks for its kind of work (--guide none on a job for none)',
