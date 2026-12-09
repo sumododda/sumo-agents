@@ -3,6 +3,7 @@ import { askLines, noLongerAsked, ruleLines, rulesMark } from './card.mjs';
 import { getMeta } from './db.mjs';
 import { paths } from './paths.mjs';
 import { isScratch, listProjects, SCRATCH_DAYS } from './projects.mjs';
+import { adoptDue } from './dream.mjs';
 import { filingState, memoryModel } from './ledger.mjs';
 import { ago, clip, estimateTokens } from './text.mjs';
 
@@ -126,6 +127,8 @@ function toConfirm(db, { project = null, session = null, now }) {
 
 function warnings(db) {
   const out = [];
+  // A home that waits to be adopted: the chat tells the user as it opens, so the model is told what is so, not to say it.
+  if (adoptDue(db)) out.push('Memory from an earlier sumo waits to be adopted (the user has been told): sumo memory adopt is theirs to run. Until then more rules may be in force than are loaded here, and facts are unsorted.');
   // AGENTS.md says a background writer files what the user says; with it off, nothing does unless the model is told.
   if (memoryModel(db) === 'off') {
     out.push('The memory pass is off (memory.model): save what the user plainly states to last, as it is said, with sumo add rule|fact.');

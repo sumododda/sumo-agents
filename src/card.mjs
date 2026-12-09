@@ -1,5 +1,6 @@
 import { aliasesOf, getProject, isScratch, ordinary, scratchRules } from './projects.mjs';
-import { capOf, markHits, retiresAsked, search, UsageError, waitsToReplace } from './memory.mjs';
+import { adoptDue } from './dream.mjs';
+import { capOf, markHits, retiresAsked, RULES_MAX, search, UsageError, waitsToReplace } from './memory.mjs';
 import { ago, clip, estimateTokens } from './text.mjs';
 
 const CARD_BUDGET_TOKENS = 200;
@@ -70,15 +71,25 @@ export function noLongerAsked(db, { scopes, now }) {
 }
 
 /**
- * A scope's rules as a session is handed them: every one in force, whole, pinned first. A rule is never cut and never
- * left out for room — half a rule can say its opposite, and a scope holds RULES_MAX at most. Loaded for the first
- * time, a rule is counted once as shown: a derived rule no session ever loaded is the first put away when its scope
- * is full.
+ * A scope's rules as a session or a job is handed them: every one in force, whole, pinned first. A rule is never cut
+ * and never left out for room — half a rule can say its opposite, and a scope holds RULES_MAX at most. Loaded for the
+ * first time, a rule is counted once as shown: a derived rule no session ever loaded is the first put away when its
+ * scope is full.
+ *
+ * That cap does not hold on a home that waits to be adopted: forty-five old preferences are forty-five rules until
+ * the user has sorted them. There the cap is held here instead — the pinned, then those said or loaded last, RULES_MAX
+ * of them, each whole — and the rest are counted in one line that names what sorts them. Never a rule clipped.
  */
 export function ruleLines(db, scope, now) {
-  const rows = db.prepare(`SELECT * FROM memories WHERE scope = ? AND state = 'active' AND type = 'rule' ORDER BY pinned DESC, id`).all(scope);
+  const waits = adoptDue(db);
+  const all = db.prepare(`SELECT * FROM memories WHERE scope = ? AND state = 'active' AND type = 'rule' ORDER BY pinned DESC, ${waits ? 'COALESCE(last_hit_at, created_at) DESC, id DESC' : 'id'}`).all(scope);
+  const rows = waits ? all.slice(0, RULES_MAX) : all;
   if (rows.length > 0) db.prepare(`UPDATE memories SET hits = 1, last_hit_at = ? WHERE hits = 0 AND id IN (${rows.map(() => '?').join(', ')})`).run(now, ...rows.map((m) => m.id));
-  return rows.map((m) => `- m${m.id} ${m.body.replace(/\s+/g, ' ').trim()}`);
+  const rest = all.length - rows.length;
+  return [
+    ...rows.map((m) => `- m${m.id} ${m.body.replace(/\s+/g, ' ').trim()}`),
+    ...(rest > 0 ? [`(${rest} more rule${rest === 1 ? ' is' : 's are'} in force here and not loaded: ${all.length} are held, over the ${RULES_MAX} a scope holds, until sumo memory adopt has sorted them)`] : []),
+  ];
 }
 
 /** What a job's brief may spend on the project's facts, in tokens, and how many words of its task a fact must share. */

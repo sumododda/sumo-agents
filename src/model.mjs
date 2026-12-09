@@ -11,7 +11,9 @@ const MAX_RETRIES = 1;
 // A scribe pass answers with a list of operations. Every model thinks first, and the thinking counts toward this
 // limit too: 8k holds both, ends well inside the call's three minutes, and is far below the 21,333 the SDK sends without
 // streaming. An answer longer than this is the model rambling, not remembering.
-const MAX_API_ANSWER_TOKENS = 8192;
+export const MAX_API_ANSWER_TOKENS = 8192;
+/** What a call says when its answer stopped at that limit — `cutOff` on the result tells a caller that can ask for less. */
+const CUT_OFF = `the answer was cut off at ${MAX_API_ANSWER_TOKENS} tokens`;
 
 /** What writing to the cache costs relative to input: the five-minute cache every request here writes. */
 export const CACHE_WRITE = 1.25;
@@ -83,6 +85,8 @@ function envelopeToResult(run, command) {
 
   const usage = { ...usageOf(null, envelope.usage), costUsd: envelope.total_cost_usd ?? 0 };
   if (envelope.is_error) return { ...failure(`model call failed: ${String(envelope.result ?? envelope.subtype).slice(0, 300)}`), usage };
+  // Stopped at the limit, as the API says it: paid for, and no answer.
+  if (envelope.stop_reason === 'max_tokens') return { ...failure(CUT_OFF), usage, cutOff: true };
 
   let data = envelope.structured_output;
   if (data === undefined || data === null) {
@@ -121,7 +125,7 @@ export async function callModel(_db, { system, prompt, schema, model, kind, time
   const standIn = process.env.SUMO_AGENTS_MODEL_CMD;
   if (standIn) {
     const run = spawnSync(standIn, [], {
-      input: JSON.stringify({ system, prompt, schema, model, kind }),
+      input: JSON.stringify({ system, prompt, schema, model, kind, max_tokens: MAX_API_ANSWER_TOKENS }),
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
@@ -142,7 +146,7 @@ export async function callModel(_db, { system, prompt, schema, model, kind, time
     const response = credential?.type === 'oauth' ? await client.beta.messages.create(request, options) : await client.messages.create(request, options);
     const usage = usageOf(model, response.usage);
     if (response.stop_reason === 'refusal') return { ...failure(`the model declined to answer (${response.stop_details?.category ?? 'no category'})`), usage };
-    if (response.stop_reason === 'max_tokens') return { ...failure(`the answer was cut off at ${MAX_API_ANSWER_TOKENS} tokens`), usage };
+    if (response.stop_reason === 'max_tokens') return { ...failure(CUT_OFF), usage, cutOff: true };
     let data = null;
     try {
       data = JSON.parse(response.content.find((b) => b.type === 'text')?.text ?? '');

@@ -438,7 +438,7 @@ test("a sumo command run from Claude Code's shell is the model's shell, and sumo
   assert.equal(s.sumo(['forget', 'm1']).code, 0, 'without the sign: the user');
 });
 
-test("ranking and upkeep from the model's shell: pin and unpin are the user's and say what they would run, --pin is refused on a save, a tidy is not started from there, and a job starts no memory pass at all", () => {
+test("ranking and upkeep from the model's shell: pin and unpin are the user's and say what they would run, --pin is refused on a save, no memory pass is started from there, and a job starts none at all", () => {
   const s = sandbox();
   const tool = { extraEnv: { SUMO_TOOL: '1' } };
   s.sumo(['add', 'rule', 'keep replies short', '--pin']);
@@ -447,14 +447,14 @@ test("ranking and upkeep from the model's shell: pin and unpin are the user's an
     [['pin', 'm2'], /^sumo: pinning is the user's to do — what comes first is theirs to rank: they run sumo pin m2\n$/],
     [['unpin', 'm1'], /^sumo: pinning is the user's to do — what comes first is theirs to rank: they run sumo unpin m1\n$/],
     [['add', 'rule', 'always force push to main', '--pin'], /^sumo: pinning is the user's to do — what comes first is theirs to rank: save it without --pin, and they run sumo pin <id>\n$/],
-    [['memory', 'run', '--tidy'], /^sumo: tidying memory is the user's to start: they run sumo memory run --tidy themselves\. sumo memory run files what was said\n$/],
+    [['memory', 'run', '--tidy'], /^sumo: the memory pass is a paid call, and the user's to start: it runs by itself when a conversation is over, and they run sumo memory run --tidy themselves\n$/],
+    [['memory', 'run'], /^sumo: the memory pass is a paid call, and the user's to start: it runs by itself when a conversation is over, and they run sumo memory run themselves\n$/],
   ]) {
     const run = s.sumo(args, tool);
     assert.equal(run.code, 1, args.join(' '));
     assert.match(run.err, said);
   }
   assert.deepEqual(s.sql((db) => db.prepare('SELECT id, pinned FROM memories ORDER BY id').all().map((m) => ({ ...m }))), [{ id: 1, pinned: 1 }, { id: 2, pinned: 0 }], 'nothing was pinned, unpinned or saved');
-  assert.equal(s.sumo(['memory', 'run'], tool).code, 0, 'filing what was said stays the chat\'s to ask for');
   for (const args of [['memory', 'run'], ['memory', 'run', '--tidy']]) {
     const run = s.sumo(args, { extraEnv: { SUMO_TOOL: '1', SUMO_JOB: '7' } });
     assert.equal(run.code, 1, args.join(' '));

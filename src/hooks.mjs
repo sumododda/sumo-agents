@@ -120,6 +120,11 @@ function unchecked(db, e) {
 
 /** The memory pass as a session starts it by itself: finished conversations only, and nothing filed while filing is paused. */
 const PASS = ['memory', 'run', '--auto'];
+/**
+ * The environment that pass is started in. The session is the user's, whatever its shell inherited: started with no
+ * terminal and Claude Code's mark passed on, the pass would take itself for a model's shell — which may not start one.
+ */
+const ownEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'CLAUDECODE'));
 
 /** The way a session starts with its context wiped: the chat's /new. */
 const CARDS_GONE = 'new';
@@ -131,7 +136,7 @@ const HANDLERS = {
     if (e.source === CARDS_GONE) clearInjections(db, e.sessionId);
 
     // One memory pass: it reads the conversations that have finished since the last one, and tidies when a week has gone by.
-    if (shouldRun(db, { now }) || tidyDue(db, now)) spawnDetached(PASS);
+    if (shouldRun(db, { now }) || tidyDue(db, now)) spawnDetached(PASS, ownEnv());
 
     const last = getMeta(db, 'last_backup');
     if (!last || Date.parse(now) - Date.parse(last) > BACKUP_EVERY_MS) {
@@ -245,7 +250,7 @@ const HANDLERS = {
     ensureSession(db, { id: e.sessionId, cwd: e.cwd, transcriptPath: e.transcriptPath, now });
     endSession(db, e.sessionId, now);
     // The conversation is over: it is read for memory now, once.
-    if (shouldRun(db, { now })) spawnDetached(PASS);
+    if (shouldRun(db, { now })) spawnDetached(PASS, ownEnv());
     return '';
   },
 };

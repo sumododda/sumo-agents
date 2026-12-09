@@ -40,7 +40,4 @@ if (router && !existsSync(process.env.STUB_ROUTER_ANSWER)) {
 // beside the usual one (`model-answer.json.<kind>`), and every request is kept in order (`model-saw.json.all`).
 if (process.env.STUB_CAPTURE) appendFileSync(`${process.env.STUB_CAPTURE}.all`, `${request.replace(/\n/g, ' ')}\n`);
 const own = !router && asked.kind && process.env.STUB_ANSWER ? `${process.env.STUB_ANSWER}.${asked.kind}` : null;
-// And one that asks several times under one kind an answer for each call, when one is recorded for it
-// (`model-answer.json.<kind>.<n>`, n counting that kind's calls from 1) — counted in the kept requests.
-const nth = own && process.env.STUB_CAPTURE ? `${own}.${readFileSync(`${process.env.STUB_CAPTURE}.all`, 'utf8').split('\n').filter((l) => l && JSON.parse(l).kind === asked.kind).length}` : null;
-process.stdout.write(readFileSync(router ? process.env.STUB_ROUTER_ANSWER : nth && existsSync(nth) ? nth : own && existsSync(own) ? own : process.env.STUB_ANSWER, 'utf8'));
+process.stdout.write(readFileSync(router ? process.env.STUB_ROUTER_ANSWER : own && existsSync(own) ? own : process.env.STUB_ANSWER, 'utf8'));

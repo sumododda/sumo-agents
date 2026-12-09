@@ -38,6 +38,10 @@ const NO_USAGE = { inputTokens: 0, outputTokens: 0, costUsd: 0, cacheReadTokens:
 const ADOPT = 'memory.adopt';
 export const adoptDue = (db) => getMeta(db, ADOPT) === 'due';
 export const noteAdopted = (db, now) => setMeta(db, ADOPT, now);
+/** Whether this home was ever marked as waiting: one that never was has nothing from before. */
+export const adoptKnown = (db) => getMeta(db, ADOPT) !== null;
+/** What a chat says once as it opens on a home that waits — to the user, by code, so the model need not be told to say it. */
+export const ADOPT_NOTE = 'memory from an earlier sumo waits to be adopted: sumo memory adopt shows a plan — nothing is archived, pruned or sorted until you take it';
 
 const KEYS_SCHEMA = {
   type: 'object',

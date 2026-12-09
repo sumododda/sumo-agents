@@ -8,18 +8,33 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { withHome } from './fixtures/env-sandbox.mjs';
 import { database19, oldMemory } from './fixtures/schema19.mjs';
+import { REPO_ROOT } from '../src/paths.mjs';
 import { HAS_PTY, sandbox } from './helpers.mjs';
 
 const DAY = 86_400_000;
 const ago = (days) => new Date(Date.now() - days * DAY).toISOString();
 
-/** What the stand-in answers the nth call of an adoption. */
-const willPropose = (s, n, memories) =>
-  writeFileSync(join(s.root, `model-answer.json.adopt.${n}`), JSON.stringify({ is_error: false, structured_output: { memories }, usage: { input_tokens: 2000, output_tokens: 900 }, total_cost_usd: 0.01 }));
+/** The stand-in an adoption asks: it takes a request as the API would, and answers each memory it is shown from a table. */
+const FAKE = join(REPO_ROOT, 'test', 'fixtures', 'adopt-model.mjs');
+const answers = (s) => join(s.root, 'adopt-answers.json');
+const proposed = (s) => (existsSync(answers(s)) ? JSON.parse(readFileSync(answers(s), 'utf8')) : { byId: {}, extra: [] });
+/**
+ * What the stand-in answers for these memories, whichever call shows them: an entry each, by id. One for a memory
+ * that is not there rides with the first; `omit` are memories it leaves out of its answer.
+ */
+function willPropose(s, memories, { omit = [], known = () => true } = {}) {
+  const table = proposed(s);
+  for (const m of memories) {
+    if (known(m.id)) table.byId[m.id] = m;
+    else table.extra.push(m);
+  }
+  for (const id of omit) table.byId[id] = null;
+  writeFileSync(answers(s), JSON.stringify(table));
+}
 const keep = (id, action, topic, sentence) => ({ id, action, sentence, topic, into: null, reason: '' });
 const merge = (id, into) => ({ id, action: 'merge', sentence: '', topic: '', into, reason: 'says the same' });
 const drop = (id, reason) => ({ id, action: 'drop', sentence: '', topic: '', into: null, reason });
-const asked = (s) => (existsSync(join(s.root, 'model-saw.json.all')) ? readFileSync(join(s.root, 'model-saw.json.all'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.kind === 'adopt') : []);
+const asked = (s) => (existsSync(join(s.root, 'adopt-asked.jsonl')) ? readFileSync(join(s.root, 'adopt-asked.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
 const planOf = (out) => /^to take it: sumo memory adopt --apply (.+)$/m.exec(out)?.[1];
 const state = (s) => s.sql((db) => db.prepare('SELECT id, type, state, body, topic, superseded_by FROM memories ORDER BY id').all().map((m) => ({ ...m })));
 
@@ -28,7 +43,9 @@ const state = (s) => s.sql((db) => db.prepare('SELECT id, type, state, body, top
  * said twice, a request filed as a fact, a project past its cap, and months of journal. `ids` names them.
  */
 function oldHome() {
-  const s = sandbox();
+  const made = sandbox();
+  // Every `sumo` of this home asks the stand-in, which bills at what the catalog lists the cheapest model for.
+  const s = { ...made, sumo: (args, opts = {}) => made.sumo(args, { ...opts, extraEnv: { SUMO_AGENTS_MODEL_CMD: FAKE, FAKE_ANSWERS: answers(made), FAKE_LOG: join(made.root, 'adopt-asked.jsonl'), FAKE_PRICE_IN: '0.1', FAKE_PRICE_OUT: '0.5', ...opts.extraEnv } }) };
   const db = database19(join(s.home, 'memory.db'));
   db.prepare(`INSERT INTO projects (slug, name, path, created_at) VALUES ('slate', 'slate', '/tmp/projects/slate', ?)`).run(ago(120));
   const ids = {
@@ -55,7 +72,7 @@ function oldHome() {
   db.prepare(`INSERT INTO replies (session_id, ts, text) VALUES ('s1', ?, 'an old reply'), ('s1', ?, 'a reply from this week')`).run(ago(89), ago(2));
   db.close();
   // The scopes come in the order they are read: everything first, then the project, forty at a time.
-  willPropose(s, 1, [
+  willPropose(s, [
     keep(ids.own, 'rule', 'ai-attribution', 'Never credit an AI in commits or pull requests.'),
     keep(ids.pnpm, 'rule', 'package-manager', 'Use pnpm for everything, never npm.'),
     merge(ids.pnpmAgain, ids.pnpm),
@@ -65,8 +82,7 @@ function oldHome() {
     drop(ids.laptop, 'not durable'),
   ]);
   const same = (id, i) => keep(id, 'fact', `slate-cache-${i}`, `slate trap number ${i}: the cache must be cleared by hand`);
-  willPropose(s, 2, ids.traps.slice(0, 40).map((id, i) => same(id, i)));
-  willPropose(s, 3, [...ids.traps.slice(40).map((id, i) => same(id, 40 + i)), keep(ids.slateOwn, 'rule', 'ship-day', 'slate ships on tuesdays')]);
+  willPropose(s, [...ids.traps.map((id, i) => same(id, i)), keep(ids.slateOwn, 'rule', 'ship-day', 'slate ships on tuesdays')]);
   return { s, ids };
 }
 
@@ -77,14 +93,14 @@ test('the dry run changes nothing: it says what it will spend before it asks, wr
 
   const run = s.sumo(['memory', 'adopt']);
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /^asking \w[\w.-]* to read 60 memories in 3 calls — (?:under \$0\.01|about \$\d+\.\d\d); nothing is changed by this\n/, 'the estimate comes first, before any call');
+  assert.match(run.out, /^asking \w[\w.-]* to read 60 memories in 4 calls — likely about \$\d+\.\d\d, at most \$\d+\.\d\d \(up to 8 calls, should answers have to be asked again\); nothing is changed by this\n/, 'what it may cost comes first, before any call');
   assert.deepEqual(state(s), before, 'memory is as it was');
   assert.equal(s.sql((db) => db.prepare(`SELECT value FROM meta WHERE key = 'memory.adopt'`).get().value), 'due');
   assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n), 7, 'and so is the journal');
 
   // Three calls, a scope at a time, each memory shown as what it is.
   const calls = asked(s);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4, 'everything in one call, the project in three: fifty-three memories do not fit one answer');
   assert.match(calls[0].prompt, /^Memories of the user, holding everywhere — propose one entry for each:\n/);
   assert.match(calls[0].prompt, new RegExp(`^\\[m${ids.own}\\] \\(theirs · rule · said 2026-09-01 · never used\\) Never add AI attribution`, 'm'));
   assert.match(calls[0].prompt, new RegExp(`^\\[m${ids.pnpm}\\] \\(derived · rule · said 2026-09-01 · used 4×\\) ok so going forward`, 'm'));
@@ -266,17 +282,13 @@ test('an answer that is wrong is refused whole, asked again with what was wrong,
     keep(9999, 'fact', 'nothing', 'Not a memory shown.'),
     keep(ids.laptop, 'fact', 'Laptop!', 'The laptop is an M4 Air.'),
   ];
-  writeFileSync(join(s.root, 'model-answer.json.adopt.1'), JSON.stringify({ is_error: false, structured_output: { memories: bad }, usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 0 }));
-  // The second try of the first batch is the second call: wrong again. The project's two batches follow.
-  writeFileSync(join(s.root, 'model-answer.json.adopt.2'), readFileSync(join(s.root, 'model-answer.json.adopt.1')));
-  const same = (id, i) => keep(id, 'fact', `slate-cache-${i}`, `slate trap number ${i}: the cache must be cleared by hand`);
-  willPropose(s, 3, ids.traps.slice(0, 40).map((id, i) => same(id, i)));
-  willPropose(s, 4, [...ids.traps.slice(40).map((id, i) => same(id, 40 + i)), keep(ids.slateOwn, 'rule', 'ship-day', 'slate ships on tuesdays')]);
+  // Asked again with what was wrong, the stand-in answers the same: wrong twice. The project's calls follow.
+  willPropose(s, bad, { omit: [ids.trap], known: (id) => id !== 9999 });
 
   const run = s.sumo(['memory', 'adopt']);
   assert.equal(run.code, 0, run.err);
   const calls = asked(s);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5, 'two for everything, three for the project');
   for (const problem of [`m9999 is not one of the memories shown`, `m${ids.trap} has no entry`, 'the sentence runs over a line break', `m${ids.pnpmAgain} merges into m${ids.request}, which is itself dropped`, `m${ids.docs} and m${ids.pnpm} share the topic package-manager`, `m${ids.request} is dropped without a reason`, '"Laptop!" is no topic']) {
     assert.ok(calls[1].prompt.includes(problem), `told what to mend: ${problem}`);
   }
@@ -287,7 +299,7 @@ test('an answer that is wrong is refused whole, asked again with what was wrong,
   assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM model_runs WHERE kind = 'scribe' AND note LIKE 'adopt:%' AND ok = 0`).get().n), 2, 'each refused answer is a failed call in the ledger');
 });
 
-test('adopting is the user\'s: refused from the model\'s shell; and with the memory pass off no model is asked — the plan keeps every memory, and only the caps and the journal apply', () => {
+test('adopting is the user\'s: refused from the model\'s shell; and with the memory pass off no model is asked — the plan keeps every memory, and only the journal is pruned', () => {
   const { s, ids } = oldHome();
   for (const extraEnv of [{ SUMO_TOOL: '1' }, { CLAUDECODE: '1' }]) {
     const refused = s.sumo(['memory', 'adopt'], { extraEnv });
@@ -300,10 +312,11 @@ test('adopting is the user\'s: refused from the model\'s shell; and with the mem
   s.sql((db) => db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config.memory.model', 'off')`).run());
   const run = s.sumo(['memory', 'adopt']);
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /^the memory pass is off \(memory\.model\): no model is asked, and the plan keeps every memory as it is — only the caps and the journal's 30 days apply\n/);
+  assert.match(run.out, /^the memory pass is off \(memory\.model\): no model is asked, and the plan keeps every memory as it is — only the journal's 30 days apply; a scope over its cap stays so, since nothing is put away unjudged\n/);
   assert.equal(asked(s).length, 0);
-  assert.match(run.out, /^ {2}keep 57: 3 rules, 54 facts \(0 reworded into one clean sentence, 0 moved between rule and fact\)$/m);
-  assert.match(run.out, /^ {2}merge 0 · drop 0 · archived by the caps 3$/m);
+  assert.match(run.out, /^ {2}keep 60: 3 rules, 57 facts \(0 reworded into one clean sentence, 0 moved between rule and fact\)$/m);
+  assert.match(run.out, /^ {2}merge 0 · drop 0 · archived by the caps 0$/m);
+  assert.match(run.out, /^ {2}over a cap: slate keeps 53 facts, over the 50 a scope holds: 52 of them were given no proposal, and nothing is put away unjudged/m);
   assert.doesNotMatch(run.out, /^spent:/m);
   assert.equal(s.sumo(['memory', 'adopt', '--apply', planOf(run.out), '--yes']).code, 0);
   assert.equal(s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = ?').get(ids.request).state), 'active');
@@ -312,8 +325,7 @@ test('adopting is the user\'s: refused from the model\'s shell; and with the mem
 test('a change of kind or topic on what is the user\'s own is a change: suggested, refused outside "Yours, changed", and said in the question — never slipped in among what was kept as typed', () => {
   const { s, ids } = oldHome();
   // The model would make the user's own rule a fact, and name its topic.
-  const first = JSON.parse(readFileSync(join(s.root, 'model-answer.json.adopt.1'), 'utf8')).structured_output.memories;
-  willPropose(s, 1, first.map((e) => (e.id === ids.own ? keep(ids.own, 'fact', 'ai-attribution', 'Never add AI attribution to commits or pull requests') : e)));
+  willPropose(s, [keep(ids.own, 'fact', 'ai-attribution', 'Never add AI attribution to commits or pull requests')]);
   const file = planOf(s.sumo(['memory', 'adopt']).out);
   const plan = readFileSync(file, 'utf8');
   assert.match(plan, new RegExp(`^keep m${ids.own} rule - \\| Never add AI attribution to commits or pull requests$`, 'm'), 'kept as it is: its kind, its topic, its words');
@@ -407,9 +419,10 @@ test('a merged memory is put away, not replaced: found with --archived and broug
 test('one topic to a scope and kind across the whole plan: a topic the model gives twice in two calls is left empty on the second, and a plan written by hand with one twice is refused', () => {
   const { s, ids } = oldHome();
   const same = (id, i) => keep(id, 'fact', i === 0 || i === 45 ? 'slate-cache' : `slate-cache-${i}`, `slate trap number ${i}: the cache must be cleared by hand`);
-  willPropose(s, 2, ids.traps.slice(0, 40).map((id, i) => same(id, i)));
-  willPropose(s, 3, [...ids.traps.slice(40).map((id, i) => same(id, 40 + i)), keep(ids.slateOwn, 'rule', 'ship-day', 'slate ships on tuesdays')]);
-  const file = planOf(s.sumo(['memory', 'adopt']).out);
+  willPropose(s, ids.traps.map((id, i) => same(id, i)));
+  const dry = s.sumo(['memory', 'adopt']);
+  assert.ok(!asked(s).some((r) => r.prompt.includes(`[m${ids.traps[0]}]`) && r.prompt.includes(`[m${ids.traps[45]}]`)), 'the two are read in different calls');
+  const file = planOf(dry.out);
   const plan = readFileSync(file, 'utf8');
   assert.match(plan, new RegExp(`^keep m${ids.traps[45]} fact - \\| slate trap number 45`, 'm'), 'said in another call, the topic was taken');
   writeFileSync(file, plan.replace(`keep m${ids.traps[45]} fact - |`, () => `keep m${ids.traps[45]} fact slate-cache-7 |`));
