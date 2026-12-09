@@ -281,9 +281,9 @@ tests; `--hard` runs the harder set, `--no-guides` and `--advisor` change one th
 `node probes/paired-eval.mjs --route sonnet/medium --budget-usd 2` runs the same tasks through sumo and Claude Code
 for a side-by-side, within that total.
 
-Changes reach `main` only through a pull request. Every pull request and merge runs the suite on macOS, the platform sumo runs on, with Node 24, and publishes nothing. A
+Changes reach `main` only through a pull request. Every pull request runs the suite once, on macOS, the platform sumo runs on, with Node 24; a merge runs it no second time and publishes nothing. A
 version reaches npm only when the maintainer publishes a GitHub Release tagged `v` and the version in `package.json`, on a
-commit on `main`: the suite runs again on that commit, the publish waits in the `release` environment for the maintainer's
+commit on `main` — one a pull request already tested: the publish waits in the `release` environment for the maintainer's
 approval, then goes to npm with provenance and no stored token. A prerelease (`0.9.0-rc.1`) goes to npm's `next` tag. How CI is locked down is in
 [SECURITY.md](SECURITY.md#releases-and-the-supply-chain). Probes, the coding eval and the repository layout are in
 [Development](https://github.com/sumododda/sumo-agents/wiki/Development).
