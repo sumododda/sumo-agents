@@ -107,9 +107,11 @@ sumo project show <name> | list [--all] [--json] | rescan <name> | alias <name> 
         [--reviews <id>]                 reviewer: judge that job's change (default: what is uncommitted)
         [--tests-may-change]             worker: this task is allowed to edit tests that already exist
         [--attempts 2|3]                 worker: that many attempts, each in a worktree of its own; the best verified one is kept
-sumo job brief|show|abandon <id>
+sumo job brief|show|abandon <id>                  show says what a queued job waits for ("after: j12 (running)"); abandon closes what was
+                              queued behind the job too, as not started
 sumo job run <id>             runs the job here, in Sumo's own loop, on its route; it closes itself as its brief says
                               then, unasked: a first attempt that failed is retried one step up, risky work done is reviewed (jobs.review)
+                              a job queued in the chat behind others (delegate's \`after\`) starts only once they have closed DONE
 sumo job watch <id>           what a job running in the chat is doing, as it does it (a Herdr tab shows this)
 sumo job note|ask|answer|tell <id>                               (text on stdin; tell: a message a running job reads next)
         [--from-file <path>]             the text from a file, wherever it is read from stdin: new, note, ask, answer, tell, finish
@@ -119,7 +121,7 @@ sumo job changes <id>         everything the job changed, as one file
 sumo job finish <id> --status DONE|FAILED [--accept "<why>"]     (report on stdin)
 sumo job retry <id>           a failed job, or a done one reviewed with important >= 3, routed afresh
 sumo job stats [--project S] [--json]  jobs, done, failed, reviewed, avg important, and what a job took — per role and model/effort
-sumo job list [--all] [--json]`,
+sumo job list [--all] [--json]         open jobs, each with its state: running, stopped, needs_input, queued after j12, not started`,
   prime: 'sumo prime [--budget N]',
   cost: 'sumo cost [--days N] [--project S] [--json]    what the requests cost, by kind and model: fresh input, cache reads, cache writes and output; then the cache rewrites — context written again while the cache should still have held it',
   apply: 'sumo apply <ops.json> [--source scribe|dream]',
@@ -1108,12 +1110,20 @@ async function runJob(db, { args, flags }) {
     case 'run': {
       // The job runs here, in Sumo's own loop, on the route the router chose; it closes itself the way its brief says.
       // On a terminal the work is shown as it happens — the lines a Herdr pane shows; piped, only how it ended.
+      // One queued behind jobs still open is not run, whoever asks: said before anything else is, with what would start it.
+      const open = jobs.getJob(db, id).queued ? jobs.afterOf(jobs.getJob(db, id)).map((dep) => jobs.standingOf(db, dep)).filter((s) => s.state === 'open') : [];
+      if (open.length > 0) throw new Refusal(`j${id} is queued: ${open.map((s) => `j${s.id} is ${s.status}`).join(', ')} — it starts once ${open.length === 1 ? 'that has' : 'those have'} closed DONE: sumo job run j${open[0].by}`);
       // A job on a Cursor model is run with Cursor's key, and needs no other; one on Claude, with an Anthropic credential.
       if (laneOf(jobs.getJob(db, id).model ?? '') === 'cursor') {
         if (!cursorKeyIn()) throw new NeedsCredential(`j${id} not started — it is routed to a Cursor model and this shell has no CURSOR_API_KEY: export it first`);
       } else if (!resolveAnthropicCredential()) {
         throw new NeedsCredential(`j${id} not started — this shell has no Anthropic credential. Inside the chat, the delegate tool runs it; in a terminal, export CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY first`);
       }
+      // One queued behind other jobs is started first, now that they have all closed DONE; had one closed any other way,
+      // it is closed as not started, with whatever was queued behind it.
+      const begun = jobs.startQueued(db, id);
+      if (begun.closed) throw new Refusal(begun.closed.map(({ line }) => line).join('\n') || `j${id} could not be started`);
+      if (begun.elsewhere) throw new Refusal(`j${id} was started elsewhere a moment ago — sumo job show ${id}`);
       // The run's own machinery, loaded only for a run: the loop brings the SDK, and no other command needs any of it.
       const [{ jobPrinter }, { runJob: runJobLoop, runLines }, herdr] = await Promise.all([import('./chat.mjs'), import('./loop.mjs'), import('./herdr.mjs')]);
       // What the model and its commands print reaches this terminal as text only: no escape of theirs titles the window or writes the clipboard.
@@ -1159,10 +1169,12 @@ async function runJob(db, { args, flags }) {
     case 'tell':
       jobs.tell(db, id, stdinText(flags));
       return [`told j${id} — it reads it with its next request`];
-    case 'abandon':
-      jobs.abandon(db, id);
+    case 'abandon': {
+      // What was queued behind it is closed with it, as not started: said here, a line each.
+      const behind = jobs.abandon(db, id);
       // A task just ended: if the session is already big, this is the cheapest moment to start a fresh one.
-      return [`abandoned j${id}`, ...(await settleHere(db, id)), ...[taskEndedNudge(db)].filter(Boolean)];
+      return [`abandoned j${id}`, ...behind.map(({ line }) => line), ...(await settleHere(db, id)), ...[taskEndedNudge(db)].filter(Boolean)];
+    }
     case 'baseline':
       return jobs.baseline(db, id);
     case 'verify': {

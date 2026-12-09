@@ -267,6 +267,30 @@ test('sumo job watch ends by itself when the chat running the job is gone — it
   assert.ok(Date.now() - began < 15_000, 'a few seconds of grace, then the end');
 });
 
+test('a job queued in the chat behind another is said so from any shell: listed and shown as queued after it, not run while that is open, and closed as not started when that is abandoned', () => {
+  const s = sandbox();
+  s.routerWillSay('haiku', 'low');
+  withSimba(s);
+  s.sumo(['job', 'new', '--project', 'simba', '--title', 'first', '--agent', 'scout'], { input: TASK });
+  s.sumo(['job', 'new', '--project', 'simba', '--title', 'later', '--agent', 'scout'], { input: TASK });
+  // As the chat's `delegate` with `after` leaves one: queued, what it was asked kept until it starts, no brief yet.
+  s.sql((db) => db.prepare(`UPDATE jobs SET after_jobs = '[1]', queued = 1 WHERE id = 2`).run());
+  rmSync(join(s.home, 'jobs', '2', 'brief.md'));
+  writeFileSync(join(s.home, 'jobs', '2', 'queued.json'), JSON.stringify({ task: TASK, guide: null, reviews: null, testsMayChange: false }));
+  assert.match(s.sumo(['job', 'list']).out, /^j2 \[scout·proj-simba·queued after j1\] later\nj1 \[scout·proj-simba·not started\] first$/m);
+  assert.match(s.sumo(['job', 'show', '2']).out, /\nafter: j1 \(running\)/);
+  assert.match(s.sumo(['job', 'list', '--json']).out, /"shown": "queued after j1"/);
+  assert.match(s.sumo(['prime']).out, /^Job j2 proj-simba "later" QUEUED \(/m, 'the memory block does not call a job that has not started running');
+  assert.match(s.sumo(['job', 'brief', '2']).out, /Not started: it is queued after j1\. Its brief is written when it starts\./);
+  const run = s.sumo(['job', 'run', '2']);
+  assert.equal(run.code, 1);
+  assert.match(run.err, /j2 is queued: j1 is running — it starts once that has closed DONE: sumo job run j1/);
+  const gone = s.sumo(['job', 'abandon', '1']);
+  assert.match(gone.out, /^abandoned j1\nj2 "later" was not started: it waited for j1, which was abandoned\n/);
+  assert.match(s.sumo(['job', 'list', '--all']).out, /j2 \[scout·proj-simba·abandoned\] later\nj1 \[scout·proj-simba·abandoned\] first/);
+  assert.match(s.sumo(['job', 'show', '2']).out, /## Not started\nj2 "later" was not started: it waited for j1, which was abandoned/);
+});
+
 test('a job is said as it is: not started until a run takes it, running while one holds it, stopped when a stop left it open', () => {
   const s = sandbox();
   s.routerWillSay('haiku', 'low');

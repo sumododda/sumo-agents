@@ -27,7 +27,9 @@ export const DELEGATE_TOOL = {
     'Hand a piece of work to a sub-agent with a fresh context: scout looks — at the code or on the web (no edits), worker builds, reviewer judges a change it did not write. ' +
     'It runs on its own route. Its report is this call\'s result — or, when the result says the job is running in the background, it reaches you later ' +
     'as an automated event. Several calls in one reply run at the same time; one worker per project at a time. ' +
-    'To continue an open job instead (one from an earlier session), give only `job`.',
+    'Work that needs another job\'s result first: `after` — the job is made now and queued, code starts it when every job it names has closed DONE, ' +
+    'with their reports in its brief; if one fails or is stopped it is closed as not started and you are told. ' +
+    'To continue an open job instead (one from an earlier session, or one left queued), give only `job`.',
   input_schema: {
     type: 'object',
     properties: {
@@ -41,8 +43,36 @@ export const DELEGATE_TOOL = {
       attempts: { type: 'integer', description: 'worker only, for a hard task: 2 or 3 attempts in worktrees of their own, the best verified one kept; costs that many times as much' },
       model: { type: 'string', description: 'only when the user named a model for this job, as `sumo models` lists it (haiku, sonnet, opus…); unsaid, the router picks' },
       effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'with `model` only: the effort the user named' },
+      key: { type: 'string', description: 'a short name for this job, so a later call — in this reply or after — can name it in `after`' },
+      after: { type: 'array', items: { type: 'string' }, description: 'the jobs this one waits for: job numbers ("12") or keys given earlier' },
       job: { type: 'integer', description: 'continue this open job; nothing else is given' },
     },
+  },
+};
+
+/** The chat's own: what it does with the jobs it has handed off — see where they stand, stop one, tell one something, answer one's question, take a DONE that could not be verified. */
+export const JOB_TOOL = {
+  name: 'job',
+  description:
+    'Direct the jobs you delegated. `status`: every open job — at work, waiting on a question, queued, stopped — with what it is doing now. ' +
+    '`stop`: end a job at work where it is; it can be picked up again from its notes (`delegate` with `job`). ' +
+    '`tell`: a line a running job reads with its next request. ' +
+    '`answer`: answer a job\'s waiting question and resume it. Answer yourself only when memory or the code settles it — you looked: `sumo search`, the repository; ' +
+    'what is the user\'s to decide goes to them first with `ask`, and their answer is passed on with `from_user`. ' +
+    '`accept`: close as DONE a worker whose DONE could not be verified, for two reasons only — `no_check`: the project has no check at all; ' +
+    '`others_commits`: the only thing in the way is somebody else\'s commits that changed tests during the run — with your `evidence`: what you ran or read. ' +
+    'A check that failed or could not be compared, or tests the job itself changed, is never yours to accept: that is the user\'s.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['status', 'stop', 'tell', 'answer', 'accept'] },
+      job: { type: 'integer', description: 'the job; not needed for status' },
+      text: { type: 'string', description: 'tell: the line. answer: the answer, whole' },
+      from_user: { type: 'boolean', description: 'answer only: the answer is the user\'s own, from `ask` or their message — not yours' },
+      kind: { type: 'string', enum: ['no_check', 'others_commits'], description: 'accept only' },
+      evidence: { type: 'string', description: 'accept only: a sentence — the commit\'s author and time from git, or the commands you ran yourself and their result' },
+    },
+    required: ['action'],
   },
 };
 

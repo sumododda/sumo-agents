@@ -864,6 +864,8 @@ export const networkOn = (db) => shellSwitch(db, 'shell.network') !== 'off';
 export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, signal = null, onStart = null, onTool = null, onResult = null, onTurn = null, onThinking = null, onRetry = null, onCompact = null, inbox = null, approve = null } = {}) {
   const job = getJob(db, id);
   if (job.status !== 'running' && job.status !== 'needs_input') throw new UsageError(`j${id} is ${job.status} — only a running job can be run`);
+  // Queued behind other jobs, it has no brief and no start yet: it is started first (`startQueued`, src/jobs.mjs), never run as it is.
+  if (job.queued) throw new UsageError(`j${id} is queued — it starts once the jobs it waits for have closed DONE: sumo job show ${id}`);
   if (!job.model) throw new UsageError(`j${id} has no route — it was created before routing existed; create it again`);
   // A model a later Discover no longer lists is refused as one switched off is, with the way out.
   const off = job.model && switched(db, modelName(job.model)) ? offLine(db, modelName(job.model), 'abandon it and create it again') : null;

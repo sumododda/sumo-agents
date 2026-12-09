@@ -1910,13 +1910,19 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   /** `/stop`: a job at work in the background is stopped now, whatever else is going on — it is not a turn, and waits for none. */
   function stopJob(line, given) {
     record({ kind: 'user', text: line });
-    const ids = session.running();
+    // A job queued behind others can be stopped too: it is closed as not started.
+    const waiting = session.queued?.() ?? [];
+    const ids = [...session.running(), ...waiting];
     // No job to stop, or which one, is a note: nothing went wrong.
     if (ids.length === 0) return record({ kind: 'note', text: 'no job is at work in the background' });
     const id = given ? Number(/^j?(\d+)$/.exec(given)?.[1]) : ids.length === 1 ? ids[0] : NaN;
     if (!ids.includes(id)) return record({ kind: 'note', text: `which one — ${ids.map((j) => `/stop j${j}`).join(' or ')}` });
+    // What was queued behind it is not started: said now, and each is closed as that once the job has ended.
+    const behind = (session.behind?.(id) ?? []).map((j) => `j${j}`);
+    const after = behind.length > 0 ? ` · queued behind it, and closed as not started: ${behind.join(', ')}` : '';
     session.stop(id);
-    return record({ kind: 'note', text: `stopping j${id} — it can be picked up again: ask for it by its id` });
+    if (waiting.includes(id)) return record({ kind: 'note', text: `j${id} was queued, and is closed as not started${after}` });
+    return record({ kind: 'note', text: `stopping j${id} — it can be picked up again: ask for it by its id${after}` });
   }
 
   /** What was typed: now if nothing is running, after the turn in hand if something is. */

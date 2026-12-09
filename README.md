@@ -52,7 +52,13 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 - `/fix`, `/feature` and `/review` load a short written procedure for that kind of work. They also load on
   their own when your message asks for one.
 - Big work is delegated without being asked. A row for the job appears under the box, you keep talking,
-  and its report comes back into the conversation.
+  and its report comes back into the conversation — read by the model as soon as it comes, however many
+  reports came before it. The model directs its jobs itself: it sees where each stands, stops one, tells one
+  something, and answers a job's question when memory or the code settles it; what is yours to decide it
+  asks you first. Work that needs another job's result is queued behind it: code starts it when that job
+  closes DONE, with its report in the brief, and closes it unstarted when that job fails or is stopped.
+  `/stop j12` stops a job and says what was queued behind it. After three turns in a row that reports
+  started, no new job is made until you speak.
 - `/new` starts a fresh session, and a new task deserves one. `/handoff` has the model write a hand-off of
   the piece in hand first, and the fresh session starts from it. `/resume` picks an old one up. `/help` lists
   the rest, and `?` on an empty box shows the keys you reach for most.
@@ -100,6 +106,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   waved through as yours: the DONE is left for you to accept, with the files and the commits named. A project that declares no test is checked by its toolchain's (Swift, Elixir, Gradle, Maven, .NET, RSpec, Zig,
   Go, Cargo, pytest), else by the command under `## Check` in the brief. A long check is named on the job's row
   (`checks: make check (3m12s)`). If no check runs, or a failing suite’s results cannot be compared with its baseline, the worker stays open. After inspecting the logs, you can record a manual acceptance with `sumo job finish <id> --status DONE --accept "<reason>"` and the report on stdin.
+  Two of those the chat's model may close itself, with its evidence written into the report under "Accepted without verification by the chat's model": a project with no check at all, and tests changed only by somebody else's commits. A check that failed or could not be compared, a secret in the change, or tests the job itself touched stay yours.
+  A job made in a project with no check says so when it is delegated, so the brief can name one.
 - A job's run stops at $10 or 60 minutes (`jobs.budget`, `jobs.minutes`). `sumo cost` shows where the money went,
   and why the cache was written again when it was.
 - `/undo` restores the last editor turn. A file changed since it was written, by you or a formatter, is named and the
