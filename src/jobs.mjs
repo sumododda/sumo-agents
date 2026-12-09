@@ -15,7 +15,7 @@ import { preferences } from './prime.mjs';
 import { getProject, isScratch } from './projects.mjs';
 import { redact } from './redact.mjs';
 import { gitMistrust, ownGit } from './sandbox.mjs';
-import { chooseRoute, RETRY_IMPORTANT_THRESHOLD, statsLines, statsRows } from './route.mjs';
+import { chooseRoute, RETRY_IMPORTANT_THRESHOLD, sortingOf, statsLines, statsRows } from './route.mjs';
 import { verifyCommands } from './scan.mjs';
 import { filingState } from './ledger.mjs';
 import { runScribe } from './scribe.mjs';
@@ -566,6 +566,8 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
       )
       .run(project.slug, title.trim(), agent, session?.id ?? null, now, now, route.model, route.effort, route.reason, retryOf ?? null, route.risky ? 1 : 0, waits.length > 0 ? JSON.stringify(waits) : null, waits.length > 0 ? 1 : null);
     const id = Number(lastInsertRowid);
+    // The sorting that routed it was asked before it was there: now it is the job's, in the ledger.
+    sortingOf(db, route, id);
     // Asked where the job is written: of two workers made at once, the second always sees the first. A queued one asks when it starts.
     return { job: getJob(db, id), other: agent === 'worker' && waits.length === 0 ? workerBeside(db, project.slug, id, now) : undefined };
   });

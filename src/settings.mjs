@@ -199,7 +199,8 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
 
   /**
    * A row that picks the model for a question asked outside any conversation — the router's sorting, memory's filing:
-   * `cheapest`, then every model that is on. One of Cursor's is shown and cannot be picked: it holds an answer to no schema.
+   * `cheapest`, then every model that is on. One of Cursor's is shown and cannot be picked: it holds an answer to no schema;
+   * nor can one of Claude's that the API's listing does not say holds one (`unaskable`).
    */
   const picker = (id, label, { also = [], when, does }) => ({
     id, label, type: 'choice', when,
@@ -355,7 +356,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     const out = [];
     opts.forEach((o, i) => {
       if (i) out.push([' · ', 'd']);
-      // Why one cannot be picked, in its own words where the row gives them: off, or run through Cursor.
+      // Why one cannot be picked, in its own words where the row gives them: off, run through Cursor, or not known to hold a schema.
       const why = r.disabled?.(o);
       out.push([o + (why ? ` (${why === true ? 'off' : why})` : ''), o === cur ? '' : 'd']);
     });

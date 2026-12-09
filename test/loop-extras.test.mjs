@@ -359,3 +359,40 @@ test("a request the loop sends again goes once from the client: the loop's own t
     server.close();
   }
 });
+
+test('the look for circles is one request, cancelled at its cap: no second try runs on behind the job, the try is in the ledger, and nothing of it outlives the run', { timeout: 30_000 }, async () => {
+  // An API that takes the question and never answers.
+  const sockets = new Set();
+  let requests = 0;
+  let closed = 0;
+  const server = createServer(() => { requests += 1; });
+  server.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => { sockets.delete(socket); closed += 1; }); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const was = { ...CIRCLES };
+  Object.assign(CIRCLES, { every: 2, ms: 1500 });
+  try {
+    await withHome(freshHome(), { SUMO_AGENTS_MODEL_CMD: '', ANTHROPIC_API_KEY: 'sk-ant-test', CLAUDE_CODE_OAUTH_TOKEN: '', ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}` }, async () => {
+      const db = openDb();
+      try {
+        let n = 0;
+        const send = async () => (++n <= 3 ? reply('tool_use', [call(`t${n}`, 'bash', { command: `echo ${n}` })]) : reply('end_turn', [{ type: 'text', text: 'done' }]));
+        const { id } = seed(db);
+        const began = Date.now();
+        const outcome = await runJob(db, id, { send, now: () => NOW });
+        assert.equal(outcome.stop, 'end_turn');
+        assert.ok(Date.now() - began < 10_000, `the job waited ${Date.now() - began} ms on a look that may take 1.5 s`);
+        assert.equal(requests, 1, 'asked once: no request sent again after the cap');
+        assert.deepEqual(db.prepare(`SELECT kind, ok, job_id FROM model_runs WHERE kind = 'circles'`).all().map((r) => ({ ...r })), [{ kind: 'circles', ok: 0, job_id: id }], 'the try is a row of the ledger, written before the job went on');
+        for (const end = Date.now() + 3000; Date.now() < end && (closed < 1 || sockets.size > 0); ) await new Promise((r) => setTimeout(r, 10));
+        assert.ok(closed >= 1 && sockets.size === 0, `the request was cancelled: no connection of it is left open to hold the process (${closed} closed, ${sockets.size} open)`);
+      } finally {
+        db.close();
+      }
+    });
+  } finally {
+    Object.assign(CIRCLES, was);
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    await closeMcp();
+  }
+});

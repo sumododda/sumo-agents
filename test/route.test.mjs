@@ -52,9 +52,11 @@ test('the router is asked every time, and its answer is the route', async () => 
   });
 });
 
-test('a failed router call refuses the route — there is no fallback', async () => {
+test('a router call that fails refuses nothing: the job is routed unsorted — routine, in a few files, marked risky so that it is reviewed — and its reason says so', async () => {
   await withRouter(undefined, async (db, project) => {
-    await assert.rejects(chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' }), (err) => err instanceof memory.UsageError && /^the router failed: /.test(err.message));
+    const route = await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' });
+    assert.deepEqual({ model: route.model, effort: route.effort, risky: route.risky }, { model: 'sonnet', effort: 'medium', risky: true });
+    assert.match(route.reason, /^router: not sorted — .*: taken as routine, in a few files, and marked risky so that it is reviewed; no scorecard: by the rule$/s);
   });
 });
 
@@ -95,7 +97,8 @@ test('a scout is routed like every job: what the router says is what it runs on'
     });
   });
   await withRouter(undefined, async (db, project) => {
-    await assert.rejects(chooseRoute(db, { agent: 'scout', project, title: 'x', task: 'y' }), /the router failed/);
+    const unsorted = await chooseRoute(db, { agent: 'scout', project, title: 'x', task: 'y' });
+    assert.deepEqual({ model: unsorted.model, effort: unsorted.effort, risky: unsorted.risky }, { model: 'sonnet', effort: 'medium', risky: true }, 'a scout nobody sorted is routed like any job nobody sorted');
   });
 });
 
