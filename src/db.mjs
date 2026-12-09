@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { homeProblem, paths } from './paths.mjs';
 import { DatabaseSync } from './sqlite.mjs';
@@ -695,23 +695,40 @@ const HALF_MADE_MS = 60_000;
  * made by a process that got here first. One that cannot be made stops the upgrade, said with why: a migration also
  * changes rows (16 rejected the guesses still waiting), and none runs without the copy that would undo it.
  */
+/** Whether the copy at this path is empty and was left a while ago: one a process died making. */
+function halfMade(copy) {
+  let fd;
+  try {
+    fd = openSync(copy, 'r');
+    const left = fstatSync(fd);
+    return left.size === 0 && Date.now() - left.mtimeMs > HALF_MADE_MS;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 function copyAside(db, file, version) {
   const copy = `${file}.pre-v${version}.bak`;
-  // An empty copy left a while ago is one a process died making: it is made again. A fresh empty one is another
-  // process's at work.
-  try {
-    const left = statSync(copy);
-    if (left.size === 0 && Date.now() - left.mtimeMs > HALF_MADE_MS) rmSync(copy, { force: true });
-  } catch {
-    // Not there: the usual case.
-  }
   const refused = (cause) =>
     new Error(`the database could not be copied aside before upgrading it (${cause.code ?? cause.message}) — nothing was changed: it is still at schema ${version}, and sumo runs again once a copy can be written beside it (free some disk space): ${file}`, { cause });
-  try {
-    closeSync(openSync(copy, 'wx', 0o600));
-  } catch (cause) {
-    if (cause.code === 'EEXIST') return;
-    throw refused(cause);
+  // Made only if it is not there (`wx`): one that is there is kept — except an empty copy left a while ago, which a
+  // process died making and is made again; a fresh empty one is another process's at work. What is there is judged
+  // through the one descriptor it was opened by, never by its name a second time.
+  const make = () => {
+    try {
+      closeSync(openSync(copy, 'wx', 0o600));
+      return true;
+    } catch (cause) {
+      if (cause.code === 'EEXIST') return false;
+      throw refused(cause);
+    }
+  };
+  if (!make()) {
+    if (!halfMade(copy)) return;
+    rmSync(copy, { force: true });
+    if (!make()) return;
   }
   try {
     db.exec(`VACUUM INTO '${copy.replaceAll("'", "''")}'`);

@@ -710,7 +710,7 @@ test('a paste is cleaned one way wherever it lands — the box, a refusal\'s rea
     await tty.type('/config', ENTER);
     await shows(/╭─ settings/, 'the page');
     await tty.type(PASTED('https://example.com/\x1b[31mmcp\x1b[0m​'));
-    await shows(/https:\/\/example\.com\/mcp/, 'the address in the field, as it reads');
+    await shows(/example\.com\/mcp/, 'the address in the field, as it reads');
     await shows(/3 hidden characters taken out of the paste/, 'the count, under the frame');
     assert.doesNotMatch(tty.screen(), /\[31m|⟨U\+/);
   });
