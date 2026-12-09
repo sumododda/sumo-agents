@@ -120,22 +120,25 @@ test('retry asks the router again — no ladder — and carries the old attempt 
   assert.match(brief, /### Report\n## Summary\nThe check never passed\./);
 });
 
-test('a router that fails stops job new and retry cold: exit non-zero, no job created', () => {
+test('a router that does not answer stops no job: job new and retry make it, routed unsorted and marked for review — and each sorting, answered or not, is counted with its job\'s project', () => {
   const s = sandbox();
   gitProject(s);
-  const refused = s.sumo(['job', 'new', '--project', 'routeproj', '--title', 'return 2'], { input: TASK });
-  assert.notEqual(refused.code, 0);
-  assert.match(refused.err, /the router failed: /);
-  assert.equal(refused.out, '');
-  assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n), 0);
+  const jobs = () => s.sql((db) => db.prepare('SELECT id, model, effort, risky, route_reason FROM jobs ORDER BY id').all().map((r) => ({ ...r })));
+  const made = s.sumo(['job', 'new', '--project', 'routeproj', '--title', 'return 2'], { input: TASK });
+  assert.equal(made.code, 0, made.err);
+  assert.deepEqual(jobs().map((j) => [j.model, j.effort, j.risky]), [['sonnet', 'medium', 1]], 'as routine work in a few files, and reviewed as risky work is');
+  assert.match(jobs()[0].route_reason, /^router: not sorted — .*no router answer recorded.*: taken as routine, in a few files, and marked risky so that it is reviewed; no scorecard: by the rule$/s);
 
-  newWorker(s);
   assert.equal(s.sumo(['job', 'finish', '1', '--status', 'FAILED'], { input: '## Summary\nno.\n' }).code, 0);
-  s.routerWillSay(null);
-  const noRetry = s.sumo(['job', 'retry', '1']);
-  assert.notEqual(noRetry.code, 0);
-  assert.match(noRetry.err, /the router failed: /);
-  assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n), 1);
+  const retried = s.sumo(['job', 'retry', '1']);
+  assert.equal(retried.code, 0, retried.err);
+  assert.match(jobs()[1].route_reason, /^router: not sorted — /);
+
+  // A sorting that did answer, and the two that did not: each is a row of the ledger under the job it routed.
+  newWorker(s);
+  assert.deepEqual(s.sql((db) => db.prepare(`SELECT session_id, job_id, ok FROM model_runs WHERE kind = 'route' ORDER BY id`).all().map((r) => [r.session_id, r.job_id, r.ok])), [['job:j1', null, 0], ['job:j2', null, 0], ['job:j3', null, 1]], 'beside the job, not among its own requests');
+  assert.match(s.sumo(['job', 'show', '3']).out, /not started/, 'a job that was only sorted has not started');
+  assert.match(s.sumo(['cost', '--project', 'routeproj']).out, /^ {2}router · haiku: 3 requests/m, 'so sumo cost --project counts them with the project');
 });
 
 test('--model and --effort are gone: the router is the only one who picks', () => {

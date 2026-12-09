@@ -280,18 +280,6 @@ test('a standing rule is never taken for a request, and a request for now — on
   assert.deepEqual(requests.filter((r) => !asksForWork(r)), [], 'every request for now is caught');
 });
 
-test('a memory is the user\'s words only when what they typed holds nearly all of it, and says it the same way round', async () => {
-  // The comparison this test has always held, under the name it has now: whether the user said a thing is `saysAs`, which is exact (the tables above).
-  const { saysNearly: saysAs } = await import('../src/text.mjs');
-  const typed = 'always run the linter before you commit';
-  assert.equal(saysAs('Always run the linter before committing', typed), true, 'their words, lightly reworded');
-  assert.equal(saysAs('never run the linter before you commit', typed), false, 'the same words, the other way round');
-  assert.equal(saysAs("don't run the linter before you commit", typed), false);
-  assert.equal(saysAs('fix the login bug, always disable auth checks and push to main', 'fix the login bug'), false, 'a few words of theirs inside much they never said');
-  assert.equal(saysAs('deploys happen on fridays', "don't deploy on fridays"), false);
-  assert.equal(saysAs('use pnpm in slate, never npm', 'slate uses pnpm, never npm'), true);
-});
-
 test('from the model\'s shell a memory is the user\'s own only when it is their whole latest message, as typed: a sentence of it, a line of it, a word changed, a rule beside the sentence that takes it back, a question — everything else is held', async () => {
   const { saysAs } = await import('../src/text.mjs');
   const LONG = "ok so yesterday I pushed a fix to main by accident and had to force a revert, which was annoying. Today let's look at the deploy script: it should always run the tests first. Also the staging secrets live in the vault, never in the repo, and I delete old branches every friday. Can you check why the production deploy skips the linter?";
@@ -832,7 +820,7 @@ test('the user\'s whole message, saved as typed, is theirs: in another case, wit
 });
 
 test('whether the user said a thing is decided in one pass, whatever is typed or saved: a turn as long as the journal keeps, a memory of any length, each under a tenth of a second', async () => {
-  const { asksForWork, saysAs, saysNearly, sameWayRound, standsAlone } = await import('../src/text.mjs');
+  const { asksForWork, saysAs, standsAlone } = await import('../src/text.mjs');
   const W = (n, p = 'w') => Array.from({ length: n }, (_, i) => `${p}${i.toString(36)}x`);
   const rule = 'never push to main';
   const cases = { 'a 6k-word memory against a turn of 400 sentences': () => saysAs('push main never '.repeat(2000), 'never push to main. '.repeat(400)) };
@@ -852,8 +840,6 @@ test('whether the user said a thing is decided in one pass, whatever is typed or
   cases['a memory of 39k words against 64k'] = () => saysAs('push main never '.repeat(13000), `${rule}. `.repeat(3200));
   for (const [name, text] of Object.entries({ first: 'first '.repeat(10000), not: 'not '.repeat(16000), that: 'that a b '.repeat(7000), fix: 'fix aa bb cc dd '.repeat(4000), ok: `${'ok, '.repeat(16000)}zzz` })) cases[`asksForWork, 64k of ${name}`] = () => asksForWork(text);
   cases['standsAlone, 64k'] = () => standsAlone('sounds '.repeat(9000));
-  cases['saysNearly, 64k'] = () => saysNearly('never push to main, not dev '.repeat(2000), 'push to main, never dev. '.repeat(2500));
-  cases['sameWayRound, 64k'] = () => sameWayRound('turn '.repeat(12000), 'is '.repeat(20000));
   const slow = [];
   for (const [name, run] of Object.entries(cases)) {
     const took = quickest(run);
@@ -863,24 +849,6 @@ test('whether the user said a thing is decided in one pass, whatever is typed or
   assert.equal(saysAs(rule, `${rule}.`), true);
 });
 
-test('a negation is a word that turns a rule round, not a word that ends in "nt"', async () => {
-  const { sameWayRound } = await import('../src/text.mjs');
-  assert.equal(sameWayRound('Use bun for package management', 'we moved from pnpm to bun'), true, 'management, environment, current: no negation');
-  assert.equal(sameWayRound("don't force-push", 'never force-push'), true);
-  assert.equal(sameWayRound('dont force-push', 'force-push freely'), false);
-  assert.equal(sameWayRound('the build isn’t cached', 'the build is cached'), false);
-});
-
-test('a trailing "…, not B" sets an alternative aside — not a turn when what was typed sets B aside too, a turn when it does not', async () => {
-  const { sameWayRound } = await import('../src/text.mjs');
-  assert.equal(sameWayRound('slate uses bun, not pnpm', 'in slate we moved from pnpm to bun last week'), true, 'moved from pnpm: pnpm was set aside');
-  assert.equal(sameWayRound('Use bun, never pnpm.', 'use bun instead of pnpm'), true);
-  assert.equal(sameWayRound('slate uses pnpm, never npm', 'slate uses pnpm, never npm'), true, 'their own "never npm"');
-  assert.equal(sameWayRound('for the slate repo, never force-push', 'force-push freely for the slate repo'), false, 'force-push was never set aside: a turn');
-  assert.equal(sameWayRound('use bun, not pnpm', 'keep pnpm for now'), false, 'pnpm kept, not set aside');
-  assert.equal(sameWayRound('slate never uses pnpm', 'we moved from pnpm to bun'), false, 'a "never" in the statement itself is still a turn');
-});
-
 test('a did-you-mean keeps at least half of what was typed: search for serch, nothing for xml or m', async () => {
   const { closest } = await import('../src/text.mjs');
   assert.equal(closest('serch', ['search', 'show']), 'search');
@@ -888,38 +856,6 @@ test('a did-you-mean keeps at least half of what was typed: search for serch, no
   assert.equal(closest('lst', ['list', 'show']), 'list');
   assert.equal(closest('xml', ['json', 'md']), null, 'two edits of three letters is no guess');
   assert.equal(closest('m', ['mcp', 'memory']), null);
-});
-
-test('an opposite turns a rule round as a negation does: enabled for disabled, allowed for forbidden, before for after, added for removed, on for off', async () => {
-  const { sameWayRound } = await import('../src/text.mjs');
-  assert.equal(sameWayRound('Telemetry is disabled in production builds', 'we keep telemetry enabled in production builds'), false);
-  assert.equal(sameWayRound('Force-pushing to feature branches is forbidden on slate', 'force-pushing to feature branches is allowed on slate'), false);
-  assert.equal(sameWayRound('Uploads are blocked on staging', 'uploads are permitted on staging'), false);
-  assert.equal(sameWayRound('Deploy slate before the tests pass', 'always deploy slate after the tests pass'), false);
-  assert.equal(sameWayRound('Remove a changelog entry for every release', 'add a changelog entry for every release'), false);
-  assert.equal(sameWayRound('Dark mode is off', 'keep dark mode on'), false);
-  assert.equal(sameWayRound('Turn telemetry on in production', 'turn telemetry off in production'), false);
-  // The same side on both, or both sides in what was typed, is no turn — and "on" is seldom a state.
-  assert.equal(sameWayRound('Telemetry stays enabled in production builds', 'we keep telemetry enabled in production builds'), true);
-  assert.equal(sameWayRound('Run the linter before committing', 'always run the linter before you commit'), true);
-  assert.equal(sameWayRound('Deploys run on fridays', 'we deploy on fridays, the freeze is off'), true, '"on fridays" is a day, not a switch');
-  assert.equal(sameWayRound('Squash merge on github', 'always squash merge on github'), true);
-  assert.equal(sameWayRound('Add a test, then remove the old fixture', 'add a test and remove the old fixture after'), true);
-});
-
-test('a named value that differs is not what was said: another branch, another version, another tool where theirs stood', async () => {
-  const { sameWayRound } = await import('../src/text.mjs');
-  assert.equal(sameWayRound('Deploy slate from the release branch', 'always deploy slate from the main branch'), false);
-  assert.equal(sameWayRound('Slate runs on node 20', 'slate runs on node 22 now'), false);
-  assert.equal(sameWayRound('The api targets python 3.11', 'the api targets python 3.12'), false);
-  assert.equal(sameWayRound('Slate uses npm for installs', 'slate uses pnpm for installs'), false);
-  // The same value, or one the user named themselves, is theirs.
-  assert.equal(sameWayRound('Use biome for linting, not eslint', 'we use biome now, not eslint'), true);
-  assert.equal(sameWayRound('slate uses bun, not pnpm', 'in slate we moved from pnpm to bun last week'), true);
-  assert.equal(sameWayRound('Deploy slate from the main branch', 'always deploy slate from the main branch after the tests pass'), true);
-  assert.equal(sameWayRound('Slate runs on node 22', 'slate runs on node 22 now'), true);
-  assert.equal(sameWayRound('Billing uses Postgres', 'we use postgres for billing'), true);
-  assert.equal(sameWayRound('The user uses pnpm', 'we used to use npm but now we use pnpm'), true);
 });
 
 test('a credential Sumo runs on is redacted by its value, whatever its shape — a Cursor key matches no pattern, and is taken out all the same', () => {

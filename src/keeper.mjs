@@ -10,7 +10,7 @@ const TIDY_RETRY_MS = 6 * 3_600_000;
  * The memory pass: the one thing that looks after memory, so the user has one name, one status and one setting
  * (`memory.model`) instead of a writer and a tidier to keep track of. Each pass files what the user stated in the
  * conversations that have finished since the last one; when the week is up the same pass then tidies memory itself:
- * raises pairs that say one thing or disagree, fills in search terms. A session starting or ending runs it by itself
+ * puts away the facts nobody used, prunes the journal, fills in topics and search terms. A session starting or ending runs it by itself
  * (`auto`): finished conversations only, and no filing while filing is paused. `sumo memory run` runs it now — also
  * over conversations still going on, and through a pause — and `--tidy` tidies now whatever is due. A tidy that failed
  * is not tried again by itself for six hours: a model that is down must not turn every pass into a failed tidy.

@@ -10,6 +10,7 @@ import { memoryCheck, memoryHealth, memoryHealthLine, memoryStatus } from '../sr
 import { setModel } from '../src/catalog.mjs';
 import { openDb, setMeta } from '../src/db.mjs';
 import { emptyRun, extractorVersion, notePass } from '../src/ledger.mjs';
+import { add } from '../src/memory.mjs';
 import { paths } from '../src/paths.mjs';
 import { prime } from '../src/prime.mjs';
 import { endSession, ensureSession, recordReply, recordTurn } from '../src/sessions.mjs';
@@ -252,7 +253,7 @@ test('sumo memory check prints every check and exits 1 when one fails; --fix reb
   assert.equal(fixed.code, 0, fixed.out);
   assert.match(fixed.out, /^ok {4}search index user_turns_fts \(rebuilt\)$/m);
   assert.equal(s.sumo(['memory', 'check']).code, 0);
-  assert.match(s.sumo(['memory', '--help']).out, /check \[--fix\] \| eval \[--limit N\] \[--json\]/);
+  assert.match(s.sumo(['memory', '--help']).out, /check \[--fix\] \| adopt \[--apply <plan> \[--yes\]\]/);
 });
 
 test('doctor carries the memory checks and fails on any of them — never on silence alone, nor on a command run from Claude Code', () => {
@@ -313,21 +314,31 @@ test('sumo memory status is one screen that says how memory stands: when the use
     setMeta(db, 'config.memory.model', 'off');
     const off = await memoryStatus(db, NOW);
     assert.equal(off[0], 'ok    memory: last heard just now · nothing filed yet');
-    assert.equal(off[1], `model      off: nothing is filed by itself, what is said is still kept and found by search · extractor ${extractorVersion(db)}`);
-    assert.equal(off[2], 'waiting    1 finished conversation to read · 0 quarantined turns');
-    assert.equal(off[3], 'filing     on');
-    assert.match(off[4], /^last tidy {2}never · weekly sweep: never/);
+    assert.equal(off[1], `model      off: nothing is filed by itself; what is said stays in the journal for 30 days (sumo search --turns) · extractor ${extractorVersion(db)}`);
+    assert.equal(off[2], 'holds      0 rules · 0 facts · 0 archived · journal: 2 turns, kept 30 days');
+    assert.equal(off[3], 'waiting    0 finished conversations to read · 0 quarantined turns', 'what Claude Code\'s hooks once wrote is in the journal, and is nobody\'s to read now');
+    assert.equal(off[4], 'filing     on');
+    assert.match(off[5], /^last tidy {2}never · weekly sweep: never/);
+    assert.doesNotMatch(off.join('\n'), /^adopt/m, 'a home that never held memory from before has nothing to adopt');
     assert.doesNotMatch(off.join('\n'), /guess|side by side|turns? to file|Claude Code|spool/, 'what is gone is not said');
 
     setMeta(db, 'config.memory.model', 'sonnet');
     notePass(db, { ok: false, error: 'rate limited' });
-    assert.equal((await memoryStatus(db, NOW))[3], 'filing     on — failed 1 time in a row, pauses at three');
+    assert.equal((await memoryStatus(db, NOW))[4], 'filing     on — failed 1 time in a row, pauses at three');
     notePass(db, { ok: false, error: 'rate limited' });
     notePass(db, { ok: false, error: 'rate limited' });
     const paused = await memoryStatus(db, NOW);
     assert.match(paused[0], /^warn {2}memory: .* — filing is paused: the last 3 passes failed \(rate limited\)/);
     assert.match(paused[1], /^model {6}sonnet, as picked \(Memory › Filed by, on the settings page\) · extractor /);
-    assert.match(paused[3], /^filing {5}paused — the last 3 passes failed \(rate limited\)/);
+    assert.match(paused[4], /^filing {5}paused — the last 3 passes failed \(rate limited\)/);
+    // What it holds is counted as it stands, and a home from before says what waits, with the command.
+    add(db, { type: 'rule', body: 'always run the linter', now: NOW });
+    add(db, { type: 'fact', body: 'the staging database is on port 5433', now: NOW });
+    db.prepare(`UPDATE memories SET state = 'archived' WHERE type = 'fact'`).run();
+    setMeta(db, 'memory.adopt', 'due');
+    const due = await memoryStatus(db, NOW);
+    assert.equal(due[2], 'holds      1 rule · 0 facts · 1 archived · journal: 2 turns, kept 30 days');
+    assert.equal(due[3], 'adopt      memory from before waits to be adopted: sumo memory adopt shows the plan — until it is taken nothing is archived for its age and the journal is not pruned');
 
     // No model picked — or the `local` an older Sumo stored — is the cheapest that is on; with none on, that is said with the way out.
     for (const stored of ['cheapest', 'local']) {
@@ -366,12 +377,14 @@ test('finished conversations left unread for over 48 hours while the writer is o
   await withDb(async (db) => {
     // Ten that ended with their goodbye; twenty whose terminal was simply closed.
     for (let i = 0; i < 30; i++) {
-      ensureSession(db, { id: `old-${i}`, harness: 'claude', now: ago(40 - i / 10) });
+      ensureSession(db, { id: `old-${i}`, harness: 'sumo', now: ago(40 - i / 10) });
       recordTurn(db, { sessionId: `old-${i}`, text: `from now on always use tool number${i} for task${i}`, now: ago(40 - i / 10) });
       if (i < 10) endSession(db, `old-${i}`, ago(40 - i / 10));
     }
-    heard(db, 'claude', 1.5);
-    assert.equal(memoryHealth(db, NOW).unread.count, 30, 'the one heard a day and a half ago is not two days unread');
+    heard(db, 'sumo', 1.5);
+    // Only sumo's own chat is read: a conversation Claude Code's hooks once wrote waits for nobody, however old.
+    heard(db, 'claude', 20);
+    assert.equal(memoryHealth(db, NOW).unread.count, 30, 'the one heard a day and a half ago is not two days unread, and Claude Code\'s is not unread at all');
     const line = memoryHealthLine(memoryHealth(db, NOW), NOW);
     assert.deepEqual({ ok: line.ok, fail: line.fail }, { ok: false, fail: true });
     assert.match(line.label, / · 30 finished conversations unread for over 48 hours$/);
@@ -425,7 +438,7 @@ test('ten conversations read in a row with nothing filed is said as a warning �
   assert.match(s.sumo(['memory', 'status']).out, /^ok {4}memory: /, 'nine: not yet');
   read(9, 12, []);
   assert.equal(s.sql((db) => emptyRun(db)), 12);
-  const said = /^warn {2}memory: last heard just now · last filed just now · the last 12 conversations read filed nothing — nothing is the normal answer for one conversation, not for 12 in a row: sumo memory show prints what the model is sent, sumo memory eval measures what it files/m;
+  const said = /^warn {2}memory: last heard just now · last filed just now · the last 12 conversations read filed nothing — nothing is the normal answer for one conversation, not for 12 in a row: sumo memory show prints what the model is sent$/m;
   const check = s.sumo(['memory', 'check']);
   assert.match(check.out, said);
   assert.match(check.out, /^ok {4}filing is on — the last 12 conversations read filed nothing$/m);
@@ -434,7 +447,7 @@ test('ten conversations read in a row with nothing filed is said as a warning �
   assert.equal(status.code, 0, 'a warning, not a failure');
   assert.match(s.sumo(['doctor']).out, said);
 
-  read(12, 13, [{ op: 'add', type: 'preference', scope: 'global', topic: 't', body: 'Always use tool number12 for task12', turn: 13, quote: 'always use tool number12 for task12', keys: [] }]);
+  read(12, 13, [{ op: 'add', kind: 'rule', scope: 'global', topic: 'tool-number', sentence: 'Always use tool number12 for task12.', turn: 13, quote: 'always use tool number12 for task12', keys: [] }]);
   assert.equal(s.sql((db) => emptyRun(db)), 0);
   assert.match(s.sumo(['memory', 'status']).out, /^ok {4}memory: /);
 });
@@ -461,7 +474,7 @@ test('a prompt that is a slash command is not kept, and still counts as the user
 
 test('one conversation left open and unread for over two days fails the check even when nothing has started since — the status said "1 finished conversation to read" beside checks that were all ok; a reply counts as the conversation going on', async () => {
   await withDb(async (db) => {
-    ensureSession(db, { id: 'long', harness: 'claude', now: ago(6) });
+    ensureSession(db, { id: 'long', harness: 'sumo', now: ago(6) });
     for (let d = 6; d >= 3; d--) recordTurn(db, { sessionId: 'long', text: `day ${d}: from now on always use tool number${d} for task${d}`, now: ago(d) });
     recordReply(db, { sessionId: 'long', text: 'Understood.', now: ago(2.01) });
     const line = memoryHealthLine(memoryHealth(db, NOW), NOW);

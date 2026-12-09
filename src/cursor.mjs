@@ -45,7 +45,9 @@ const cursorTools = (params) => [
 
 /** What Sumo's two Anthropic-defined tools take, written out for a model that was never told: the bash and editor schemas. */
 const BASH_SCHEMA = {
-  description: 'Run a shell command in the project folder and get what it printed. The shell keeps its state between calls; restart: true starts a fresh one.',
+  description:
+    'Run a shell command in the project folder and get what it printed. The shell keeps its state between calls; restart: true starts a fresh one. ' +
+    'A command gets 9 minutes, 2 of them silent: `timeout N` in front (seconds, 1800 at most) gives one command longer to run and to be silent; a trailing `&` runs it in the background, with a log.',
   inputSchema: { type: 'object', properties: { command: { type: 'string' }, restart: { type: 'boolean' } } },
 };
 const EDITOR_SCHEMA = {
@@ -214,15 +216,26 @@ export async function tryCursorModel(db, name, { sdk = null, now = () => new Dat
 }
 
 /**
+ * How long a run on Cursor may show nothing at all — no word, no call, no usage, no update of any kind from the SDK — while no
+ * tool of Sumo's is at work for it, before it is ended instead of waited on for ever. Cursor's stream has no keep-alive Sumo
+ * can see, and what the SDK sends while a model thinks has not been measured, so the bound is generous: five minutes, where a
+ * reply on Claude gets ninety seconds (`STREAM_IDLE_MS`, src/loop.mjs) — and still under the ten at which a job is called stalled.
+ */
+const CURSOR_IDLE_MS = 300_000;
+const WENT_QUIET = (ms) => `Cursor sent nothing for ${ms >= 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / 1000)} s`} — no word, no call, no usage — so the run was ended rather than left waiting. What was done so far is kept: send it again to go on.`;
+
+/**
  * Runs the job's conversation on Cursor until the model stops, the budget or the clock runs out, or `signal` aborts — and
  * answers as `converse` does (src/loop.mjs): `{ turns, stop, error, text, totals, toldLast }`. Called again on the same
  * `params` (a job told to close), it sends what was added since, to the same agent. Each result is watched as on Claude
  * (`roundWatch`): what `inbox` hands over and the warnings near the budget, the clock and the turn limit ride on it, and the
  * same brakes stop a run that goes round or is declined. The calls `concurrent` picks run beside the others. Nothing the run
- * started outlives it: a call still at work when it ends is cut off and answered before this returns. `sdk` stands in for
- * @cursor/sdk in tests.
+ * started outlives it: a call still at work when it ends is cut off and answered before this returns. A run that shows nothing
+ * for `idleMs` while none of Sumo's tools is at work for it is ended as an error that says so. `onRequest` hears the number of
+ * each request as the model is asked, `onAlive` every sign of life from the SDK, `onUsage` the totals and the request count
+ * after each one; `meter` is the job's line on its limits, as on Claude. `sdk` stands in for @cursor/sdk in tests.
  */
-export async function converseCursor(db, params, { ctx, ledger, beforeTool = null, concurrent = null, onText = null, onTool = null, onResult = null, onOutput = null, onUsage = null, inbox = null, signal = null, budget = null, clock = null, circling = null, remind = null, closed = null, now = () => new Date().toISOString(), sdk = null } = {}) {
+export async function converseCursor(db, params, { ctx, ledger, beforeTool = null, concurrent = null, onText = null, onTool = null, onResult = null, onOutput = null, onUsage = null, onRequest = null, onAlive = null, inbox = null, signal = null, budget = null, clock = null, circling = null, remind = null, meter = null, closed = null, idleMs = CURSOR_IDLE_MS, now = () => new Date().toISOString(), sdk = null } = {}) {
   const { Agent, emptyFs } = sdk ?? (await loadCursorSdk());
   const apiKey = cursorKeyIn() ? process.env.CURSOR_API_KEY.trim() : null;
   const totals = { inputTokens: 0, outputTokens: 0, costUsd: 0, toolCalls: 0, contextTokens: 0 };
@@ -240,7 +253,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   // was a cycle the standalone binary's bundle spun on for ever, before any job could start.
   const { heardFrom, roundWatch } = await import('./loop.mjs');
   const heard = () => heardFrom(inbox);
-  const watch = roundWatch({ ctx, budget, clock, circling, remind, now });
+  const watch = roundWatch({ ctx, budget, clock, circling, remind, meter, now });
   const spent = () => (budget?.spent ?? 0) + totals.costUsd;
   // The job's clock runs from when the job began (`clock.from`), not from this send: a job told to close is still on it.
   const overTime = () => clock !== null && Date.parse(now()) - clock.from >= clock.ms;
@@ -258,6 +271,23 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     own.abort();
     run?.cancel().catch(() => {});
   };
+  // The silence a run is ended for: counted again from every sign of life, and never while a tool of Sumo's is at work for
+  // the run — a command has limits of its own. `quiet` is what the wait on the SDK loses to when it comes.
+  let wentQuiet = false;
+  let hush = null;
+  let giveUp;
+  const quiet = new Promise((_, reject) => (giveUp = reject));
+  quiet.catch(() => {});
+  const lively = () => {
+    onAlive?.();
+    clearTimeout(hush);
+    hush = setTimeout(() => {
+      if (working.size > 0) return lively();
+      wentQuiet = true;
+      cancel('error');
+      giveUp(new Error(WENT_QUIET(idleMs)));
+    }, idleMs);
+  };
 
   // One call: refused once the run is stopping; else through the gate and the tool as on Claude, under the run's own signal,
   // its result watched as a round on Claude is, and the call and its answer joined to the conversation together.
@@ -267,7 +297,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     onTool?.(call);
     let out;
     try {
-      out = (await beforeTool?.(call, { signal: runSignal })) ?? (isMcpTool(call.name) ? await runMcpTool(call, { signal: runSignal }) : await runTool(call, ctx, { signal: runSignal, onOutput: onOutput && ((chunk) => onOutput(call, chunk)) }));
+      out = (await beforeTool?.(call, { signal: runSignal })) ?? (isMcpTool(call.name) ? await runMcpTool(call, { signal: runSignal, spill: ctx?.spill }) : await runTool(call, ctx, { signal: runSignal, onOutput: onOutput && ((chunk) => onOutput(call, chunk)) }));
     } catch (cause) {
       out = { content: `the tool failed: ${cause.message}`, isError: true };
     }
@@ -312,7 +342,8 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
           // An id the API takes (letters, digits, _ and -) and that no other call in the conversation has: the call joins it.
           const call = { id: `cursor_${randomUUID().replaceAll('-', '')}`, name, input: args ?? {} };
           const beside = Boolean(concurrent?.(call));
-          const turn = beside ? answer(call) : queue.then(() => answer(call));
+          lively();
+          const turn = (beside ? answer(call) : queue.then(() => answer(call))).finally(lively);
           if (!beside) queue = turn.catch(() => {});
           working.add(turn);
           turn.then(
@@ -352,6 +383,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
 
   // One request to the model ended: its row in the ledger, and the budget, the clock and the turn limit held against the job.
   const onDelta = ({ update }) => {
+    lively();
     if (update?.type !== 'model-call-completed' || !update.usage) return;
     turns++;
     const shaped = anthropicUsage(update.usage);
@@ -361,10 +393,12 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     totals.costUsd += costOf(params.model, shaped);
     totals.contextTokens = update.usage.inputTokens ?? 0;
     log({ ok: true, usage }, `turn ${turns} on Cursor`);
-    onUsage?.(totals);
+    onUsage?.(totals, turns);
     if (budget && spent() >= budget.usd) cancel('budget');
     if (overTime()) cancel('time');
     if (watch.outOfTurns(turns)) cancel('max_turns');
+    // Whatever the model asks next is the request after this one.
+    if (!stop) onRequest?.(turns + 1);
   };
 
   let agent;
@@ -372,6 +406,8 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     const told = params.messages.at(-1);
     run = await agent.send(said, { onDelta });
     agents.set(params, { agentId: agent.agentId, last: told, workspace: ctx.cwd });
+    onRequest?.(turns + 1);
+    lively();
   };
   const tools = cursorTools(params);
   const made = () => Agent.create({ apiKey, model, tools, local });
@@ -405,7 +441,11 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     for (;;) {
       if (stop) run.cancel().catch(() => {});
       let ran = '';
-      for await (const m of run.stream()) {
+      // Read one at a time, each wait lost to the silence when it comes: a stream that hangs is not waited on for ever.
+      const stream = run.stream()[Symbol.asyncIterator]();
+      for (let next = await Promise.race([stream.next(), quiet]); !next.done; next = await Promise.race([stream.next(), quiet])) {
+        const m = next.value;
+        lively();
         if (m.type === 'assistant') {
           const said = (m.message?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
           if (said) {
@@ -415,7 +455,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
           }
         }
       }
-      const result = await run.wait();
+      const result = await Promise.race([run.wait(), quiet]);
       if (result.status === 'error' && !stop) {
         await drain();
         const why = describeCursorError(result.error ?? 'the run failed');
@@ -439,11 +479,12 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     return { turns, stop: stop ?? 'end_turn', stopDetail, error: null, text: reply, totals, toldLast: watch.toldLast };
   } catch (cause) {
     await drain();
-    if (stop) return { turns, stop, stopDetail, error: null, text, totals, toldLast: watch.toldLast };
+    if (stop && !wentQuiet) return { turns, stop, stopDetail, error: null, text, totals, toldLast: watch.toldLast };
     const why = describeCursorError(cause);
     log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns + 1}: ${why}`);
     return { turns, stop: 'error', error: why, text, totals, toldLast: watch.toldLast };
   } finally {
+    clearTimeout(hush);
     signal?.removeEventListener('abort', onAbort);
     await drain();
     agent.close?.();

@@ -35,7 +35,7 @@ test('the chat is given a tool of its own for its jobs, beside delegate: one too
   assert.match(JOB_TOOL.description, /A check that failed or could not be compared, or tests the job itself changed, is never yours to accept: that is the user's/);
 });
 
-test('`job` status says where every open job stands in a line or two: at work with how long, its requests, cost and last call; waiting on its question; queued after another; made and not started', async () => {
+test('`job` status says where every open job stands in a line or two: at work with what it waits on, since when, and its meter against its limits; waiting on its question; queued after another; made and not started', async () => {
   await inHome(async ({ db, project }) => {
     project('simba');
     // Two from another time: one that stopped on a question, one made and never run.
@@ -62,8 +62,8 @@ test('`job` status says where every open job stands in a line or two: at work wi
     const route = `${getJob(db, 3).model}/${getJob(db, 3).effort}`;
     assert.equal(lines[0], `j${waiting} scout · simba · ${route} — "pick a store": waiting on a question: sqlite or a flat file? The code uses neither yet.`);
     assert.equal(lines[1], `j${idle} scout · simba · ${route} — "never run": not started`);
-    assert.match(lines[2], new RegExp(`^j3 scout · simba · ${route} — "look around": running \\d+s · 1 request · \\$0\\.00$`));
-    assert.equal(lines[3], '   now: $ echo looking · note: the config is read; next: the loader');
+    assert.match(lines[2], new RegExp(`^j3 scout · simba · ${route} — "look around": running — model: request 2 \\(\\d+s\\) · req 1/150 · \\$0\\.00/\\$10\\.00 · 0/60 min$`));
+    assert.equal(lines[3], '   note: the config is read; next: the loader');
     assert.equal(lines[4], `j4 scout · simba · ${route} — "then compare": queued after j3`);
     assert.equal(lines[5], 'at work here: j3 (4 at most) · queued here: j4');
     assert.equal(lines.length, 6);

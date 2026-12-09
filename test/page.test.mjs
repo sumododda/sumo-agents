@@ -28,7 +28,7 @@ function raw(url, { method = 'GET', headers = {}, body } = {}) {
 
 const post = (url, data) => raw(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data ?? {}) });
 
-/** A home with one global preference, one project decision and one guess waiting for a yes or no. */
+/** A home with one global rule, one project fact and one guess waiting for a yes or no. */
 async function withPage(fn) {
   await withHome(freshHome(), {}, async () => {
     const db = openDb();
@@ -36,9 +36,9 @@ async function withPage(fn) {
     try {
       const project = mkdtempSync(join(tmpdir(), 'sumo-page-project-'));
       addProject(db, project, { slug: 'simba' });
-      const pref = add(db, { type: 'preference', body: 'keep pull requests small', topic: 'git' }).memory;
-      const dec = add(db, { type: 'decision', body: 'simba ships on fridays', project: 'simba' }).memory;
-      const guess = add(db, { type: 'preference', body: 'prefers tabs over spaces', heldFor: 'shell' }).memory;
+      const pref = add(db, { type: 'rule', body: 'keep pull requests small', topic: 'pull-request-size' }).memory;
+      const dec = add(db, { type: 'fact', body: 'simba ships on fridays', project: 'simba' }).memory;
+      const guess = add(db, { type: 'rule', body: 'prefers tabs over spaces', heldFor: 'shell' }).memory;
       await fn({ db, page, pref, dec, guess });
     } finally {
       await page.close();
@@ -60,7 +60,20 @@ test('the page shows what is remembered, by project, and what waits for a yes or
     assert.equal(byId.get(dec.id).scope, 'project:simba');
     assert.equal(byId.get(guess.id).state, 'unconfirmed');
     assert.equal(data.projects.find((p) => p.slug === 'simba').slug, 'simba');
-    assert.deepEqual(data.sections.map(([type]) => type), ['preference', 'decision', 'fact', 'gotcha', 'procedure']);
+    assert.deepEqual(data.sections.map(([type]) => type), ['rule', 'fact', 'procedure']);
+  });
+});
+
+test('a memory that waits to take the place of another is shown with it: a yes on the page is a yes to both', async () => {
+  await withPage(async ({ db, page, pref, guess }) => {
+    const waits = add(db, { type: 'rule', body: 'pull requests may be any size', heldFor: 'own', supersedes: pref.id }).memory;
+    const data = JSON.parse((await raw(`${page.url}memories`)).text);
+    const byId = new Map(data.memories.map((m) => [m.id, m]));
+    assert.deepEqual(byId.get(waits.id).replaces, { id: pref.id, body: 'keep pull requests small' });
+    assert.equal(byId.get(guess.id).replaces, undefined, 'one that replaces nothing says nothing of it');
+    assert.equal(get(db, pref.id).state, 'active', 'until the yes, the one there stands');
+    assert.equal((await post(`${page.url}memories/${waits.id}/confirm`)).status, 200);
+    assert.deepEqual([get(db, pref.id).state, get(db, pref.id).superseded_by, get(db, waits.id).state], ['superseded', waits.id, 'active']);
   });
 });
 
@@ -88,7 +101,7 @@ test('yes, no, an edit and forget from the page change the store as the commands
     const fresh = JSON.parse(edited.text).memory;
     assert.equal(fresh.body, 'simba ships on thursdays');
     assert.equal(fresh.scope, 'project:simba', 'an edit stays where the memory was');
-    assert.equal(fresh.type, 'decision');
+    assert.equal(fresh.type, 'fact');
     assert.equal(fresh.provenance, 'stated');
     assert.equal(get(db, dec.id).state, 'superseded');
     assert.deepEqual(history(db, fresh.id).map((m) => m.id), [dec.id, fresh.id]);
@@ -187,7 +200,7 @@ test('an edit on the page is the user keeping a memory in their own words: it ne
     const version = extractorVersion(db);
     db.prepare(`INSERT INTO sessions (id, harness, started_at) VALUES ('s', 'claude', '2026-11-01T00:00:00.000Z')`).run();
     const run = Number(db.prepare(`INSERT INTO extractions (session_id, extractor_version, status, attempts, started_at) VALUES ('s', ?, 'ok', 1, '2026-11-01T00:00:00.000Z')`).run(version).lastInsertRowid);
-    const filed = Array.from({ length: 10 }, (_, i) => add(db, { type: 'preference', body: `ok so / from now on always use tool${i} for builds`, provenance: 'stated', writtenBy: 'scribe', derivedBy: version, runId: run }).memory);
+    const filed = Array.from({ length: 10 }, (_, i) => add(db, { type: 'rule', body: `ok so / from now on always use tool${i} for builds`, provenance: 'stated', writtenBy: 'scribe', derivedBy: version, runId: run }).memory);
     // The user tidies the wording of six of them, and keeps every one.
     for (const m of filed.slice(0, 6)) assert.equal((await post(`${page.url}memories/${m.id}/edit`, { body: m.body.replace('ok so / from now on a', 'A') })).status, 200);
     const filing = filingState(db);

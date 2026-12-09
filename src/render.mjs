@@ -5,8 +5,9 @@
 
 import { clip, localDay, localMinute } from './text.mjs';
 
-const TYPE_TAG = { preference: 'pref', fact: 'fact', decision: 'dec', gotcha: 'gotcha', procedure: 'proc' };
-const LINE_BODY_MAX = 160;
+const TYPE_TAG = { rule: 'rule', fact: 'fact', procedure: 'proc' };
+/** A memory's sentence fits its line whole (SENTENCE_MAX in apply.mjs); one from before the limit is clipped, and `sumo show` has the rest. */
+const LINE_BODY_MAX = 200;
 
 export function scopeLabel(scope) {
   return scope === 'global' ? 'global' : scope.slice('project:'.length);
@@ -20,24 +21,29 @@ function tags(m) {
   return `[${parts.join('·')}]`;
 }
 
-/** One memory, one line: `m12 [pref·simba·stated] never push to main`. */
+/** One memory, one line: `m12 [rule·simba·stated] never push to main`. */
 export function line(m) {
   const what = m.type === 'procedure' ? `"${m.title}"${m.cue ? ` — when: ${m.cue}` : ''}` : clip(m.body, LINE_BODY_MAX);
   return `m${m.id} ${tags(m)} ${what}`;
 }
 
-/** Everything about one memory, body in full. */
-export function detail(m) {
+/**
+ * Everything about one memory: its sentence in full, and the evidence for it — the user's words it was drawn from,
+ * the turn they were typed in and the day. `turnKept` says whether the journal still holds that turn (it keeps thirty
+ * days; the quote stays with the memory); `archivedFor` why it was put away.
+ */
+export function detail(m, { turnKept = true, archivedFor = null } = {}) {
   const out = [`m${m.id} ${tags(m)}${m.type === 'procedure' ? ` "${m.title}"` : ''}`];
   if (m.cue) out.push(`when: ${m.cue}`);
   if (m.gate) out.push(`gate: ${m.gate}   (shell commands matching this wait until these steps have been shown)`);
   if (m.topic) out.push(`topic: ${m.topic}`);
   if (m.keys) out.push(`keys: ${m.keys}   (search terms the writer added — not the user's words)`);
-  out.push(`since: ${localDay(m.valid_from)}${m.invalid_at ? ` · until: ${localDay(m.invalid_at)}` : ''}`);
+  out.push(`said: ${localDay(m.valid_from)}${m.invalid_at ? ` · until: ${localDay(m.invalid_at)}` : ''}`);
   if (m.superseded_by !== null) out.push(`superseded by: m${m.superseded_by}`);
-  // The turn it was drawn from, as it is opened: the words a memory rests on are one command away.
-  if (m.source_turn !== null && m.source_turn !== undefined) out.push(`from: t${m.source_turn} (sumo show t${m.source_turn})`);
-  if (m.source_quote) out.push(`quote: "${m.source_quote}"`);
+  if (m.state === 'archived') out.push(`archived: ${archivedFor ?? 'put away'} — sumo confirm m${m.id} brings it back`);
+  if (m.source_quote) out.push(`quote: "${m.source_quote}"   (the user's words it was drawn from)`);
+  // The turn it was drawn from, as it is opened: the words a memory rests on are one command away while the journal keeps them.
+  if (m.source_turn !== null && m.source_turn !== undefined) out.push(turnKept ? `from: t${m.source_turn} (sumo show t${m.source_turn})` : `from: t${m.source_turn}, no longer in the journal — it keeps thirty days`);
   out.push(`written by: ${m.written_by}`, '', m.body);
   return out.join('\n');
 }

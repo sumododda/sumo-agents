@@ -121,9 +121,9 @@ test('the model is shown the tidied output, with the way to a line cut short; th
   const script = join(root, 'print.mjs');
   writeFileSync(script, "process.stdout.write('p 1%\\rp 2%\\rp 3%\\n' + 'the same line\\n'.repeat(5) + 'b'.repeat(2500) + '\\nend\\n');\n");
   const out = await runBash({ command: `${JSON.stringify(process.execPath)} print.mjs` }, { ...ctx, env: childEnv({ PATH: process.env.PATH }), spill, sandbox: false });
-  const file = /\[a line cut short is whole in (\S+)\]$/.exec(out.content)?.[1];
+  const file = /\[a line cut short is whole in (\S+) \(10 lines\)\]$/.exec(out.content)?.[1];
   assert.ok(file?.startsWith(`${spill}/`), out.content);
-  assert.equal(out.content, `p 3%\nthe same line\n[… the same line 4 more times]\n${'b'.repeat(2000)}[… 500 chars cut]\nend\n[a line cut short is whole in ${file}]`);
+  assert.equal(out.content, `p 3%\nthe same line\n[… the same line 4 more times]\n${'b'.repeat(2000)}[… 500 chars cut]\nend\n[a line cut short is whole in ${file} (10 lines)]`);
   // Every frame — a line of its own there, as every carriage return is once secrets are looked for — every line, and the whole of the long one.
   assert.equal(readFileSync(file, 'utf8'), `p 1%\np 2%\np 3%\n${'the same line\n'.repeat(5)}${'b'.repeat(2500)}\nend`);
 

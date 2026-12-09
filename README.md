@@ -4,8 +4,9 @@ A coding agent you talk to from one place. It works across every project on your
 you tell it, and hands big work to background jobs that are checked before they can say they are done.
 
 - **One chat for everything.** Mention a project by name; Sumo finds it on disk and works there.
-- **Memory that lasts.** Your preferences, project rules and where you left off are kept locally and
-  loaded into every new session. You never explain the same thing twice.
+- **Memory that lasts, and stays small.** Your rules — how you want things done — and where you left off are
+  kept locally and loaded into every new session; facts are looked up when they are needed. You never explain
+  the same thing twice.
 - **Background jobs.** Big, parallel or reading-heavy work goes to scout, worker and reviewer jobs. A
   cheap model sorts each one and code picks the cheapest model and effort that published benchmarks score high
   enough for it, so the dearest model is never the default.
@@ -35,19 +36,34 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 
 - Just talk. Name the project you mean; the first time, Sumo confirms its path and registers it. Started inside a
   registered project, the chat works there from the start.
-- Say how you like things done. "Always run the linter before you commit" is remembered in your words and
-  loaded next time. Nothing is kept as a guess: what cannot be found in your own words is not filed. What the
-  model saved without your saying it, or learned while reading the web or an MCP server, is put to you on the
-  screen the moment it is held, whole (`Keep this in memory?`: `y` keeps it as yours, `n` rejects it); left
-  unanswered it is asked in sessions about that project, for two weeks, then waits on the memory page (`/memory`).
-- Everything you say and every answer is kept whole in a journal on this machine, and `sumo search` looks in
-  memories first, then in those conversations. Memory looks after itself, in one background pass on the local
-  model: when a conversation is over it files what you stated, in your words; once a week it also goes over
-  memory and raises two memories that say one thing, or cannot both be true, for you to settle. A project's
-  facts are read again when its files change. A trap an agent filed that nobody was shown in 45 days is let go,
-  history kept. `sumo memory status` says how it is doing, `sumo memory check` tests it, and `sumo memory run
-  --tidy` tidies now. Memory hears sumo's chat only: nothing said in another tool is kept, and what a model
-  there saves with `sumo add` is held until you confirm it — in the chat, or with `sumo confirm <id>` at your terminal.
+- Say how you like things done. "Always run the linter before you commit" becomes a **rule**: one clean sentence
+  the filing model writes, bounded by your words and kept with them — the quote is yours, exact — and loaded at the
+  start of every session, every rule, whole.
+  Something true to know ("the staging database is on port 5433") becomes a **fact**: never loaded, found by
+  `sumo search` when a question would otherwise be asked. Only what you plainly state to last is filed, and
+  nothing is kept as a guess: a sentence whose quote is not in what you typed is dropped, and so is one that says a
+  word or a number your turn does not, turns a "never" round, asks, or orders work. That bounds a sentence; it does
+  not prove it says what you meant, so `sumo show <id>` shows the sentence beside your words, the turn and the day.
+- What waits for you is put to you on the screen, whole, the moment it is held (`y` keeps it as yours, `n`
+  rejects it): what the model saved without your saying it, what a job learned while reading the web or an MCP
+  server, a new statement on a matter one of your own memories settles (shown with it: `Replace this memory?`),
+  and a memory whose scope is full of your own. Left unanswered it is asked in sessions about that project, for
+  two weeks, then waits on the memory page (`/memory`).
+- Memory has a size. A scope — everything, or one project — holds 30 rules and 50 facts; a new statement on a
+  topic takes the place of the one memory the pass derived on it; a fact the pass derived that nobody was shown
+  in 60 days is archived, and so is the least used derived one when a full scope takes another. Archived is not
+  deleted: `sumo search --archived` finds it and `sumo confirm <id>` brings it back. Nothing you wrote, confirmed
+  or pinned is ever put away — for its age, or to make room. A job is handed, with its brief, the project's facts
+  its task calls up. The journal of what was said is kept 30 days (`sumo search --turns`).
+- Memory looks after itself, in one background pass on the model you pick: when a conversation is over it files
+  what you stated; once a week it archives, prunes the journal and fills in topics and search terms. A project's
+  facts are read again when its files change. `sumo memory status` says how it is doing, `sumo memory check`
+  tests it, and `sumo memory run --tidy` tidies now. Memory hears sumo's chat only: nothing said in another tool
+  is kept, and what a model there saves with `sumo add` is held until you confirm it — in the chat, or with
+  `sumo confirm <id>` at your terminal.
+- Coming from an earlier Sumo: the upgrade carries every memory over and loses none, and `sumo memory adopt`
+  then sorts them into rules and facts — it writes a plan you read and edit, and `sumo memory adopt --apply
+  <plan>` does what the plan says after your yes. Until then nothing is archived or pruned.
 - `/fix`, `/feature` and `/review` load a short written procedure for that kind of work. They also load on
   their own when your message asks for one.
 - Big work is delegated without being asked. A row for the job appears under the box, you keep talking,
@@ -97,8 +113,11 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   do instead. Questions from several jobs queue, and the one shown says how many wait behind it.
 - The agent's shell gets your whole environment except Sumo's own credentials, Anthropic's and `CURSOR_API_KEY`,
   which are also redacted by their value wherever they would be written. It never waits on a prompt,
-  stops a command silent for 2 minutes (`timeout 600 <cmd>` asks for longer), and runs a command ending in
-  `&` in the background with its own log.
+  stops a command after 9 minutes or 2 of silence — `timeout 1200 <cmd>` asks for longer, up to 30 minutes of
+  either, and the line that says a command was stopped names the one to run again — and runs a command ending
+  in `&` in the background with its own log. An output too long to show is kept whole, without its secrets, in a
+  file the result names with its line count (`~/.sumo-agents/logs/output`, or the job's own folder; 40 files,
+  64 MB and a week at most), so the model searches it instead of running the command again.
 - A worker's first DONE is answered with its task as a numbered checklist beside its change, one answer per
   item; the second runs your checks.
   A failed first attempt is retried once on the next model up, and risky work is reviewed, without asking.
@@ -110,6 +129,12 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   A job made in a project with no check says so when it is delegated, so the brief can name one.
 - A job's run stops at $10 or 60 minutes (`jobs.budget`, `jobs.minutes`). `sumo cost` shows where the money went,
   and why the cache was written again when it was.
+- A job at work always says what it is waiting on, and since when: its row in the chat, `sumo job list`, `show` and
+  `watch` read `model: request 12 (48s)`, `bash: npm test (3m12s, printed 4s ago)`, `checks: make check (3m12s)` or
+  `waiting on you: …`, with its meter beside it — `req 12/150 · $0.41/$10.00 · 7/60 min · ctx 48k`. The job is shown
+  the same meter every ten requests, and its limits in its brief. A reply that stops arriving is asked for again after
+  90 seconds of nothing, counted like any retry. A job with no sign of life for ten minutes is marked `stalled` on
+  its row, and the chat's model is told once, so it can stop it, tell it something, or leave it.
 - `/undo` restores the last editor turn. A file changed since it was written, by you or a formatter, is named and the
   turn kept; `/undo` again lets that turn go, keeps your file, and goes on to the turn before.
   `/diff` shows what the editor has changed since the session began, a changed region at a time, however many turns
@@ -117,7 +142,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 - `sumo completion zsh` prints a zsh completion for every command, its subcommands and options:
   `sumo completion zsh > ~/.zfunc/_sumo` (with `~/.zfunc` on `$fpath`), or `source <(sumo completion zsh)` in `~/.zshrc`.
 - `!command` in the chat runs a command yourself; one that fails is shown red with its exit code, and the model reads it.
-- Only your words become memory. Web pages, files and tool output are never filed as yours.
+- Nothing becomes memory without your own words behind it: the quote kept with each memory is yours, exact; the
+  sentence over it is a model's, held to that quote. Web pages, files and tool output are never filed as yours.
 - Sumo has no local model any more. Two small jobs it did are now calls to a model of yours, each picked on the settings
   page from the models that are on, and each the cheapest that is on until you pick: **Routing › Sorted by** sorts a job or a
   turn on auto (its kind, its size, whether it is risky), and **Memory › Filed by** files what you say and tidies memory.
@@ -132,7 +158,9 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   The sorting model sorts the work; code picks the cheapest model and effort, Claude's or Cursor's, that scores high enough, at the
   effort the work's size asks for. Harder, larger or risky work never gets a lower-scoring route than easier work of its kind, and a
   retry climbs above the route that failed, by a margin. A route is priced by what the benchmarks say a task on it costs, scaled
-  to what your own finished jobs cost; one they do not price, by its own jobs. A route your project's last five jobs of that kind went badly on is passed over
+  to what your own finished jobs cost; an effort they do not price is held between the efforts of its model they do, so more thought
+  never costs less. Work the sorter could not sort — it is an API call, and may be down — is routed all the same, as routine work in a
+  few files, and says so; a job routed that way is reviewed. A route your project's last five jobs of that kind went badly on is passed over
   while another clears the bar. `sumo models` shows the scores and every route says why; `sumo route explain <kind> <surface> [--risky]`
   prints the route code would pick for work sorted so, with no router asked and no job made; `/scorecard` shows each search, page and write as it
   happens, then the table. Without a scorecard the router picks Claude's models by its old rule, and the route's reason and `sumo models` say so —
@@ -163,7 +191,7 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   memory, lists each turn and reply that will go, and asks you to type its id (`--yes` in a script). A conversation
   that only mentions part of it stays: `sumo search "<words>" --turns` finds it, and `sumo forget --purge t12` erases
   that one turn or reply (`r3`) the same way.
-- `sumo pin <id>` puts a memory first where room is short (its project's card, the block a session starts with);
+- `sumo pin <id>` puts a rule first in the block and keeps a memory from ever being archived;
   `sumo unpin <id>` lets it go. Adding a sentence memory already holds adds nothing and names the one there. Every
   day memory shows, and `--since` and `--before`, are your own days, as the machine's clock has them.
 - `NO_COLOR=1` turns colour off everywhere, the chat screen included; the cursor in the box and the changed part of an
@@ -189,9 +217,9 @@ first. Piped, with a key (`sumo config jobs.review`) or `--json`, `sumo config` 
 | Jobs › Smallest model (`jobs.floor`) | `haiku` | The smallest model a job may run on, up the ladder: every model that has a price, cheapest first, as `sumo models` lists them. `sonnet` keeps every job off the models cheaper than Sonnet, `opus` off all but Opus and dearer. |
 | Jobs › Time limit (`jobs.minutes`) | `60` | Minutes one job may run before it is stopped; `0` for no limit. |
 | Jobs › Review (`jobs.review`) | `risky` | Which verified work gets a reviewer without asking: `risky`, `all` or `off`. |
-| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what lasts itself). Every pass is a paid call. |
+| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what you plainly state to last itself). Every pass is a paid call. |
 | Projects › New ones go in (`projects.home`) | `~` | Where new projects are created. |
-| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema. |
+| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema — nor can a Claude model the API does not list as holding one. |
 | Routing › Scorecard (`route.scorecard`) | `on` | With no scorecard to read, a chat has one written in the background and says what it cost. `off`: only when you ask. |
 | Shell › Network (`shell.network`) | `on` | `off` keeps the sandboxed shell to this machine. |
 | Shell › Sandbox (`shell.sandbox`) | `on` | The agent's shell in the macOS sandbox. Read when a chat or job starts. |

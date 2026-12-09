@@ -497,6 +497,23 @@ test("the model that sorts for routing and the one that files memory are picked 
   });
 });
 
+test('a model that is on and not known to hold an answer to a schema is shown among the choices and passed over, with why', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const db = openDb();
+    setMeta(db, 'models.listed', JSON.stringify({ claude: [{ id: 'claude-opus-4-6', label: 'Claude Opus 4.6', efforts: ['low', 'medium', 'high', 'max'] }, { id: 'claude-opus-4-8', label: 'Claude Opus 4.8', efforts: ['low', 'medium', 'high', 'max'], schema: true }], cursor: [] }));
+    for (const m of ['claude-opus-4-6', 'claude-opus-4-8']) setModel(db, m, true);
+    for (const m of ['sonnet', 'opus', 'fable']) setModel(db, m, false);
+    db.close();
+    const p = page();
+    onRow(p, 'Sorted by');
+    assert.match(shown(p, { columns: 140 }), /› Sorted by\s+‹ cheapest ›\s+cheapest · haiku · claude-opus-4-8 · claude-opus-4-6 \(no schema\)\s+│/);
+    press(p, 'right', 'right');
+    assert.equal(setting('route.model'), 'claude-opus-4-8');
+    p.key('right');
+    assert.equal(setting('route.model'), 'cheapest', '→ steps over the one that cannot take the question, round to the start');
+  });
+});
+
 test('a pick an older sumo stored, or one switched off since, shows as cheapest on the page', async () => {
   await withHome(freshHome(), {}, async () => {
     const db = openDb();

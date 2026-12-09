@@ -1,4 +1,4 @@
-// `sumo search` as it is typed and read: one list, each line saying what it is, when it was said, and the id that opens it.
+// `sumo search` as it is typed and read: the facts remembered — or, with --turns, the journal — each line saying what it is, when it was said, and the id that opens it.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,81 +18,74 @@ function talk(s, sessionId, lines) {
     });
   });
 }
-const missed = (s) => s.sql((db) => db.prepare('SELECT query FROM search_misses ORDER BY rowid').all().map((r) => r.query));
 
-test('a search answered by a memory prints it with its day, then a few marked lines of the conversations', () => {
+test('a search answered by a fact prints it with its id and its day, and nothing of the journal under it', () => {
   const s = sandbox();
-  s.sumo(['add', 'decision', 'the roadmap lives in the wiki']);
+  s.sumo(['add', 'fact', 'the roadmap lives in the wiki']);
   talk(s, 'one', [['you', 'where should the roadmap live, the repo or the wiki?'], ['sumo', 'The wiki: the roadmap changes more often than the code.']]);
   const lines = s.sumo(['search', 'roadmap wiki']).out.trim().split('\n');
-  assert.match(lines[0], /^m1 \[dec·global·stated\] the roadmap lives in the wiki · \d{4}-\d{2}-\d{2}$/);
-  assert.equal(lines[1], 'also said in the conversations (sumo show <id> opens one whole):');
-  assert.deepEqual(lines.slice(2).sort(), [
-    `r1 [sumo said] The wiki: the roadmap changes more often than the code. · ${DAY}`,
-    `t1 [you said] where should the roadmap live, the repo or the wiki? · ${DAY}`,
-  ]);
-  assert.deepEqual(missed(s), []);
+  assert.equal(lines.length, 1, 'the memory is the answer: what was said that day is not listed under it');
+  assert.match(lines[0], /^m1 \[fact·global·stated\] the roadmap lives in the wiki · \d{4}-\d{2}-\d{2}$/);
 });
 
-test('a search no memory answers is answered by the conversations, says so, and is not a miss; one that finds nothing anywhere is', () => {
+test('what was only said is not memory: a search says nothing in memory, and --turns finds where it was said', () => {
   const s = sandbox();
   talk(s, 'one', [['you', 'should the harness be rewritten in rust?'], ['sumo', 'Not yet: a rust rewrite buys startup time and costs the whole tool loop.']]);
-  const lines = s.sumo(['search', 'rust rewrite']).out.trim().split('\n');
-  assert.equal(lines[0], 'no memory of this — said in the conversations (sumo show <id> opens one whole):');
-  assert.deepEqual(lines.slice(1), [`r1 [sumo said] Not yet: a rust rewrite buys startup time and costs the whole tool loop. · ${DAY}`], 'only the line holding both words');
-  assert.deepEqual(missed(s), []);
-
-  assert.equal(s.sumo(['search', 'kubernetes']).out, 'nothing in memory for: kubernetes — nor in the conversations\n');
-  assert.deepEqual(missed(s), ['kubernetes']);
+  assert.equal(s.sumo(['search', 'rust rewrite']).out, 'nothing in memory for: rust rewrite\n', 'an explicit nothing, with no line of the journal offered in its place');
+  assert.deepEqual(s.sumo(['search', 'rust rewrite', '--turns']).out.trim().split('\n'), [`r1 [sumo said] Not yet: a rust rewrite buys startup time and costs the whole tool loop. · ${DAY}`], 'only the line holding both words');
+  assert.equal(s.sumo(['search', 'kubernetes']).out, 'nothing in memory for: kubernetes\n');
 });
 
-test('a line that shares one word of several is shown, called loose, and kept as a miss', () => {
+test('a line that shares one word of several is shown and called loose: no answer, and no use of the memory', () => {
   const s = sandbox();
-  s.sumo(['add', 'preference', 'never push to main; always open a pull request']);
+  s.sumo(['add', 'fact', 'never push to main; always open a pull request']);
   const out = s.sumo(['search', 'how should I be pushing changes']).out;
   const lines = out.trim().split('\n');
   assert.equal(lines[0], 'a loose match: no line holds two of these words — not an answer to rely on', 'said before what it shows, not after');
-  assert.match(lines[1], /^m1 \[pref·global·stated\] never push to main/);
+  assert.match(lines[1], /^m1 \[fact·global·stated\] never push to main/);
   assert.equal(lines[2], 'lines here holding each word: should 0 · pushing 1 · changes 0', 'and what the next search can be made of');
   assert.equal(s.sql((db) => db.prepare('SELECT hits FROM memories WHERE id = 1').get().hits), 0, 'a loose match is no use of the memory');
-  assert.deepEqual(missed(s), ['how should I be pushing changes']);
 });
 
-test('--turns is the conversations alone: both sides, no memory, no header, and its own word for nothing', () => {
+test('--turns is the journal alone: both sides, no memory, and its own word for nothing', () => {
   const s = sandbox();
   s.sumo(['add', 'fact', 'the release script signs the build']);
   talk(s, 'one', [['you', 'run the release script'], ['sumo', 'The release script finished: build signed.']]);
   const lines = s.sumo(['search', 'release script', '--turns']).out.trim().split('\n').sort();
   assert.deepEqual(lines, [`r1 [sumo said] The release script finished: build signed. · ${DAY}`, `t1 [you said] run the release script · ${DAY}`]);
-  assert.equal(s.sumo(['search', 'kubernetes', '--turns']).out, 'nothing in the conversations for: kubernetes\n');
-  assert.deepEqual(missed(s), [], 'nothing was asked of memory');
-  const refused = s.sumo(['search', 'release', '--turns', '--type', 'fact']);
-  assert.equal(refused.code, 2);
-  assert.match(refused.err, /--type picks a kind of memory, and --turns leaves memories out/);
+  assert.equal(s.sumo(['search', 'kubernetes', '--turns']).out, 'nothing in the journal for: kubernetes\n');
+  assert.equal(s.sql((db) => db.prepare('SELECT hits FROM memories WHERE id = 1').get().hits), 0, 'nothing was asked of memory');
+  for (const flag of [['--type', 'fact'], ['--archived'], ['--all']]) {
+    const refused = s.sumo(['search', 'release', '--turns', ...flag]);
+    assert.equal(refused.code, 2, flag[0]);
+    assert.match(refused.err, new RegExp(`${flag[0]} is about memories, and --turns searches the journal instead`));
+  }
 });
 
-test('what another project said is counted with its memories, and shown when the project is named', () => {
+test('what another project holds is counted, and shown when the project is named — its facts, and with --turns what was said there', () => {
   const s = sandbox();
   s.addProject('simba');
   s.sumo(['add', 'fact', 'simba staging certificate is a wildcard', '--project', 'simba']);
   talk(s, 'one', [['you', 'the staging certificate for simba expires in march', 'simba']]);
   const plain = s.sumo(['search', 'staging certificate']).out;
-  assert.equal(plain, 'nothing in memory for: staging certificate — nor in the conversations\nall the words: simba (2) — search there with --project simba\n', 'both words together are in simba: said, with the project to add');
-  assert.equal(s.sumo(['search', 'staging kubernetes']).out, 'nothing in memory for: staging kubernetes — nor in the conversations\nmatches in other projects, not shown: simba (2) — add --project <name> or --everywhere\n', 'one of the words there is only a count');
-  const named = s.sumo(['search', 'staging certificate', '--project', 'simba']).out;
-  assert.match(named, /^m1 \[fact·simba·stated\]/);
-  assert.match(named, /^t1 \[you said·simba\] the staging certificate for simba expires in march/m);
+  assert.equal(plain, 'nothing in memory for: staging certificate\nall the words: simba (1) — search there with --project simba\n', 'both words together are in simba: said, with the project to add');
+  assert.equal(s.sumo(['search', 'staging kubernetes']).out, 'nothing in memory for: staging kubernetes\nmatches in other projects, not shown: simba (1) — add --project <name> or --everywhere\n', 'one of the words there is only a count');
+  assert.match(s.sumo(['search', 'staging certificate', '--turns']).out, /^nothing in the journal for: staging certificate\nall the words: simba \(1\) /, 'the journal counts its own');
+  assert.match(s.sumo(['search', 'staging certificate', '--project', 'simba']).out, /^m1 \[fact·simba·stated\] simba staging certificate is a wildcard · \d{4}-\d\d-\d\d\n$/);
+  assert.match(s.sumo(['search', 'staging certificate', '--project', 'simba', '--turns']).out, /^t1 \[you said·simba\] the staging certificate for simba expires in march/);
 });
 
-test('--json is one object with its lists named: memories and conversations, each row with the id that opens it', () => {
+test('--json is one object with its lists named: memories — or with --turns the journal — each row with the id that opens it', () => {
   const s = sandbox();
-  s.sumo(['add', 'decision', 'the roadmap lives in the wiki']);
+  s.sumo(['add', 'fact', 'the roadmap lives in the wiki']);
+  s.sumo(['add', 'rule', 'keep the roadmap in the wiki up to date']);
   talk(s, 'one', [['you', 'put the roadmap in the wiki']]);
   const found = JSON.parse(s.sumo(['search', 'roadmap wiki', '--json']).out);
-  assert.deepEqual(Object.keys(found), ['memories', 'conversations', 'more', 'moreConversations', 'elsewhere', 'loose']);
-  assert.equal(found.memories[0].id, 1);
-  assert.deepEqual(found.conversations, [{ kind: 'turn', ref: 't1', id: 1, session_id: 'one', ts: `${DAY}T09:01:00.000Z`, project: null, full_len: 27, excerpt: 'put the roadmap in the wiki', held: 2 }]);
-  assert.deepEqual(Object.keys(JSON.parse(s.sumo(['search', 'roadmap wiki', '--turns', '--json']).out)), ['conversations', 'moreConversations', 'elsewhere']);
+  assert.deepEqual(Object.keys(found), ['memories', 'conversations', 'more', 'moreConversations', 'elsewhere', 'loose', 'rules'], 'a hint is named only when there is one: a rule holds the words');
+  assert.deepEqual([found.memories.map((m) => [m.id, m.type]), found.conversations, found.rules], [[[1, 'fact']], [], 1]);
+  const said = JSON.parse(s.sumo(['search', 'roadmap wiki', '--turns', '--json']).out);
+  assert.deepEqual(Object.keys(said), ['conversations', 'moreConversations', 'elsewhere']);
+  assert.deepEqual(said.conversations, [{ kind: 'turn', ref: 't1', id: 1, session_id: 'one', ts: `${DAY}T09:01:00.000Z`, project: null, full_len: 27, excerpt: 'put the roadmap in the wiki', held: 2 }]);
 });
 
 test('sumo show opens a turn or a reply whole, by the id a search printed, with what was said around it', () => {
@@ -108,7 +101,7 @@ test('sumo show opens a turn or a reply whole, by the id a search printed, with 
   assert.deepEqual(JSON.parse(s.sumo(['show', 't2', '--json']).out).turn.text, 'go ahead');
   const none = s.sumo(['show', 't99']);
   assert.equal(none.code, 1);
-  assert.match(none.err, /no turn t99 in the conversations/);
+  assert.match(none.err, /no turn t99 in the journal, which keeps 30 days — sumo search "<words>" --turns prints the ids it finds/);
 });
 
 test('a purge erases sumo\'s replies that said the purged words back — in its conversation and in any other — from the database files and the reply index too, and leaves the other replies', () => {
@@ -146,7 +139,7 @@ test('a loose match shows three lines at most, the same words said over and over
     ['you', 'lets rock'], ['sumo', 'The deploy is ready.'], ['you', 'lets rock'], ['sumo', 'The gateway restarted cleanly.'],
     ['you', 'lets rock'], ['sumo', 'A deploy went out at noon.'], ['you', 'rock the gateway config'], ['sumo', 'Nothing about a deploy today.'],
   ]);
-  const lines = s.sumo(['search', 'rock deploy kubernetes']).out.trim().split('\n');
+  const lines = s.sumo(['search', 'rock deploy kubernetes', '--turns']).out.trim().split('\n');
   assert.equal(lines[0], 'a loose match: no line holds two of these words — not an answer to rely on');
   assert.equal(lines.filter((l) => /^[tr]\d+ /.test(l)).length, 3);
   assert.equal(lines.filter((l) => / lets rock /.test(l)).length, 1, lines.join('\n'));
@@ -157,14 +150,14 @@ test('a loose match shows three lines at most, the same words said over and over
 
 test('a word in no line as typed is tried as the start of longer words and said so; a word one letter off is offered, never searched for', () => {
   const s = sandbox();
+  s.sumo(['add', 'fact', 'the scribe ran on Qwen3-4B until October']);
   talk(s, 'one', [['you', 'we use Qwen3-4B for the scribe'], ['sumo', 'The color theme of the ledger is set in tty.mjs.']]);
   const byStart = s.sumo(['search', 'qwen']).out.trim().split('\n');
   assert.equal(byStart[0], 'no line holds "qwen" as typed — these hold words that start with it:');
-  assert.match(byStart.at(-1), /^t1 \[you said\] we use Qwen3-4B for the scribe/);
-  assert.deepEqual(missed(s), [], 'found: not a miss');
+  assert.match(byStart.at(-1), /^m1 \[fact·global·stated\] the scribe ran on Qwen3-4B until October/);
+  assert.match(s.sumo(['search', 'qwen', '--turns']).out, /^no line holds "qwen" as typed — these hold words that start with it:\nt1 \[you said\] we use Qwen3-4B for the scribe/, 'the same of the journal');
 
-  assert.equal(s.sumo(['search', 'colour']).out, 'nothing in memory for: colour — nor in the conversations\ndid you mean: color (for "colour")? Nothing was searched for in its place\n');
-  assert.deepEqual(missed(s), ['colour'], 'a guess offered is still a miss');
+  assert.equal(s.sumo(['search', 'colour']).out, 'nothing in memory for: colour\ndid you mean: color (for "colour")? Nothing was searched for in its place\n', 'a word the journal holds is offered too');
   const json = JSON.parse(s.sumo(['search', 'colour', '--json']).out);
   assert.deepEqual(json.didYouMean, [{ word: 'colour', meant: 'color' }]);
   assert.equal(JSON.parse(s.sumo(['search', 'qwen', '--json']).out).prefix, true);
@@ -178,10 +171,9 @@ test('a day is the user\'s day: a memory said in the evening is dated that eveni
   s.sql((db) => db.prepare(`UPDATE memories SET created_at = '2026-11-29T01:30:00.000Z', valid_from = '2026-11-29T01:30:00.000Z'`).run());
   talk(s, 'late', [['you', 'the zebra crossing again']]);
   s.sql((db) => db.prepare(`UPDATE user_turns SET ts = '2026-11-29T01:31:00.000Z'`).run());
-  const found = s.sumo(['search', 'zebra crossing'], there).out;
-  assert.match(found, /^m1 \[fact·global·stated\] the zebra crossing is repainted in spring · 2026-11-28$/m);
-  assert.match(found, /^t1 \[you said\] the zebra crossing again · 2026-11-28$/m);
-  assert.match(s.sumo(['show', 'm1'], there).out, /^since: 2026-11-28$/m);
+  assert.match(s.sumo(['search', 'zebra crossing'], there).out, /^m1 \[fact·global·stated\] the zebra crossing is repainted in spring · 2026-11-28$/m);
+  assert.match(s.sumo(['search', 'zebra crossing', '--turns'], there).out, /^t1 \[you said\] the zebra crossing again · 2026-11-28$/m);
+  assert.match(s.sumo(['show', 'm1'], there).out, /^said: 2026-11-28$/m);
   assert.match(s.sumo(['history', 'm1'], there).out, /^m1 {2}2026-11-28 → /);
   assert.match(s.sumo(['search', 'zebra', '--since', '2026-11-28'], there).out, /^m1 /);
   assert.match(s.sumo(['search', 'zebra', '--before', '2026-11-29'], there).out, /^m1 /, 'said on the 28th, as they lived it');
@@ -199,7 +191,7 @@ test('a number written with dots is looked for whole: one address does not find 
   s.sumo(['add', 'fact', 'The deploy server is blekbox at 10.0.0.5']);
   s.sumo(['add', 'fact', 'the api targets python 3.12']);
   assert.match(s.sumo(['search', '10.0.0.5']).out, /^m1 /);
-  assert.equal(s.sumo(['search', '10.0.0.7']).out, 'nothing in memory for: 10.0.0.7 — nor in the conversations\n');
+  assert.equal(s.sumo(['search', '10.0.0.7']).out, 'nothing in memory for: 10.0.0.7\n');
   assert.match(s.sumo(['search', 'python 3.12']).out, /^m2 /);
   assert.doesNotMatch(s.sumo(['search', 'python 3.11']).out, /^m2 \[fact·global·stated\] the api targets python 3\.12 · \d{4}-\d\d-\d\d\n$/, 'not an answer for another version');
 });
@@ -217,7 +209,7 @@ test('a version and a date are looked for whole, with or without the v: 0.8.21 f
   assert.deepEqual(found('v0.3.0'), ['m3'], 'written without the v, asked for with it');
   assert.deepEqual(found('released v0.8.2'), ['m1']);
   assert.deepEqual(found('2026-11-19'), ['m1']);
-  assert.equal(s.sumo(['search', '2026-11-29']).out, 'nothing in memory for: 2026-11-29 — nor in the conversations\n', 'the year and the month alone are not the day');
+  assert.equal(s.sumo(['search', '2026-11-29']).out, 'nothing in memory for: 2026-11-29\n', 'the year and the month alone are not the day');
   assert.deepEqual(found('2026-11'), ['m1'], 'a month is asked for as a month');
 });
 

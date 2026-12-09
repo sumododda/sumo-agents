@@ -1,9 +1,8 @@
-import { LOOSE_BELOW, markHits, recordMiss, resolveProject, search } from './memory.mjs';
+import { LOOSE_BELOW, markHits, putAwayByItself, Refusal, resolveProject, revive, search } from './memory.mjs';
 import { searchJournal } from './sessions.mjs';
-import { distance, ftsWord, stem, words } from './text.mjs';
+import { foundLine, saidLine } from './render.mjs';
+import { distance, estimateTokens, ftsWord, stem, words } from './text.mjs';
 
-/** How many lines of the conversations follow memories that answered: the memories are the answer, these are where it was said. */
-const SAID_AFTER_MEMORIES = 3;
 const NONE = { results: [], hits: [], elsewhere: {}, more: 0, best: 0 };
 /** The three indexes a word can be in: memories, what the user said, what sumo answered — each with the table its text is in. */
 const INDEXES = [['memories_fts', 'memories', 'body'], ['user_turns_fts', 'user_turns', 'text'], ['replies_fts', 'replies', 'text']];
@@ -57,25 +56,26 @@ function meant(db, word) {
 }
 
 /**
- * The one search: memories first, then the conversations themselves — what the user typed and what sumo answered.
- * Only extracted facts used to be searched, and a topic talked through at length and never made a memory of was a
- * miss. All the words are tried first, across both; only when neither holds them all in scope is any word tried; and
- * only when no word typed is in scope as it stands, words starting with them ("qwen" finds "Qwen3-4B": `prefix`).
+ * The one search. It answers from memory, and with facts: rules are in the block a session starts with, so they are
+ * searched only when `type` asks for them outright, and the journal — what the user typed and what sumo answered,
+ * kept thirty days — only with `turns`. All the words are tried first; only when nothing in scope holds them all is
+ * any word tried; and only when no word typed is in scope as it stands, words starting with them ("qwen" finds
+ * "Qwen3-4B": `prefix`).
  *
- * When memories answer, a few lines of the conversations follow them; when none does, the conversations are the
- * answer and the search is not a miss. A miss is kept when nothing is shown, or when what is shown is `loose`: the
- * search had several words, fell back to any of them, and no line holds two. Memories shown count as used — not
- * those of a loose match, which answered nothing; rows of the conversations carry no such count.
+ * What is shown is `loose` when the search had several words, fell back to any of them, and no line holds two: one
+ * word in common is an accident, not an answer. Memories shown count as used — not those of a loose match. With
+ * `archived` the search is over what was put away, and finding one that sumo put away by itself — for its age, or a
+ * full scope — is the use that brings it back (`revived`, their ids); one the user dropped stays where they put it.
+ * `record: false` is a search nobody asked: nothing shown counts as used, and nothing comes back. `budget`, in tokens,
+ * holds what is answered to the lines that fit it, the best first and always one: the rest is counted with `more`.
  *
- * `turns` leaves memories out (and keeps no miss: nothing was asked of memory); `type` leaves the conversations out,
- * a type being a kind of memory. `record: false` is a search nobody asked — a replay, a check: nothing shown counts
- * as used and no miss is kept. The rest — `project`, `everywhere`, `all`, `since`, `before`, `limit` — is as
- * `memory.search` has it, and holds for both. Returns `{ memories, conversations, more, moreSaid, elsewhere, loose,
- * prefix, allElsewhere, byWord, didYouMean }`: `more` and `moreSaid` count what matched in scope and was not shown,
- * `elsewhere` what other projects hold, by scope. `allElsewhere` is what other projects hold with every word, when
- * nothing in scope does: the answer is there, and a count of any-word matches would not say so. For a search that
- * answered nothing, `byWord` is how many lines in scope hold each word (`[{ word, lines }]`, when it was loose) and
- * `didYouMean` a word one letter from each word no index holds (`[{ word, meant }]`).
+ * The rest — `project`, `everywhere`, `all`, `since`, `before`, `limit` — is as `memory.search` has it. Returns
+ * `{ memories, conversations, more, moreSaid, elsewhere, loose, prefix, allElsewhere, byWord, didYouMean, rules,
+ * archived, revived }`: `more` and `moreSaid` count what matched in scope and was not shown, `elsewhere` what other
+ * projects hold, by scope. `allElsewhere` is what other projects hold with every word, when nothing in scope does.
+ * For a search that answered nothing, `byWord` is how many lines in scope hold each word (when it was loose) and
+ * `didYouMean` a word one letter from each word no index holds. `rules` and `archived` count what holds every word
+ * among the rules and among what was put away, when facts in force were asked for: where else an answer may be.
  */
 export function searchAll(db, query, opts = {}) {
   const slug = opts.project ? resolveProject(db, opts.project) : null;
@@ -84,32 +84,50 @@ export function searchAll(db, query, opts = {}) {
   const { everywhere, since, before } = opts;
   const asked = [...new Set(words(query))];
   const several = asked.length > 1;
-  const inMemory = (text, terms, most) => (opts.turns ? NONE : search(db, text, { project: opts.project, type: opts.type, all: opts.all, everywhere, since, before, limit: most, now, terms, record: false }));
-  const inSaid = (text, terms, most) => (opts.type ? NONE : searchJournal(db, text, { terms, project: slug, everywhere, since, before, limit: most }));
-  const merged = (a, b) => Object.entries(b).reduce((sum, [scope, n]) => ({ ...sum, [scope]: (sum[scope] ?? 0) + n }), { ...a });
+  const inMemory = (text, terms, most, more = {}) => search(db, text, { project: opts.project, type: opts.type, all: opts.all, archived: opts.archived, everywhere, since, before, limit: most, now, terms, record: false, ...more });
+  const inSaid = (text, terms, most) => searchJournal(db, text, { terms, project: slug, everywhere, since, before, limit: most });
+  const look = opts.turns ? (text, terms, most) => ({ memories: NONE, said: inSaid(text, terms, most) }) : (text, terms, most) => ({ memories: inMemory(text, terms, most), said: NONE });
 
   let found = { memories: NONE, said: NONE, how: 'all' };
   let allElsewhere = {};
   for (const how of several ? ['all', 'any', 'prefix'] : ['all', 'prefix']) {
-    const memories = inMemory(query, how, limit);
-    const said = inSaid(query, how, memories.results.length > 0 ? Math.min(limit, SAID_AFTER_MEMORIES) : limit);
+    const { memories, said } = look(query, how, limit);
     const any = memories.results.length + said.hits.length > 0;
     // Words by how they start are a last try: finding nothing, they leave the counts of the words as typed standing.
     if (how !== 'prefix' || any) found = { memories, said, how };
-    if (how === 'all' && !any) allElsewhere = merged(memories.elsewhere, said.elsewhere);
+    if (how === 'all' && !any) allElsewhere = { ...memories.elsewhere, ...said.elsewhere };
     if (any) break;
   }
-  const { memories, said, how } = found;
+  const { how } = found;
+  // Cut to the budget before anything counts as shown: a line nobody was given was not used.
+  const fits = (rows, lineOf) => {
+    let used = 0;
+    return opts.budget === undefined ? rows : rows.filter((row, i) => (used += estimateTokens(lineOf(row)) + 1) <= opts.budget || i === 0);
+  };
+  const cut = (list, key, lineOf) => {
+    const fit = fits(list[key], lineOf);
+    return { ...list, [key]: fit, more: list.more + list[key].length - fit.length };
+  };
+  const memories = cut(found.memories, 'results', foundLine);
+  const said = cut(found.said, 'hits', saidLine);
   const shown = memories.results.length + said.hits.length;
   const loose = how !== 'all' && several && shown > 0 && Math.max(memories.best, said.best) < LOOSE_BELOW;
   const missed = shown === 0 || loose;
-  if (!opts.turns && opts.record !== false) {
-    if (!loose) markHits(db, memories.results.map((m) => m.id), now);
-    if (missed) recordMiss(db, query, everywhere ? 'everywhere' : slug ? `project:${slug}` : 'global', now);
+  const used = opts.record !== false && !loose ? memories.results : [];
+  markHits(db, used.filter((m) => m.state === 'active').map((m) => m.id), now);
+  const revived = [];
+  for (const m of used.filter((r) => r.state === 'archived' && putAwayByItself(db, r.id))) {
+    try {
+      revive(db, m.id, { now });
+      revived.push(m.id);
+    } catch (cause) {
+      // Its scope is full of the user's own: it stays put away, and `sumo confirm` says how to choose.
+      if (!(cause instanceof Refusal)) throw cause;
+    }
   }
   // What the next search can be made of: how many lines hold each word alone, and a word that may have been meant.
   const alone = (word) => {
-    const [m, t] = [inMemory(word, 'all', 1), inSaid(word, 'all', 1)];
+    const { memories: m, said: t } = look(word, 'all', 1);
     return m.results.length + m.more + t.hits.length + t.more;
   };
   const byWord = loose ? asked.map((word) => ({ word, lines: alone(word) })) : [];
@@ -118,6 +136,25 @@ export function searchAll(db, query, opts = {}) {
     const guess = known(db, word) ? null : meant(db, word);
     if (guess) didYouMean.push({ word, meant: guess });
   }
-  const elsewhere = merged(memories.elsewhere, said.elsewhere);
-  return { memories: memories.results, conversations: said.hits, more: memories.more, moreSaid: said.more, elsewhere, loose, prefix: how === 'prefix', allElsewhere: how === 'all' ? {} : allElsewhere, byWord, didYouMean };
+  // Where else every word stands, for a search of the facts in force: among the rules, and among what was put away.
+  const also = (more) => {
+    const there = inMemory(query, 'all', 1, more);
+    return there.results.length + there.more;
+  };
+  const plain = !opts.turns && !opts.type && !opts.all && !opts.archived;
+  return {
+    memories: memories.results.map((m) => (revived.includes(m.id) ? { ...m, state: 'active', invalid_at: null } : m)),
+    conversations: said.hits,
+    more: memories.more,
+    moreSaid: said.more,
+    elsewhere: { ...memories.elsewhere, ...said.elsewhere },
+    loose,
+    prefix: how === 'prefix',
+    allElsewhere: how === 'all' ? {} : allElsewhere,
+    byWord,
+    didYouMean,
+    rules: plain ? also({ type: 'rule' }) : 0,
+    archived: plain ? also({ archived: true }) : 0,
+    revived,
+  };
 }

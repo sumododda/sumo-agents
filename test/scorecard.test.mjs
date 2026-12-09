@@ -2,7 +2,7 @@
 // router — each source turned into places among Sumo's models before anything is averaged, and the route picked by code.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ import { costOf } from '../src/model.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
 import { chooseChatRoute, chooseRoute, EFFORTS, explainRoute, ledgerCost, pickRoute, routePolicy, routingBy } from '../src/route.mjs';
-import { activeScorecard, costSource, readWritten, refreshScorecard, routeScore, savedScorecard, scorecardLines, scorecardNews, scorecardReport, scorecardStanding, scorecardSummary, scorecardWriter, writeUnasked } from '../src/scorecard.mjs';
+import { activeScorecard, costSource, readWritten, refreshScorecard, routeScore, savedScorecard, scorecardAtStart, scorecardLines, scorecardNews, scorecardReport, scorecardStanding, scorecardSummary, scorecardWriter, writeUnasked } from '../src/scorecard.mjs';
 import { localMinute } from '../src/text.mjs';
 import { settingsPage } from '../src/settings.mjs';
 import { runUi } from '../src/ui.mjs';
@@ -803,8 +803,11 @@ test("with only Cursor's models on and a scorecard saved, a turn on auto is rout
   await withCard(WITH_CURSOR, async (db, { root }) => {
     setMeta(db, 'models.state', JSON.stringify(Object.fromEntries(['haiku', 'sonnet', 'opus', 'fable', 'composer', 'grok'].map((m) => [m, { on: ['composer', 'grok'].includes(m), note: 'set 2026-11-18' }]))));
     routerSays(join(root, 'router-answer.json'), { kind: 'mechanical', surface: 'one spot', risky: false, reason: 'a typo' });
-    // Sorting is asked of a Claude model, and none is on: said as that, with the switch, never as a route with no model in it.
-    await assert.rejects(chooseChatRoute(db, { project: null, text: 'fix the typo in the README heading' }), /^Error: the router failed: no Claude model is on — turn one on under API models, on the settings page \(sumo config\)$/);
+    // Sorting is asked of a Claude model, and none is on: the turn is routed all the same, unsorted, over Cursor's models, and says so.
+    const unsorted = await chooseChatRoute(db, { project: null, text: 'fix the typo in the README heading' });
+    assert.ok(['composer', 'grok'].includes(unsorted.model), unsorted.reason);
+    assert.match(unsorted.reason, /^not sorted — no Claude model is on — turn one on under API models, on the settings page \(sumo config\): taken as routine, in a few files; scorecard: routine, a few files needs /);
+    assert.equal(existsSync(join(root, 'router-saw.json')), false, 'nobody was asked');
     sorterOn(db);
     const turn = await chooseChatRoute(db, { project: null, text: 'fix the typo in the README heading' });
     assert.equal(`${turn.model}/${turn.effort}`, 'composer/low', turn.reason);
@@ -1449,5 +1452,99 @@ test("a route's own few jobs never make it cheaper than the routes the benchmark
     assert.match(pick('routine', 'many interacting parts').why, /sonnet\/high scores \d\.\d\d at \$\d+\.\d\d a job, from the benchmarks scaled to the ledger's \(×\d\.\d+\), the cheapest of 2 that do$/);
     const prices = ['low', 'medium', 'high'].map((effort) => Number(/at \$(\d+\.\d\d) a job/.exec(pickRoute({ card, usable: ['opus'], kind: 'mechanical', surface: 'one spot', lowest: effort, highest: effort, ledger }).why)[1]));
     assert.deepEqual([...prices].sort((a, b) => a - b), prices, `opus at low, medium, high: ${prices.join(', ')}`);
+  });
+});
+
+test('a scorecard file that is there and cannot be read is never written over unasked: the chat says so, and how to mend it or have it written again', async () => {
+  await withCard(null, async (db) => {
+    const AT = '2026-12-08T10:00:00.000Z';
+    // A hand's edit with a slip in it: the numbers in it are still the user's.
+    const mine = '{ "at": "2026-11-18T10:00:00.000Z", "sources": { "bench": { "entries": [ { "model": "opus", "effort": "high", "score": 0.9, } ] } } }';
+    writeFileSync(paths().scorecard, mine);
+    const standing = scorecardStanding(db, AT);
+    assert.equal(standing.write, false);
+    assert.equal(standing.line, `the scorecard file is there and cannot be read (it is not JSON), so routing goes by the rule — Sumo writes over nothing unasked: mend ${paths().scorecard} by hand, or sumo scorecard write, or /scorecard here, writes it again`);
+    assert.equal(await writeUnasked(db, { send: canned([reply('tool_use', [writeCall('w1', [CURSORBENCH])]), reply('end_turn', [])]).send, now: () => AT }), null);
+    assert.equal(readFileSync(paths().scorecard, 'utf8'), mine, 'as the user left it');
+    // Asked for, it is written again.
+    assert.equal((await refreshScorecard(db, { send: canned([reply('tool_use', [writeCall('w1', [CURSORBENCH])]), reply('end_turn', [])]).send, now: () => AT })).ok, true);
+    assert.ok(savedScorecard());
+  });
+});
+
+test('two unasked writings that fail in a row are the last Sumo starts by itself: the chat says so once, and only a writing that is asked for, and writes it, clears that', async () => {
+  await withCard(null, async (db) => {
+    const AT = '2026-12-08T10:00:00.000Z';
+    const later = (hours) => new Date(Date.parse(AT) + hours * 3_600_000).toISOString();
+    const failing = () => canned([reply('end_turn', [{ type: 'text', text: 'I could not reach the sources.' }])]).send;
+    assert.equal((await writeUnasked(db, { send: failing(), now: () => AT })).ok, false);
+    assert.equal(scorecardStanding(db, later(7)).write, true, 'one failure: tried again when six hours are up');
+    assert.equal((await writeUnasked(db, { send: failing(), now: () => later(7) })).ok, false);
+    scorecardNews(db);
+
+    // Days on, nothing more is started unasked — up to $5 a time, for ever, is not what "by itself" was for.
+    for (const hours of [8, 14, 200]) assert.equal(scorecardStanding(db, later(hours)).write, false, `${hours} hours on`);
+    assert.equal(await writeUnasked(db, { send: failing(), now: () => later(200) }), null);
+    const first = scorecardAtStart(db, later(14));
+    assert.equal(first.line, 'no scorecard to read: writing one failed twice in a row (fable/max finished without writing it), and Sumo will not try again by itself — sumo scorecard write, or /scorecard here, tries again · routing goes by the rule');
+    assert.deepEqual(scorecardAtStart(db, later(15)), { write: false, line: null }, 'said once');
+
+    // A writing asked for that fails too changes nothing; one that writes the file clears the count.
+    assert.equal((await refreshScorecard(db, { send: failing(), now: () => later(16) })).ok, false);
+    assert.equal(scorecardStanding(db, later(30)).write, false);
+    assert.equal((await refreshScorecard(db, { send: canned([reply('tool_use', [writeCall('w1', [CURSORBENCH])]), reply('end_turn', [])]).send, now: () => later(31) })).ok, true);
+    rmSync(paths().scorecard);
+    assert.deepEqual(scorecardStanding(db, later(32)), { write: true, line: null }, 'a fresh start');
+  });
+  // A writing asked for by hand that fails is no unasked failure: after it, and one unasked failure, Sumo still tries once more.
+  await withCard(null, async (db) => {
+    const AT = '2026-12-08T10:00:00.000Z';
+    const later = (hours) => new Date(Date.parse(AT) + hours * 3_600_000).toISOString();
+    const failing = () => canned([reply('end_turn', [{ type: 'text', text: 'No.' }])]).send;
+    await refreshScorecard(db, { send: failing(), now: () => AT });
+    await writeUnasked(db, { send: failing(), now: () => later(7) });
+    assert.equal(scorecardStanding(db, later(14)).write, true);
+    // A sumo that died while writing unasked is a failure of its own: with one before it, that makes two.
+    setMeta(db, 'scorecard.tried', JSON.stringify({ at: later(14), pid: 2 ** 22 + 4321, started: 'Tue Dec  8 10:00:00 2026', unasked: 1, asked: false }));
+    assert.equal(scorecardStanding(db, later(30)).write, false);
+    assert.match(scorecardAtStart(db, later(30)).line, /failed twice in a row \(the sumo writing it ended before it was written\)/);
+  });
+});
+
+test('a writing under way is the process that began it, not whichever process has its number now; and a writing that breaks still says what it spent', async () => {
+  await withCard(null, async (db) => {
+    const AT = '2026-12-08T10:00:00.000Z';
+    // This very process, alive — but not the one that wrote the record: it started at another time.
+    setMeta(db, 'scorecard.tried', JSON.stringify({ at: AT, pid: process.pid, started: 'Mon Jan  1 00:00:00 2001', unasked: 0, asked: true }));
+    assert.equal(scorecardStanding(db, AT).writing, undefined, 'a reused pid is not another sumo writing');
+    setMeta(db, 'scorecard.tried', '');
+
+    // The model is paid for a request, and then the writing breaks in Sumo's own hands.
+    const { send } = canned([reply('tool_use', [writeCall('w1', [CURSORBENCH])]), reply('end_turn', [])]);
+    const broke = await refreshScorecard(db, { send, now: () => AT, onResult: () => { throw new Error('the screen went away'); } });
+    assert.equal(broke.ok, false);
+    assert.match(broke.error, /the screen went away/);
+    const spent = db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM model_runs WHERE kind = 'scorecard'`).get().usd;
+    assert.ok(spent > 0, 'the request was billed');
+    assert.equal(broke.usd, spent, 'and the result carries it');
+    assert.match(scorecardSummary(broke), new RegExp(`— \\$${spent.toFixed(2)}$`));
+  });
+});
+
+test('a chat on a real terminal is the user\'s whatever its shell inherited: started where CLAUDECODE=1 is set, the writing it announces is done, not refused as a model\'s shell\'s', { timeout: 60_000 }, async () => {
+  // A real sumo is started here, with no credential and an API address nothing listens on: it fails at once, and says so.
+  const env = { SUMO_AGENTS_MODEL_CMD: '', SUMO_AGENTS_SPAWN_LOG: '', CLAUDECODE: '1', ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: '', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' };
+  await withHome(freshHome(), env, async () => {
+    const db = openDb();
+    try {
+      const notes = [];
+      const session = createChat(db, { model: 'opus', effort: 'high', cwd: tmpdir(), send: canned([]).send, watch: (e) => e.type === 'note' && notes.push(e.text), now: () => new Date().toISOString() });
+      session.scorecardUnasked({ lookMs: 50 });
+      assert.match(notes[0], /^no scorecard to read: fable\/max is writing one in the background/);
+      for (const end = Date.now() + 40_000; Date.now() < end && notes.length < 2; ) await new Promise((r) => setTimeout(r, 50));
+      assert.match(notes[1] ?? '', /^scorecard not written — .*credential/, 'the sumo it started tried, as the user\'s own would, and said how it went');
+    } finally {
+      db.close();
+    }
   });
 });

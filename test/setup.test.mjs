@@ -35,7 +35,7 @@ test('setup can be run again without changing anything', () => {
   const binDir = join(s.root, 'bin');
   mkdirSync(binDir);
   s.sumo(['setup', '--bin-dir', binDir]);
-  s.sumo(['add', 'preference', 'be concise']);
+  s.sumo(['add', 'fact', 'be concise']);
 
   const again = s.sumo(['setup', '--bin-dir', binDir]);
   assert.equal(again.code, 0, again.err);
@@ -264,7 +264,7 @@ test('config lists its sixteen settings by name, and an old one says what it bec
     ['model.source', /model\.source is no longer a setting: Sumo has no local model now/],
     ['model.repo', /model\.repo is no longer a setting: Sumo has no local model now/],
     ['model.file', /model\.file is no longer a setting: Sumo has no local model now/],
-    ['prime.budget', /prime\.budget is no longer a setting: .*800 tokens/],
+    ['prime.budget', /prime\.budget is no longer a setting: .*600 tokens/],
     ['scratch.days', /scratch\.days is no longer a setting: .*14 days/],
     ['jobs.escalate', /jobs\.escalate is no longer a setting: .*always retried once/],
     ['guides.auto', /guides\.auto is no longer a setting: .*always rides in/],

@@ -1,25 +1,41 @@
 import { createHash } from 'node:crypto';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { redact } from './redact.mjs';
-import { asTyped, cjkTerms, clip, containing, ftsAllQuery, ftsPrefixQuery, ftsQuery, ftsWord, overlap, stem, words } from './text.mjs';
+import { asTyped, cjkTerms, containing, ftsAllQuery, ftsPrefixQuery, ftsQuery, ftsWord, overlap, stem, words } from './text.mjs';
 import { matchWithin } from './workflows.mjs';
 
-/** How much of a search that found nothing is kept as the record of it. */
-const MISS_KEPT = 200;
 /** A search of several words that had to settle for any of them, and whose best result holds fewer of them than this, answered nothing. */
 export const LOOSE_BELOW = 2;
 
-const TYPES = ['preference', 'fact', 'decision', 'gotcha', 'procedure'];
+/**
+ * The two kinds of memory. A rule is how the user wants things done: every rule in force is in the block a session
+ * starts with, whole, and is never searched for. A fact is something true that the code cannot say — about the user,
+ * their setup, a project, a trap that cost time: never in the block, found by search when it is needed.
+ */
+export const KINDS = ['rule', 'fact'];
+/** A taught workflow is stored beside them, and is not a kind of memory: a title, a cue, steps, a gate (`sumo learn`). */
+const TYPES = [...KINDS, 'procedure'];
+/** The kinds from before there were two, as they are still typed: each is read as the kind it became. */
+export const OLD_KINDS = { preference: 'rule', decision: 'fact', gotcha: 'fact' };
+/**
+ * The most a scope holds of each kind — everything, or one project. A scope that is full takes a new memory by putting
+ * a derived one away (`roomFor`); what the user wrote, confirmed or pinned is never put away to make room.
+ */
+export const RULES_MAX = 30;
+export const FACTS_MAX = 50;
+const CAPS = { rule: RULES_MAX, fact: FACTS_MAX };
+/** A fact a pass derived that nobody was shown for this long is archived by the tidy. A rule does not age, nor does a fact of the user's own. */
+export const FACT_UNUSED_DAYS = 60;
 
-const IMPORTANCE = { preference: 0.8, procedure: 0.8, decision: 0.7, gotcha: 0.6, fact: 0.5 };
+const IMPORTANCE = { rule: 0.8, procedure: 0.8, fact: 0.6 };
 const PROVENANCE_WEIGHT = { stated: 1, observed: 0.9, scanned: 0.7, inferred: 0.5 };
 /**
  * Why a memory waits unconfirmed for the user: its conversation read the web or an MCP server ('outside', only the user
- * confirms), or the model saved from its shell what the user never typed ('shell').
+ * confirms); the model saved from its shell what is not shown to be the user's words ('shell'); the pass filed a
+ * statement on a matter one of the user's own memories already settles, which it never rewrites ('own'); or its scope
+ * is full of what only the user may let go ('full').
  */
-const HELD_FOR = ['outside', 'shell'];
-/** Days for a memory's rank to fall to 1/e. Absent means it does not age: a preference stays true until superseded. */
-const DECAY_DAYS = { fact: 365, gotcha: 365 };
+const HELD_FOR = ['outside', 'shell', 'own', 'full'];
 const PROJECT_MATCH_BOOST = 1.5;
 const OTHER_PROJECT_PENALTY = 0.5;
 const SIMILAR_OVERLAP = 0.5;
@@ -159,18 +175,20 @@ const WAITS_TO_REPLACE = 'replaces-on-yes';
  * Stores one memory. Returns it with any active memories that look like the
  * same statement, so the caller can supersede instead of piling up duplicates.
  * `derivedBy` is the extractor version that drew it from the journal (absent: primary, the user's to keep);
- * `runId` is the extractions row of the pass that filed it; `edit` says the memory it supersedes is this one reworded.
+ * `runId` is the extractions row of the pass that filed it; `edit` says the memory it supersedes is this one reworded;
+ * `saidAt` when the user said it, for one drawn from a turn. A scope at its cap takes it by putting a derived memory
+ * away (`archived`, its id) — or, with none to put away, holds it for the user (`full`). A topic another memory of
+ * its scope and kind holds is not given to it (`topicTaken`: that memory's id, and the topic): it is kept without one.
  */
 export function add(db, input) {
   if (!TYPES.includes(input.type)) {
     throw new UsageError(`unknown type "${input.type}" — one of: ${TYPES.join(', ')}`);
   }
   // Held for the user, and only for one of two reasons: nothing else is ever unconfirmed — a guess is not kept.
-  const heldFor = input.heldFor ?? null;
-  if (heldFor !== null && !HELD_FOR.includes(heldFor)) throw new UsageError(`unknown reason to hold a memory "${heldFor}" — one of: ${HELD_FOR.join(', ')}`);
-  const provenance = heldFor ? 'inferred' : (input.provenance ?? 'stated');
-  if (!(provenance in PROVENANCE_WEIGHT)) throw new UsageError(`unknown provenance "${provenance}"`);
-  if (provenance === 'inferred' && !heldFor) throw new UsageError('a guess is not kept: a memory is held for the user only with why (heldFor)');
+  const asked = input.heldFor ?? null;
+  if (asked !== null && !HELD_FOR.includes(asked)) throw new UsageError(`unknown reason to hold a memory "${asked}" — one of: ${HELD_FOR.join(', ')}`);
+  if (input.provenance !== undefined && !(input.provenance in PROVENANCE_WEIGHT)) throw new UsageError(`unknown provenance "${input.provenance}"`);
+  if (input.provenance === 'inferred' && !asked) throw new UsageError('a guess is not kept: a memory is held for the user only with why (heldFor)');
 
   const { text: body, redacted } = storedBody(input.type, input.body);
   if (!body) throw new UsageError('nothing to remember — the text is empty');
@@ -182,8 +200,15 @@ export function add(db, input) {
   const now = input.now ?? new Date().toISOString();
 
   return tx(db, () => {
+    const topic = input.topic?.trim().toLowerCase() || null;
     const replaced = input.supersedes === undefined ? null : requireActive(db, input.supersedes, 'superseded');
     const similar = replaced ? [] : findSimilar(db, { type: input.type, title: input.title, body, scope });
+    // One that takes the place of another of its kind and scope adds nothing there — a fact put in a rule's place
+    // adds a fact; one read off disk is the scanner's to keep.
+    const inPlace = replaced !== null && replaced.type === input.type && replaced.scope === scope;
+    const room = asked || inPlace || input.scanKey ? ROOM : roomFor(db, { type: input.type, scope }, now);
+    const heldFor = asked ?? (room.full ? 'full' : null);
+    const provenance = heldFor ? 'inferred' : (input.provenance ?? 'stated');
 
     const writer = input.writtenBy ?? 'chat-model';
     const runId = input.runId ?? null;
@@ -200,7 +225,8 @@ export function add(db, input) {
         input.cue?.trim() || null,
         gate,
         body,
-        input.topic?.trim().toLowerCase() || null,
+        // In force, a rule or fact gets its topic through the one door, once what it replaces has left (`setTopic`).
+        KINDS.includes(input.type) && !heldFor ? null : topic,
         storedKeys(input.keys, body),
         provenance,
         heldFor ? 'unconfirmed' : 'active',
@@ -211,7 +237,7 @@ export function add(db, input) {
         input.sourceSession ?? null,
         input.sourceTurn ?? null,
         input.sourceQuote ?? null,
-        now,
+        input.saidAt ?? now,
         now,
         // Null is what the user said to remember; a version is what an extractor drew from the journal, and may be rebuilt.
         input.derivedBy ?? null,
@@ -226,8 +252,10 @@ export function add(db, input) {
     if (replaced && heldFor) noteEvent(db, id, WAITS_TO_REPLACE, { actor: writer, runId, reason: `m${replaced.id}`, now });
     // An edit is the user keeping the memory in other words: its history says so, and it is never counted as thrown out.
     else if (replaced) markSuperseded(db, replaced.id, id, now, { actor: writer, runId, op: input.edit ? 'edited' : 'superseded' });
+    if (room.out) archive(db, room.out.id, { reason: FULL, runId, now });
+    const holder = KINDS.includes(input.type) && !heldFor && topic ? setTopic(db, id, topic) : null;
 
-    return { memory: get(db, id), similar, redacted, waitsToReplace: replaced && heldFor ? replaced.id : null };
+    return { memory: get(db, id), similar, redacted, waitsToReplace: replaced && heldFor ? replaced.id : null, archived: room.out?.id ?? null, full: room.full, topicTaken: holder === null ? null : { id: holder, topic } };
   });
 }
 
@@ -293,14 +321,11 @@ function findSimilar(db, { type, title, body, scope }) {
  * scanned fact would outrank the fuller sentence the user actually said. Damped
  * like this it still orders by relevance, but trust and scope can outweigh it.
  */
-export function score(row, { projectScope, now, bestRank }) {
+export function score(row, { projectScope, bestRank }) {
   const relevance = Math.sqrt(row.rank / bestRank); // bm25() is negative, most negative = best, so this is 0..1
   const scopeWeight =
     row.scope === projectScope ? PROJECT_MATCH_BOOST : row.scope === 'global' ? 1 : OTHER_PROJECT_PENALTY;
-  const decayDays = DECAY_DAYS[row.type];
-  const ageDays = (Date.parse(now) - Date.parse(row.valid_from)) / 86_400_000;
-  const decay = decayDays ? Math.exp(-Math.max(0, ageDays) / decayDays) : 1;
-  return relevance * scopeWeight * PROVENANCE_WEIGHT[row.provenance] * (0.5 + row.importance) * decay;
+  return relevance * scopeWeight * PROVENANCE_WEIGHT[row.provenance] * (0.5 + row.importance);
 }
 
 /** Memories put in front of someone count as used: where room is short, what is used often is shown first. */
@@ -387,17 +412,14 @@ function matching(db, query, how, filters, params) {
   return db.prepare(`SELECT m.*, -1.0 AS rank FROM memories m WHERE 1 = 1${holds}${also}`).all(...patterns, ...params);
 }
 
-/** Keeps the record of what a search could not answer: without secrets, and short — a pasted log is not a question worth keeping whole. */
-export function recordMiss(db, query, scope, now) {
-  db.prepare('INSERT INTO search_misses (ts, query, scope) VALUES (?, ?, ?)').run(now, clip(redact(query).text, MISS_KEPT), scope);
-}
-
 /**
- * Ranked search. Scope is `global` plus the named project; other projects stay
+ * Ranked search. It answers with facts: rules are in the block a session starts with and are not looked up, so they
+ * and workflows are searched only when `type` names them. What is in force is searched — or, with `archived`, only
+ * what was put away, rules and facts alike; with `all`, every state. Scope is `global` plus the named project; other projects stay
  * invisible unless `everywhere` is set — only their hit counts come back, so
  * the caller learns where to look without one project's memory leaking into
  * another's work. `record: false` is for a search nobody asked for, or one whose
- * caller decides what was shown: it counts no hits and keeps no misses.
+ * caller decides what was shown: it counts nothing as used.
  * `since` and `before` (ISO times) hold it to a time: since, what was said or
  * last changed — replaced, let go — at or after it; before, what was said before it.
  *
@@ -405,27 +427,24 @@ export function recordMiss(db, query, scope, now) {
  * (`fellBack`). `terms: 'all' | 'any'` asks for one of the two alone, and `'prefix'` for the words taken as the start
  * of longer ones. `best` is the most of the search's words one of the results holds, as the index holds them
  * (`wordsHeld`); a search of several words that fell back and whose best holds fewer than two is `loose`: something
- * is shown, and it is still kept as a miss — one word in common is an accident, not an answer — and what it shows
- * is not counted as used. Among any-word matches, a memory holding more of the words comes before one holding fewer.
+ * is shown — one word in common is an accident, not an answer — and what it shows is not counted as used. Among
+ * any-word matches, a memory holding more of the words comes before one holding fewer.
  */
 export function search(db, query, opts = {}) {
   if (!ftsQuery(query)) throw new UsageError('nothing to search for');
-  if (opts.type && !TYPES.includes(opts.type)) {
-    // Said as the user knows them: a procedure is a workflow everywhere they look.
-    throw new UsageError(`unknown type "${opts.type}" — one of: ${TYPES.map((t) => (t === 'procedure' ? 'workflow' : t)).join(', ')}`);
-  }
+  // Said as the user knows them: a procedure is a workflow everywhere they look.
+  if (opts.type && !TYPES.includes(opts.type)) throw new UsageError(`unknown type "${opts.type}" — one of: ${TYPES.map((t) => (t === 'procedure' ? 'workflow' : t)).join(', ')}`);
+  // Facts, unless a kind is named — and, of what was put away, rules too: a rule is in no block once it is archived.
+  const types = opts.type ? [opts.type] : opts.archived ? KINDS : ['fact'];
 
   const projectScope = opts.project ? scopeFor(db, opts.project) : null;
   const now = opts.now ?? new Date().toISOString();
   const limit = opts.limit ?? 8;
 
-  const where = [];
-  const params = [];
-  if (!opts.all) where.push(`m.state = 'active'`);
-  if (opts.type) {
-    where.push('m.type = ?');
-    params.push(opts.type);
-  }
+  const where = [`m.type IN (${types.map(() => '?').join(', ')})`];
+  const params = [...types];
+  if (opts.archived) where.push(`m.state = 'archived'`);
+  else if (!opts.all) where.push(`m.state = 'active'`);
   if (opts.since) {
     where.push('(m.created_at >= ? OR m.invalid_at >= ?)');
     params.push(opts.since, opts.since);
@@ -459,7 +478,7 @@ export function search(db, query, opts = {}) {
   // Not Math.min(...ranks): spread into arguments, a broad query's rows overflow the call stack.
   const bestRank = candidates.reduce((best, row) => Math.min(best, row.rank), Infinity);
   const results = candidates
-    .map((row) => ({ ...row, score: score(row, { projectScope, now, bestRank }) }))
+    .map((row) => ({ ...row, score: score(row, { projectScope, bestRank }) }))
     .sort((a, b) => holds(b) - holds(a) || b.score - a.score || b.id - a.id)
     .slice(0, limit);
 
@@ -471,13 +490,9 @@ export function search(db, query, opts = {}) {
   const loose = fellBack && results.length > 0 && best < LOOSE_BELOW;
   const found = { results, elsewhere, more, fellBack, best, loose };
 
-  if (opts.record === false) return found;
   // Shown to someone who asked: used. What was matched and left out for scope or room was not — nor what a loose
-  // match shows: one word in common is no use of a memory, and counted as one it kept a trap nobody needed from ever expiring.
-  if (!loose) markHits(db, results.map((r) => r.id), now);
-  // The record of what memory could not answer: the evidence for whether
-  // keyword search is enough or embeddings are ever worth adding.
-  if (results.length === 0 || loose) recordMiss(db, query, opts.everywhere ? 'everywhere' : (projectScope ?? 'global'), now);
+  // match shows: one word in common is no use of a memory, and counted as one it kept a fact nobody needed from ever being put away.
+  if (opts.record !== false && !loose) markHits(db, results.map((r) => r.id), now);
   return found;
 }
 
@@ -671,16 +686,23 @@ export function confirm(db, id, { byUser = true, now = new Date().toISOString(),
   // Held because what it says came from a page or an MCP server the model read: the model may not vouch for it.
   if (row.held_for === 'outside' && !byUser) throw new Refusal(`m${id} came from a conversation that read the web or an MCP server: only the user confirms it — on the memory page (/memory), or with sumo confirm in their own terminal`);
   return tx(db, () => {
+    // What it replaces makes its own room. Otherwise the scope's cap holds for a yes as for a save: a derived memory is
+    // put away for it, and where only the user's own are left the yes waits until they have let one go.
+    const room = waitsToReplace(db, id) ? ROOM : roomFor(db, row, now);
+    if (room.full) throw new Refusal(`m${id} still waits: ${scopeName(row.scope)} holds ${capOf(row.type)}, each one yours — let one go first (sumo forget <id>, or the memory page: sumo memory), then sumo confirm m${id}`);
+    if (room.out) archive(db, room.out.id, { reason: FULL, now });
+    // What it was saved to replace is replaced now — if that still stands: let go since, there is nothing to replace.
+    // `replace(old)` may say no: from the model's shell a memory of the user's own is not replaced on the model's word (`unreplaced`).
+    // It leaves before this one comes into force: the two may hold one topic, and a scope has one memory to a topic.
+    const old = waitsToReplace(db, id);
+    const done = old !== null && replace(old);
+    if (done) markSuperseded(db, old.id, id, now, { actor: byUser ? 'user' : 'model-shell' });
+    if (row.topic !== null && topicHolder(db, row) !== null) db.prepare('UPDATE memories SET topic = NULL WHERE id = ?').run(id);
     db.prepare(`UPDATE memories SET state = 'active', provenance = 'stated', derived_by = NULL WHERE id = ?`).run(id);
     // `yes`: the turn that was the user's yes, when the model's shell confirms on one — written here, so it answers nothing else.
     noteEvent(db, id, 'confirmed', { actor: byUser ? 'user' : 'model-shell', reason: yes === null ? null : `t${yes}`, now });
     // Confirmed because the user said it in a turn: kept with that turn, as a memory saved from one is.
     if (sourceTurn !== null && sourceTurn !== undefined) db.prepare('UPDATE memories SET source_session = ?, source_turn = ? WHERE id = ?').run(sourceSession ?? null, sourceTurn, id);
-    // What it was saved to replace is replaced now — if that still stands: let go since, there is nothing to replace.
-    // `replace(old)` may say no: from the model's shell a memory of the user's own is not replaced on the model's word (`unreplaced`).
-    const old = waitsToReplace(db, id);
-    const done = old !== null && replace(old);
-    if (done) markSuperseded(db, old.id, id, now, { actor: byUser ? 'user' : 'model-shell' });
     return { ...get(db, id), replaced: done ? old.id : null, unreplaced: old !== null && !done ? old.id : null };
   });
 }
@@ -702,13 +724,15 @@ export function setPinned(db, id, pinned, { actor, now = new Date().toISOString(
  * same sentence added again is the one there, not a second line of every block. Case stays — it can be a name's.
  */
 export function sameStatement(db, { type, body, project, which = 'active' }) {
+  // A rule and a fact that say the same sentence are one memory; a workflow is told apart by its title, never here.
+  const among = type === 'procedure' ? `type = 'procedure'` : `type != 'procedure'`;
   // Compared as a save is held against the user's message (`asTyped`): a copy in another case is the same copy.
   const mine = asTyped(storedBody(type, body).text);
   if (!mine) return null;
   // 'held': the copy the model's shell saved unsaid, still waiting for the user — saved again, it was asked about
   // again. 'rejected': the newest one the user said no to.
   const where = { active: `state = 'active'`, held: `state = 'unconfirmed' AND held_for = 'shell'`, rejected: `state = 'rejected'` }[which];
-  const rows = db.prepare(`SELECT * FROM memories WHERE ${where} AND type = ? AND scope = ? ORDER BY id`).all(type, scopeFor(db, project)).filter((m) => asTyped(m.body) === mine);
+  const rows = db.prepare(`SELECT * FROM memories WHERE ${where} AND ${among} AND scope = ? ORDER BY id`).all(scopeFor(db, project)).filter((m) => asTyped(m.body) === mine);
   return (which === 'rejected' ? rows.at(-1) : rows[0]) ?? null;
 }
 
@@ -743,6 +767,74 @@ export function replaceOnYes(db, id, oldId, { actor, now = new Date().toISOStrin
  */
 export const usersOwn = (row) => row?.state === 'active' && row.provenance === 'stated' && row.derived_by === null;
 
+/**
+ * The memory in force that holds a topic in a scope and kind, other than `id` — or null. One memory to a topic: it is
+ * what lets a new statement on a matter take the place of exactly the memory that says it.
+ */
+const topicHolder = (db, { id = null, scope, type, topic }) =>
+  db.prepare(`SELECT id FROM memories WHERE scope = ? AND type = ? AND topic = ? AND state = 'active' AND id IS NOT ? ORDER BY id LIMIT 1`).get(scope, type, topic, id)?.id ?? null;
+
+/**
+ * The one door through which a rule or fact in force is given a topic — the pass, a save, the tidy and an adoption all
+ * come through it. A topic another memory of the same scope and kind holds stays that one's: nothing is set, and its
+ * id is returned; null when the topic was set. The table holds the same line by an index of its own.
+ */
+function setTopic(db, id, topic) {
+  const row = get(db, id);
+  const holder = topicHolder(db, { ...row, topic });
+  if (holder === null) db.prepare('UPDATE memories SET topic = ? WHERE id = ?').run(topic, id);
+  return holder;
+}
+
+/**
+ * What the tidy's model gave a memory that had no topic or no search terms: each set only where the memory had none
+ * and — for the topic — no other holds it. Whatever was given, the memory has now been asked about, once: its history
+ * says so (`labelled`), and it is not put to the model again. Returns whether anything was set.
+ */
+export function label(db, id, { topic = null, keys = null, now = new Date().toISOString() }) {
+  const row = get(db, id);
+  return tx(db, () => {
+    const named = row.topic === null && topic !== null && setTopic(db, id, topic) === null;
+    const termed = row.keys === null && keys !== null;
+    if (termed) db.prepare('UPDATE memories SET keys = ? WHERE id = ?').run(keys, id);
+    noteEvent(db, id, LABELLED, { actor: 'dream', now });
+    return named || termed;
+  });
+}
+/** In a memory's history: the tidy asked the model for its topic and search terms. */
+const LABELLED = 'labelled';
+/** The rules and facts in force that have no topic or no search terms and were never asked about, oldest first. */
+export const unlabelled = (db) =>
+  db
+    .prepare(
+      `SELECT m.* FROM memories m WHERE m.state = 'active' AND m.scan_key IS NULL AND m.type != 'procedure' AND (m.keys IS NULL OR m.topic IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM memory_events e WHERE e.memory_id = m.id AND e.op = ?) ORDER BY m.id`,
+    )
+    .all(LABELLED);
+
+/** What the user wrote, confirmed or pinned: never rewritten, dropped or put away by code unasked. */
+export const theirs = (row) => row.derived_by === null || row.pinned === 1;
+
+/**
+ * A rule or fact filed under the other kind, or another topic, its words untouched (`sumo memory adopt`): its
+ * history says what it was. A topic of null leaves the one it has; one another memory holds is not taken from it.
+ */
+export function relabel(db, id, { type, topic = null, actor, now = new Date().toISOString() }) {
+  const row = requireActive(db, id, 'filed anew');
+  if (!KINDS.includes(type) || !KINDS.includes(row.type)) throw new UsageError(`m${id} is filed as a rule or a fact, not as "${type}"`);
+  if (row.type === type && (topic === null || topic === row.topic)) return row;
+  return tx(db, () => {
+    const wanted = topic ?? row.topic;
+    if (row.type !== type) {
+      // Under its new kind the topic is asked for afresh: another memory of that kind may hold it.
+      db.prepare('UPDATE memories SET type = ?, topic = NULL, importance = ? WHERE id = ?').run(type, IMPORTANCE[type], id);
+      noteEvent(db, id, 'retyped', { actor, reason: `was ${row.type}`, now });
+    }
+    if (wanted !== null && (row.type !== type || wanted !== row.topic)) setTopic(db, id, wanted);
+    return get(db, id);
+  });
+}
+
 /** What a held memory waits to replace once the user says yes: that memory, if it still stands, else null. */
 export function waitsToReplace(db, id) {
   const waited = db.prepare('SELECT reason FROM memory_events WHERE memory_id = ? AND op = ? ORDER BY id DESC LIMIT 1').get(id, WAITS_TO_REPLACE);
@@ -755,6 +847,7 @@ const RETIRE_ASKED = 'retire-asked';
 const RETIRE_APPROVED = 'retire-approved';
 /** How long a request waits for the user's answer: as long as the block asks about anything. */
 const REQUEST_DAYS = 14;
+const DAY_MS = 86_400_000;
 
 /** Writes down that the model's shell asked for `command` on a memory of the user's own — once while it waits. */
 export function askRetire(db, id, command, { now = new Date().toISOString() } = {}) {
@@ -784,7 +877,7 @@ export function retireAnswered(db, id, command, { now = new Date().toISOString()
  * The memory a turn of the user's was already the yes to, or null: the turn is written on what it answered, as `t12`,
  * so one yes answers one question.
  */
-export const yesTo = (db, turnId) => db.prepare(`SELECT memory_id AS id FROM memory_events WHERE reason = ? AND op IN ('confirmed', ?) ORDER BY id LIMIT 1`).get(`t${turnId}`, RETIRE_APPROVED)?.id ?? null;
+export const yesTo = (db, turnId) => db.prepare(`SELECT memory_id AS id FROM memory_events WHERE reason = ? AND op = 'confirmed' ORDER BY id LIMIT 1`).get(`t${turnId}`)?.id ?? null;
 
 /** The conversation a held memory was saved in, when that was written down (`heldIn` of `add`), or null. */
 export const heldIn = (db, id) => db.prepare('SELECT reason FROM memory_events WHERE memory_id = ? AND op = ? ORDER BY id DESC LIMIT 1').get(id, HELD_IN)?.reason ?? null;
@@ -799,22 +892,90 @@ export function reject(db, id, now = new Date().toISOString(), { actor } = {}) {
   });
 }
 
-/** How long a gotcha an agent filed may go unshown before it is let go. */
-export const GOTCHA_UNUSED_DAYS = 45;
-const DAY_MS = 86_400_000;
+/** Why a memory was put away, as its history says it: nobody was shown it in FACT_UNUSED_DAYS days, or its scope was full. */
+const UNUSED = 'unused';
+const FULL = 'full';
+/** Nothing to put away and nothing held: a scope with room, or a memory no cap counts. */
+const ROOM = { out: null, full: false };
+
+/** The memories a cap counts in a scope: of one kind, in force, and not read off the project's files — those are the scanner's. */
+const counted = (db, type, scope) => db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE type = ? AND scope = ? AND state = 'active' AND scan_key IS NULL`).get(type, scope).n;
 
 /**
- * Lets go of the traps agents filed that nobody was ever shown: observed, unpinned, no hits, older than
- * GOTCHA_UNUSED_DAYS. Let go the way `sumo forget` does — state `invalid`, the row and its history kept. What the user
- * said, pinned, or was shown is never touched. Returns how many went.
+ * What a new memory of this kind does to its scope: `{ out, full }`. With room, nothing. In a scope at its cap, `out`
+ * is the memory put away to make room — one a pass derived and the user never made their own, never a pinned one: of
+ * rules, one never used first (no session loaded it, though it has been there a day: one filed a moment ago has had
+ * no chance to be); then, and of facts, the least recently used. One in, one out: a
+ * scope over its cap from before the caps (`sumo memory adopt` settles that) does not grow, and is not emptied here.
+ * With nothing of the kind left but what the user wrote, confirmed or pinned, the scope is `full`: the new memory is
+ * held for them, and nothing of theirs is put away by code.
  */
-export function expireUnusedGotchas(db, now = new Date().toISOString()) {
-  const before = new Date(Date.parse(now) - GOTCHA_UNUSED_DAYS * DAY_MS).toISOString();
-  const unused = db
-    .prepare(`SELECT id FROM memories WHERE type = 'gotcha' AND state = 'active' AND provenance = 'observed' AND pinned = 0 AND hits = 0 AND created_at < ?`)
-    .all(before);
+function roomFor(db, { type, scope }, now) {
+  if (!(type in CAPS) || counted(db, type, scope) < CAPS[type]) return ROOM;
+  const out = db
+    .prepare(
+      `SELECT * FROM memories WHERE type = ? AND scope = ? AND state = 'active' AND scan_key IS NULL AND derived_by IS NOT NULL AND pinned = 0
+       ORDER BY (? = 'rule' AND hits = 0 AND created_at < ?) DESC, COALESCE(last_hit_at, created_at), id LIMIT 1`,
+    )
+    .get(type, scope, type, new Date(Date.parse(now) - DAY_MS).toISOString());
+  return { out: out ?? null, full: !out };
+}
+
+/** The kind's cap, said where a scope is full: "30 rules". */
+export const capOf = (type) => `${CAPS[type]} ${type}s`;
+
+/**
+ * Puts a memory away: `archived`, a state of its own — not deleted, not shown, not counted against a cap, found only
+ * with `sumo search --archived`. `reason` goes into its history: `unused`, `full`, or what `sumo memory adopt` gave.
+ */
+export function archive(db, id, { reason, actor, runId, now = new Date().toISOString() }) {
+  const row = requireActive(db, id, 'archived');
+  return tx(db, () => {
+    db.prepare(`UPDATE memories SET state = 'archived', invalid_at = ? WHERE id = ?`).run(now, id);
+    noteEvent(db, id, 'archived', { actor, runId, reason, now });
+    return { ...row, state: 'archived', invalid_at: now };
+  });
+}
+
+/** Why a memory was put away, as its history has it, or null. */
+export const archivedFor = (db, id) => db.prepare(`SELECT reason FROM memory_events WHERE memory_id = ? AND op = 'archived' ORDER BY id DESC LIMIT 1`).get(id)?.reason ?? null;
+
+/** Whether what put it away was sumo's own housekeeping — its age, a full scope — and not a choice the user made (`sumo memory adopt`). */
+export const putAwayByItself = (db, id) => [UNUSED, FULL].includes(archivedFor(db, id));
+
+/**
+ * Brings an archived memory back into force, used as of now. Its scope keeps its cap: where it is full, a derived
+ * memory is put away in its place, and where only the user's own are left it is refused, saying how to choose.
+ */
+export function revive(db, id, { actor, now = new Date().toISOString() } = {}) {
+  const row = get(db, id);
+  if (row.state !== 'archived') throw new Refusal(`m${id} is ${row.state} — only an archived memory is brought back`);
+  return tx(db, () => {
+    const room = roomFor(db, row, now);
+    if (room.full) throw new Refusal(`m${id} cannot come back: ${scopeName(row.scope)} already holds ${capOf(row.type)}, each one yours — let one go first (sumo forget <id>, or the memory page: sumo memory)`);
+    // Its topic may have been given to another while it was away: that one keeps it.
+    if (row.topic !== null && topicHolder(db, row) !== null) db.prepare('UPDATE memories SET topic = NULL WHERE id = ?').run(id);
+    db.prepare(`UPDATE memories SET state = 'active', invalid_at = NULL, hits = hits + 1, last_hit_at = ? WHERE id = ?`).run(now, id);
+    noteEvent(db, id, 'revived', { actor, now });
+    if (room.out) archive(db, room.out.id, { reason: FULL, now });
+    return { ...get(db, id), archived: room.out?.id ?? null };
+  });
+}
+
+/** A scope as a sentence names it. */
+const scopeName = (scope) => (scope === 'global' ? 'global memory' : scope.slice('project:'.length));
+
+/**
+ * Puts away the facts a pass derived that nobody was shown in FACT_UNUSED_DAYS days — found by a search, handed over
+ * before a question or to a job — counted from the day they were filed when never used. Never one the user typed,
+ * confirmed or pinned: theirs does not age out. Never a rule, a workflow or what was read off a project's files.
+ * Returns how many went.
+ */
+export function archiveUnused(db, now = new Date().toISOString()) {
+  const before = new Date(Date.parse(now) - FACT_UNUSED_DAYS * DAY_MS).toISOString();
+  const unused = db.prepare(`SELECT id FROM memories WHERE type = 'fact' AND state = 'active' AND scan_key IS NULL AND derived_by IS NOT NULL AND pinned = 0 AND COALESCE(last_hit_at, created_at) < ?`).all(before);
   tx(db, () => {
-    for (const { id } of unused) forget(db, id, { now, op: 'expired', reason: `never shown in ${GOTCHA_UNUSED_DAYS} days` });
+    for (const { id } of unused) archive(db, id, { reason: UNUSED, now });
   });
   return unused.length;
 }

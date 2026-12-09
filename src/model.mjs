@@ -106,14 +106,18 @@ function envelopeToResult(run, command) {
  * Every call is paid for, and its caller writes its row of the ledger under
  * its own kind (`logRun`): the router's `route`, the circling look's `circles`,
  * the memory pass's `scribe` and `dream`. `timeoutMs` is for a caller that
- * cannot wait three minutes. The database is taken and not read: every caller
- * has one in hand, and passes it as it always did.
+ * cannot wait three minutes; `retries: 0` for one that would rather have no
+ * answer than a second request; `signal` cancels the request where it stands —
+ * a call cancelled is a failure like any other, and nothing runs on behind the
+ * caller's back. The database is taken and not read: every caller has one in
+ * hand, and passes it as it always did.
  *
  * SUMO_AGENTS_MODEL_CMD swaps the call for a stand-in that reads the same
  * request, with the `kind` of who is asking, and prints a recorded envelope;
  * the tests use it to replay answers without spending anything.
  */
-export async function callModel(_db, { system, prompt, schema, model, kind, timeoutMs = TIMEOUT_MS }) {
+export async function callModel(_db, { system, prompt, schema, model, kind, timeoutMs = TIMEOUT_MS, retries = MAX_RETRIES, signal = null }) {
+  if (signal?.aborted) return failure('cancelled before it was sent');
   const standIn = process.env.SUMO_AGENTS_MODEL_CMD;
   if (standIn) {
     const run = spawnSync(standIn, [], {
@@ -129,12 +133,13 @@ export async function callModel(_db, { system, prompt, schema, model, kind, time
     const credential = resolveAnthropicCredential();
     if (!credential) return failure('no Anthropic credential — export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the shell that runs sumo');
     await loadSdk();
-    const client = anthropicClient({ timeout: timeoutMs, maxRetries: MAX_RETRIES }, credential);
+    const client = anthropicClient({ timeout: timeoutMs, maxRetries: retries }, credential);
     const request = authenticatedRequest(requestFor({ system, prompt, schema, model }), credential);
     // Not the SDK's parse(): it throws on an answer that is not JSON before the stop reason or the usage can be read,
     // so a cut-off or refused answer would be misnamed and what it spent never logged. The answer is parsed below instead.
     // A Claude Code login goes through the beta API, which carries its betas; structured output itself needs none.
-    const response = credential?.type === 'oauth' ? await client.beta.messages.create(request) : await client.messages.create(request);
+    const options = signal ? { signal } : undefined;
+    const response = credential?.type === 'oauth' ? await client.beta.messages.create(request, options) : await client.messages.create(request, options);
     const usage = usageOf(model, response.usage);
     if (response.stop_reason === 'refusal') return { ...failure(`the model declined to answer (${response.stop_details?.category ?? 'no category'})`), usage };
     if (response.stop_reason === 'max_tokens') return { ...failure(`the answer was cut off at ${MAX_API_ANSWER_TOKENS} tokens`), usage };
@@ -147,7 +152,7 @@ export async function callModel(_db, { system, prompt, schema, model, kind, time
     if (data === null) return { ...failure('the answer was not the JSON that was asked for'), usage };
     return { ok: true, data, usage, error: null };
   } catch (cause) {
-    return failure(describeApiError(cause));
+    return failure(signal?.aborted ? 'cancelled: it did not answer in the time it had' : describeApiError(cause));
   }
 }
 

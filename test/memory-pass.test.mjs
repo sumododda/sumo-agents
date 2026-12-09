@@ -9,30 +9,27 @@ import { sandbox } from './helpers.mjs';
 
 /** A memory from before the week began: with it, and no tidy yet, the weekly tidy is due. */
 const oldMemory = (s) => {
-  s.sumo(['add', 'preference', 'keep pull request descriptions short']);
+  s.sumo(['add', 'rule', 'keep pull request descriptions short']);
   s.sql((db) => db.prepare('UPDATE memories SET created_at = ?, valid_from = ?').run('2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z'));
 };
 
-/** What the tidy's calls to the model answer: each kind its own, failing or with nothing to change. */
-const tidyWill = (s, { fails }) => {
-  const answers = { 'dream-keys': { memories: [] }, 'dream-repeats': { repeats: [] }, 'dream-pairs': { pairs: [] } };
-  for (const [kind, output] of Object.entries(answers)) {
-    writeFileSync(
-      join(s.root, `model-answer.json.${kind}`),
-      JSON.stringify(fails ? { is_error: true, result: 'model unavailable', structured_output: null, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 } : { is_error: false, result: '', structured_output: output, usage: { input_tokens: 900, output_tokens: 40 }, total_cost_usd: 0 }),
-    );
-  }
-};
+/** What the tidy's one kind of call to the model answers: failing, or with `memories` — a topic and search terms for each. */
+const tidyWill = (s, { fails, memories = [] }) =>
+  writeFileSync(
+    join(s.root, 'model-answer.json.dream-keys'),
+    JSON.stringify(fails ? { is_error: true, result: 'model unavailable', structured_output: null, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 } : { is_error: false, result: '', structured_output: { memories }, usage: { input_tokens: 900, output_tokens: 40 }, total_cost_usd: 0 }),
+  );
 
 test('a pass that also tidies says what it filed and what the tidy did, each under its own name', () => {
   const s = sandbox();
   oldMemory(s);
   s.hook('prompt', { session_id: 'four', prompt: 'always use bun in every project' });
-  s.modelWillSay([{ op: 'add', type: 'preference', scope: 'global', body: 'Use bun in every project', turn: 1, quote: 'always use bun in every project' }]);
-  tidyWill(s, { fails: false });
+  s.modelWillSay([{ op: 'add', kind: 'rule', scope: 'global', topic: 'package-manager', sentence: 'Use bun in every project.', turn: 1, quote: 'always use bun in every project', keys: [] }]);
+  tidyWill(s, { fails: false, memories: [{ id: 1, topic: 'pr descriptions', keys: ['pull request', 'summary'] }] });
   const run = s.sumo(['memory', 'run']);
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /^read 1 turns[\s\S]*saved m\d+ \[pref·global·stated\] always use bun in every project[\s\S]*^tidy: went over memory/m);
+  assert.match(run.out, /^read 1 turns[\s\S]*saved m\d+ \[rule·global·stated\] Use bun in every project\.[\s\S]*^tidy: went over memory[^\n]*\n {2}a topic and search terms for 1 memory: m1$/m);
+  assert.deepEqual({ ...s.sql((db) => db.prepare('SELECT topic, keys FROM memories WHERE id = 1').get()) }, { topic: 'pr-descriptions', keys: 'summary' }, 'a topic as it is stored, and only terms its own words lack');
 });
 
 test('a tidy that fails rests for six hours: the passes after it file and do not tidy, until asked to', () => {

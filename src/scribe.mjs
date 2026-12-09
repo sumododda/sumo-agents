@@ -1,21 +1,22 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyOps } from './apply.mjs';
+import { applyOps, SENTENCE_MAX } from './apply.mjs';
 import { NONE_ASKABLE } from './catalog.mjs';
 import { openDb, tx } from './db.mjs';
-import { judgeNewPairs } from './dream.mjs';
 import { extractorVersion, filingState, memoryModel, notePass } from './ledger.mjs';
+import { KINDS } from './memory.mjs';
 import { callModel, failure, logRun } from './model.mjs';
 import { appendLog } from './logs.mjs';
 import { paths, REPO_ROOT, SELF } from './paths.mjs';
 import { aliasesOf, listProjects } from './projects.mjs';
-import { line } from './render.mjs';
+import { scopeLabel } from './render.mjs';
 import { currentProject, markScribed, sessionJournal, sessionsAwaitingExtraction, turnsAwaitingExtraction } from './sessions.mjs';
 import { ftsQuery, head } from './text.mjs';
 import { abridge } from './transcript.mjs';
 
 const LOCK_STALE_MS = 5 * 60_000;
+/** The facts shown beside a batch as what memory holds already: those nearest its words. Rules are all shown — a scope holds few. */
 const MAX_RELATED = 10;
 /** Conversations one pass reads, and model calls it makes: the rest wait for the next pass, which is a session away. */
 const MAX_SESSIONS = 5;
@@ -48,8 +49,9 @@ export function shouldRun(db, { now }) {
  * Starts `sumo <args>` and lets go of it, so the session that asked goes on at once.
  * SUMO_AGENTS_SPAWN_LOG records the request instead of acting on it, which is
  * how the tests check *that* a run was asked for without racing a real one.
+ * `env` is the environment it starts in: the caller's own, unless the caller has a reason to hand on less.
  */
-export function spawnDetached(args) {
+export function spawnDetached(args, env = process.env) {
   if (process.env.SUMO_AGENTS_SPAWN_LOG) {
     appendFileSync(process.env.SUMO_AGENTS_SPAWN_LOG, `${args.join(' ')}\n`);
     return;
@@ -57,7 +59,7 @@ export function spawnDetached(args) {
   const child = spawn(SELF[0], [...SELF.slice(1), ...args], {
     detached: true,
     stdio: 'ignore',
-    env: process.env,
+    env,
   });
   // A run that cannot be started is that run's loss: left unheard, the failure would end the process that asked for it.
   child.on('error', () => {});
@@ -175,14 +177,13 @@ function knownProjectsLine(db) {
 export function opsSchema(db, ops) {
   const slugs = projectEnum(db);
   const field = {
-    type: { type: 'string', enum: ['preference', 'fact', 'decision'] },
+    kind: { type: 'string', enum: KINDS, description: 'rule: how the user wants things done. fact: something true the code cannot say' },
     scope: { type: 'string', enum: ['global', ...slugs.map((s) => `project:${s}`)] },
-    topic: { type: 'string', description: 'one lowercase word: git, testing, style, writing, tooling, deploy…' },
-    // Only a trap has a sentence the model writes. What the user stated is stored in their words: no body is asked for.
-    body: { type: 'string', description: 'one plain sentence, written as a standing fact or rule' },
+    topic: { type: 'string', description: 'the one matter it is about, two or three lowercase words joined by hyphens: package-manager, commit-messages. The topic of an existing memory when it says that matter anew' },
+    sentence: { type: 'string', description: `the memory: one sentence, at most ${SENTENCE_MAX} characters, that says the thing by itself to someone who never saw the conversation` },
     // Never null: a statement with no turn and no words of the user's behind it is a guess, and guesses are not kept.
     turn: { type: 'integer', description: 'the number from the [tN] tag of the user turn it was said in' },
-    quote: { type: 'string', description: "the user's exact words, copied from that turn letter for letter, on one line: they are stored as the memory, so do not reword, shorten or correct them" },
+    quote: { type: 'string', description: "the evidence: the user's exact words, copied from that turn letter for letter, on one line — code checks them against the turn" },
     // Required like the rest, and may be empty: an optional field is a combination more for the grammar to compile.
     keys: { type: 'array', items: { type: 'string' }, description: 'up to 6 short lowercase search terms it is about that are not among its own words, or []' },
   };
@@ -191,12 +192,7 @@ export function opsSchema(db, ops) {
     return { type: 'object', properties: all, required: Object.keys(all), additionalProperties: false };
   };
   const branches = {
-    add: branch('add', { type: field.type, scope: field.scope, topic: field.topic, turn: field.turn, quote: field.quote, keys: field.keys }),
-    supersede: branch('supersede', {
-      old: { type: 'integer', description: 'the id of the existing memory this replaces' },
-      type: field.type, scope: field.scope, topic: field.topic, turn: field.turn, quote: field.quote, keys: field.keys,
-    }),
-    gotcha: branch('gotcha', { scope: field.scope, body: field.body, keys: field.keys }),
+    add: branch('add', field),
     checkpoint: slugs.length > 0
       ? branch('checkpoint', { project: { type: 'string', enum: slugs }, done: { type: 'string' }, next: { type: ['string', 'null'] } })
       : null,
@@ -209,23 +205,32 @@ export function opsSchema(db, ops) {
   };
 }
 
+/**
+ * What memory holds that a batch may say anew: every rule of its scopes, and the facts nearest its words. Each is
+ * shown with its topic, since a statement given the topic of a derived memory takes that memory's place.
+ */
 function relatedMemories(db, texts, scopes) {
-  const seen = new Map();
+  const marks = scopes.map(() => '?').join(', ');
+  const seen = new Map(db.prepare(`SELECT * FROM memories WHERE type = 'rule' AND state = 'active' AND scope IN (${marks}) ORDER BY id`).all(...scopes).map((m) => [m.id, m]));
+  const rules = seen.size;
   for (const text of texts) {
     const match = ftsQuery(text);
     if (!match) continue;
     const rows = db
       .prepare(
         `SELECT m.* FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid
-         WHERE memories_fts MATCH ? AND m.state = 'active' AND m.scan_key IS NULL
-           AND m.scope IN (${scopes.map(() => '?').join(', ')})
+         WHERE memories_fts MATCH ? AND m.state = 'active' AND m.scan_key IS NULL AND m.type = 'fact'
+           AND m.scope IN (${marks})
          ORDER BY bm25(memories_fts) LIMIT 3`,
       )
       .all(match, ...scopes);
     for (const row of rows) seen.set(row.id, row);
   }
-  return [...seen.values()].slice(0, MAX_RELATED);
+  return [...seen.values()].slice(0, rules + MAX_RELATED);
 }
+
+/** A memory as the pass is shown it: its id, kind, scope and topic, then its sentence. */
+const known = (m) => `m${m.id} [${m.type}·${scopeLabel(m.scope)}·${m.topic ?? 'no topic'}] ${m.body}`;
 
 /** The most of one turn a model call is shown, and of the replies after it. */
 const TURN_SHOWN = 30_000;
@@ -283,11 +288,11 @@ function bundleOf(db, sessionId, batch, { now, related = true }) {
   const project = batch.map((u) => u.turn.project).filter(Boolean).at(-1) ?? currentProject(db, sessionId);
   const scopes = ['global', ...(project ? [`project:${project}`] : [])];
   const said = [...batch].sort((a, b) => a.turn.ts.localeCompare(b.turn.ts) || a.turn.id - b.turn.id);
-  const known = related ? relatedMemories(db, batch.map((u) => u.turn.text), scopes) : [];
+  const held = related ? relatedMemories(db, batch.map((u) => u.turn.text), scopes) : [];
   const prompt = [
     `Today's date: ${now.slice(0, 10)}`,
     knownProjectsLine(db),
-    ...(related ? [known.length > 0 ? `Existing memories that may be related (use supersede, not add, when one of these is being replaced):\n${known.map(line).join('\n')}` : 'Existing related memories: none'] : []),
+    ...(related ? [held.length > 0 ? `Existing memories (what is among them is no operation; a statement that changes one takes its topic, and so its place):\n${held.map(known).join('\n')}` : 'Existing memories: none'] : []),
     `--- session${project ? ` (the conversation is about the project "${project}": statements that are not clearly general belong to project:${project})` : ' (no project in focus: scope is global unless a project is named)'}`,
     ...said.flatMap((u) => [`[t${u.turn.id}] user: ${u.text}`, ...u.replies.map((r) => `[assistant]: ${r.text}`)]),
   ].join('\n');
@@ -309,7 +314,7 @@ const failedTimes = (db, sessionId, version, batch) =>
  * times alone comes back with `quarantine`, to be set aside so the turns after it are read.
  */
 function nextBatch(db, sessionId, version) {
-  // Read under any extractor is read: only a rebuild reads a conversation again under this one.
+  // Read under any extractor is read: a conversation is read once.
   const waiting = turnsAwaitingExtraction(db, sessionId);
   if (waiting.length === 0) return null;
   let batch = naturalBatch(unitsOf(sessionJournal(db, sessionId), new Set(waiting.map((t) => t.id))));
@@ -331,7 +336,7 @@ export function buildBundle(db, { now = new Date().toISOString() } = {}) {
   return null;
 }
 
-const EXTRACTS = ['add', 'supersede', 'gotcha', 'checkpoint'];
+const EXTRACTS = ['add', 'checkpoint'];
 
 /**
  * One batch put to the model `memory.model` names: `{ ok, error, ops, usage, result, log }`. Every call is paid for,
@@ -361,24 +366,6 @@ async function ask(db, { bundle, now, quiet = false, said = 'read for a run that
 }
 
 /**
- * What the pair judge says of each statement in `ops` that has a look-alike in memory — a fact that may have changed.
- * Code picks the pairs (a dry run of the rules); the model `memory.model` names only labels them. `labels` is undefined
- * when nobody could be asked — the pass is off, or no model is on: the rules then put each pair to the user as a notice.
- */
-export async function labelsFor(db, ops, ctx) {
-  if ([null, 'off'].includes(memoryModel(db))) return { labels: undefined, usage: NO_USAGE };
-  const { pairs } = applyOps(db, ops, { ...ctx, dry: true });
-  if (pairs.length === 0) return { labels: undefined, usage: NO_USAGE };
-  return judgeNewPairs(db, pairs, ctx.now);
-}
-
-/** A model's operations through the rules: look-alikes judged first, then everything applied in one transaction. */
-async function fileOps(db, ops, ctx) {
-  const { labels, usage } = await labelsFor(db, ops, ctx);
-  return { ...applyOps(db, ops, { ...ctx, labels }), usage };
-}
-
-/**
  * One batch read and filed, with its row of the extraction ledger: written `running` before the model is called, so a
  * pass that dies leaves the attempt behind it; closed `ok` with the model's answer as it came, or `failed` with why.
  */
@@ -400,7 +387,7 @@ async function readBatch(db, { sessionId, batch, attempts, version, now, at }) {
   }
   let outcome;
   try {
-    outcome = await fileOps(db, asked.ops, { source: 'scribe', turns: bundle.turns, sessionId, now, derivedBy: version, runId });
+    outcome = applyOps(db, asked.ops, { source: 'scribe', turns: bundle.turns, sessionId, now, derivedBy: version, runId });
   } catch (cause) {
     // A bug in the rules is this attempt's failure too, and still surfaces.
     close('failed', { ops: asked.ops, error: `could not be applied: ${cause.message}` });
@@ -413,8 +400,8 @@ async function readBatch(db, { sessionId, batch, attempts, version, now, at }) {
   });
   asked.log(asked.result, `applied=${outcome.applied.length} dropped=${outcome.dropped.length}`);
   for (const reason of outcome.dropped) appendLog('scribe.log', `${now}   dropped — ${reason}\n`);
-  if (outcome.refused) appendLog('scribe.log', `${now}   nothing retired — ${outcome.refused}\n`);
-  return { ok: true, error: null, ...outcome, usage: added(asked.usage, outcome.usage), turns: ids.length };
+  if (outcome.refused) appendLog('scribe.log', `${now}   nothing rewritten — ${outcome.refused}\n`);
+  return { ok: true, error: null, ...outcome, usage: asked.usage, turns: ids.length };
 }
 
 /** A turn that failed three times alone is set aside, in the ledger and counted, so the turns after it are read. */
@@ -512,47 +499,6 @@ export async function runScribe(db, { now = new Date().toISOString(), auto = fal
   });
 }
 
-/**
- * The current extractor over journal turns, changing nothing: what it would file from them, judged by the rules as
- * memory stands. `{ ok, error, wouldFile, dropped, batches }` — `wouldFile` as `applyOps` gives `filed`, `dropped`
- * the proposals the rules refused; `batches` what was read, as `{ sessionId, turnIds, ops }`, for whoever then applies it (rebuild.mjs).
- * The model is shown the conversation and no memory, so the answer is the conversation's alone. Only what the user
- * stated is asked of it here: a trap or a checkpoint drawn from a reply cites no turn to be rebuilt from. Every call made
- * is in the ledger of model runs.
- */
-export async function extract(db, { turnIds, now = new Date().toISOString() }) {
-  const out = { ok: true, error: null, wouldFile: [], dropped: [], batches: [], usage: NO_USAGE };
-  if (writerOff(db)) return { ...out, ok: false, error: 'memory.model is off' };
-  const wanted = [...new Set(turnIds)].filter(Number.isInteger);
-  const bySession = new Map();
-  for (const id of wanted) {
-    const row = db.prepare('SELECT id, session_id FROM user_turns WHERE id = ?').get(id);
-    if (row) bySession.set(row.session_id, [...(bySession.get(row.session_id) ?? []), row.id]);
-  }
-  for (const [sessionId, ids] of bySession) {
-    let rest = unitsOf(sessionJournal(db, sessionId), new Set(ids));
-    while (rest.length > 0) {
-      const batch = naturalBatch(rest);
-      rest = rest.slice(batch.length);
-      const bundle = bundleOf(db, sessionId, batch, { now, related: false });
-      const asked = await ask(db, { bundle, now, quiet: true });
-      out.usage = added(out.usage, asked.usage);
-      if (!asked.ok) {
-        out.ok = false;
-        out.error = asked.error;
-        continue;
-      }
-      const ops = asked.ops.filter((op) => op?.op === 'add' || op?.op === 'supersede');
-      const dry = applyOps(db, ops, { source: 'scribe', turns: bundle.turns, sessionId, now, dry: true });
-      out.wouldFile.push(...dry.filed);
-      // What memory holds already was not refused: it is in `wouldFile`, with the memory that holds it.
-      out.dropped.push(...dry.dropped.filter((reason) => !dry.repeats.includes(reason)));
-      out.batches.push({ sessionId, turnIds: batch.map((u) => u.turn.id), ops, turns: bundle.turns });
-    }
-  }
-  return out;
-}
-
 export function modelStats(db) {
   const rows = db
     .prepare(
@@ -579,6 +525,6 @@ export function outcomeLines(outcome) {
     ...outcome.applied.map((l) => `  ${l}`),
     ...outcome.dropped.map((l) => `  dropped — ${l}`),
     ...(outcome.notes ?? []).map((l) => `  ${l}`),
-    ...(outcome.applied.length + outcome.dropped.length === 0 ? [outcome.turns === undefined ? '  nothing to raise or fill in' : '  nothing worth remembering'] : []),
+    ...(outcome.applied.length + outcome.dropped.length === 0 ? [outcome.turns === undefined ? '  nothing to put away or fill in' : '  nothing worth remembering'] : []),
   ];
 }

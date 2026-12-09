@@ -1,5 +1,5 @@
-// A memory is found by what it is about, not only by its words: the writer may add search terms beside the user's
-// sentence. They are searched, and never shown as the user's words.
+// A memory is found by what it is about, not only by its words: the writer may add search terms beside the
+// sentence. They are searched, and never shown as the memory's words.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SCHEMA_VERSION } from '../src/db.mjs';
@@ -8,15 +8,15 @@ import { opsSchema } from '../src/scribe.mjs';
 import { sandbox } from './helpers.mjs';
 
 const SESSION = { session_id: 'sess-k', cwd: '/work/home' };
-const SAID = 'always run eslint --fix before you commit';
-const BODY = 'Always run eslint --fix before you commit';
+const SAID = 'this repo runs eslint --fix before you commit';
+const BODY = 'This repo runs eslint --fix before you commit.';
 const say = (s, prompt) => s.hook('prompt', { ...SESSION, prompt });
 const stop = (s, reply) => s.hook('stop', { ...SESSION, last_assistant_message: reply, stop_hook_active: false });
 
-/** The writer files the user's rule, with whatever search terms the model gave it. */
-function filed(s, keys) {
+/** The writer files what the user said — a fact, unless told a rule — with whatever search terms the model gave it. */
+function filed(s, keys, kind = 'fact') {
   say(s, SAID);
-  s.modelWillSay([{ op: 'add', type: 'preference', scope: 'global', topic: 'tooling', body: BODY, turn: 1, quote: SAID, keys }]);
+  s.modelWillSay([{ op: 'add', kind, scope: 'global', topic: 'lint-before-commit', sentence: BODY, turn: 1, quote: SAID, keys }]);
   const run = s.sumo(['memory', 'run']);
   assert.equal(run.code, 0, run.err);
   assert.match(run.out, /saved m\d+ /);
@@ -39,11 +39,11 @@ test('a memory whose words never say "lint" is found by a search for it through 
   assert.equal(keyed.sql((db) => db.prepare('SELECT keys FROM memories WHERE id = 1').get().keys), 'lint, pre-commit');
   const found = keyed.sumo(['search', 'lint']);
   assert.equal(found.code, 0, found.err);
-  assert.ok(found.out.startsWith(`m1 [pref·global·stated] ${SAID}`), found.out);
+  assert.ok(found.out.startsWith(`m1 [fact·global·stated] ${BODY}`), found.out);
   assert.doesNotMatch(found.out, /pre-commit/, 'found, and shown by its body alone');
 
   const plain = sandbox();
-  plain.sumo(['add', 'preference', BODY]);
+  plain.sumo(['add', 'fact', BODY]);
   assert.equal(plain.sql((db) => db.prepare('SELECT keys FROM memories WHERE id = 1').get().keys), null, 'sumo add stores none');
   assert.match(plain.sumo(['search', 'lint']).out, /^nothing in memory for: lint/);
 });
@@ -54,25 +54,25 @@ test('a question about linting is held back by the memory it is about, through i
   const keyed = sandbox();
   filed(keyed, ['lint', 'pre-commit']);
   const held = JSON.parse(stop(keyed, asked).out);
-  assert.match(held.context, /memory already holds\nm1 \[pref·global·stated\] always run eslint --fix before you commit\n/);
+  assert.match(held.context, /memory already holds\nm1 \[fact·global·stated\] This repo runs eslint --fix before you commit\.\n/);
 
   // The same rule without them shares one word with the question, which is an accident, not an answer.
   const plain = sandbox();
   say(plain, SAID);
-  plain.sumo(['add', 'preference', BODY]);
+  plain.sumo(['add', 'fact', BODY]);
   assert.equal(stop(plain, asked).out, '');
 });
 
-test('search terms are never shown as the user\'s words: not in the startup block, nor in the body of sumo show', () => {
+test('search terms are never shown as the memory\'s words: not in the startup block, nor in the body of sumo show', () => {
   const s = sandbox();
-  filed(s, ['lint', 'pre-commit']);
+  filed(s, ['lint', 'pre-commit'], 'rule');
 
   const block = s.sumo(['prime']).out;
-  assert.match(block, /- m1 always run eslint --fix before you commit/);
+  assert.match(block, /- m1 This repo runs eslint --fix before you commit\./);
   assert.doesNotMatch(block, /\blint\b|pre-commit/);
 
   const shown = s.sumo(['show', 'm1']).out.trim().split('\n');
-  assert.equal(shown.at(-1), SAID, 'the body is the user\'s sentence, as they typed it');
+  assert.equal(shown.at(-1), BODY, 'the body is the sentence, and nothing else');
   assert.ok(shown.some((l) => /^keys: lint, pre-commit {3}\(/.test(l)), shown.join('\n'));
 });
 
@@ -87,25 +87,14 @@ test('search terms a model gets wrong are dropped and the memory is kept', () =>
 test('the writer is asked for search terms with every memory it files, and may give none', () => {
   const s = sandbox();
   s.sumo(['config']); // first touch creates the database
-  const schema = s.sql((db) => opsSchema(db, ['add', 'supersede', 'gotcha']));
-  const byOp = Object.fromEntries(schema.properties.ops.items.anyOf.map((branch) => [branch.properties.op.enum[0], branch]));
-  for (const op of ['add', 'supersede', 'gotcha']) {
-    assert.deepEqual({ ...byOp[op].properties.keys, description: undefined }, { type: 'array', items: { type: 'string' }, description: undefined }, op);
-    assert.ok(byOp[op].required.includes('keys'), `${op}: an empty list is how none is given — no optional field for the grammar`);
-  }
-});
-
-test('a gotcha from the writer is found by its search terms too', () => {
-  const s = sandbox();
-  say(s, 'ok thanks');
-  s.modelWillSay([{ op: 'gotcha', scope: 'global', body: 'The test runner hangs when a port is still bound', keys: ['flaky', 'timeout'] }]);
-  assert.match(s.sumo(['memory', 'run']).out, /saved m1 \[gotcha/);
-  assert.match(s.sumo(['search', 'flaky']).out, /^m1 \[gotcha·global·observed\] The test runner hangs/);
+  const [add] = s.sql((db) => opsSchema(db, ['add'])).properties.ops.items.anyOf;
+  assert.deepEqual({ ...add.properties.keys, description: undefined }, { type: 'array', items: { type: 'string' }, description: undefined });
+  assert.ok(add.required.includes('keys'), 'an empty list is how none is given — no optional field for the grammar');
 });
 
 test('a memory from before search terms upgrades in place: the index is made again with every memory already stored', () => {
   const s = sandbox();
-  s.sumo(['add', 'preference', 'keep commit subjects under fifty characters']);
+  s.sumo(['add', 'fact', 'the hook here keeps commit subjects under fifty characters']);
   // Put the database back to the shape it had in the previous release.
   s.sql((db) => db.exec(`
     DROP TRIGGER memories_fts_insert; DROP TRIGGER memories_fts_delete; DROP TRIGGER memories_fts_update;
@@ -126,7 +115,7 @@ test('a memory from before search terms upgrades in place: the index is made aga
     PRAGMA user_version = 7; -- the version before search terms
   `));
 
-  assert.match(s.sumo(['search', 'commit subjects']).out, /^m1 .*keep commit subjects/, 'opening it migrates it; nothing is lost from the index');
+  assert.match(s.sumo(['search', 'commit subjects']).out, /^m1 .*keeps commit subjects/, 'opening it migrates it; nothing is lost from the index');
   assert.equal(s.sql((db) => db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
   filed(s, ['lint']);
   assert.match(s.sumo(['search', 'lint']).out, /^m2 .*eslint --fix/);

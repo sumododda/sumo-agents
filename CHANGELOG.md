@@ -4,6 +4,72 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+- **Memory keeps less, and says it better: two kinds, rules and facts.** Sumo saved nearly everything you said in
+  passing, searched it constantly, and a search answered with pages. Now a **rule** is how you want things done
+  (always, never, prefer, from now on): every rule in force is in the block a session starts with — those that hold
+  everywhere and the project's — each whole, and the model is never told to search for one. A **fact** is something
+  durable and true that the code cannot say (about you, your setup, a project, a trap that cost time): never in the
+  block, looked up when a question would otherwise be asked. `sumo add rule|fact "<text>"`; `preference` is still
+  read as rule, `decision` and `gotcha` as fact, with a line saying so. Taught workflows (`sumo learn`) are as they
+  were. The block no longer carries facts, look-alike questions or a list of topics to go and search.
+- **Nothing is filed unless you plainly stated it to last.** "Stated in passing still counts" is gone from the
+  pass, and so is filing traps out of sumo's own replies (a job's `## Learned` trap is still kept, as a fact). A
+  memory is one clean sentence the filing model writes — one line, 200 characters at most — kept with the evidence
+  for it: your exact words and the turn they were typed in. The quote is yours, exact: code checks it against the
+  turn, letter for letter. The sentence is the model's, bounded by it: every word that carries meaning must be in
+  the turn you typed (a typo mended, a number exactly), a "no" where yours is, and it may neither ask nor order
+  work — one that fails is dropped with its reason. That bounds a sentence without proving it says what you meant,
+  so `sumo show <id>` shows the sentence, the quote, the turn and the day, and a question about a held memory shows
+  both. What you save yourself with `sumo add` is kept as typed.
+- **One memory to a matter.** Each memory has a short topic (`package-manager`), and a scope has one memory in
+  force to a topic of each kind — whoever sets it: the pass, a save, the tidy, an adoption; the table itself holds
+  the line. A new statement on the topic of the memory the pass derived takes that one memory's place —
+  `sumo history` keeps what it said — instead of standing beside it. One you wrote, confirmed or pinned is never
+  rewritten by the pass: the new statement is held and you are asked with both, "replace m7 … with …?" — a question
+  only a yes typed where it was put answers. Letting a memory go is never by its topic: "we moved to pnpm, forget
+  the npm rule" leaves the pnpm rule. The pair judge, the look-alike and contradiction notices and
+  the "rules said twice" check are removed with what they were for.
+- **Memory has a size.** A scope — everything, or one project — holds 30 rules and 50 facts. When a full scope
+  takes a new memory, one the pass derived is archived to make room (of rules, one never loaded first); nothing you
+  wrote, confirmed or pinned is ever put away to make room — with only yours left, the new one is held and the
+  question says the scope is full and how to choose. A fact the pass derived that nobody was shown for 60 days is
+  archived by the weekly tidy; rules do not age, and neither does a fact you typed, confirmed or pinned.
+  **Archived** is a state of its own: not deleted, not shown, not counted, found with `sumo search --archived`
+  (rules and facts alike) — finding one sumo put away by itself brings it back, and `sumo confirm <id>` brings
+  back any.
+- **A search answers with facts, in about 300 tokens.** `sumo search` — and a job's `search_memory` — prints one
+  line a fact with its id, the best first, and counts what did not fit; no more turns and replies under it. Rules
+  are searched with `--type rule`, the journal with `--turns`. A search that finds nothing among the facts says
+  when rules or archived memories hold the words. The record of searches that found nothing is gone.
+- **The journal is kept 30 days.** A memory carries its quote, so it does not need its turn: the weekly tidy prunes
+  turns and replies older than 30 days and says how many. What Claude Code's hooks wrote before they were removed
+  is no longer read by the pass.
+- **After upgrading: `sumo memory adopt`.** The upgrade itself loses nothing and needs no model: every memory is
+  carried over by code — a preference is a rule, a pinned decision too, every other decision, fact and trap a fact —
+  with its words, its quote and its history, and a copy of the database is made first. Your memory then works, but
+  it is as large as it was, and until you adopt nothing is archived for its age and the journal is not pruned.
+  `sumo memory adopt` writes memory as it stands to a file, asks the model that files memory (a few cents, said
+  before it spends) to sort every memory — keep as a rule or a fact in one clean sentence with a topic, merge into
+  another, or drop with the reason — and writes a plan you can read and edit, printing where. It changes nothing.
+  `sumo memory adopt --apply <plan>` does exactly what that file said when the question was put — it is read once
+  — after showing the counts and taking a typed yes, a copy of the database made first (beside the plans, never
+  among the weekly backups) and the command that restores it printed: a merge or a drop is an archive with its
+  reason, found with `--archived` and brought back with `sumo confirm`; nothing is deleted; the journal is pruned to
+  its 30 days. A plan is for the memories it names, as they stood: one of those changed since refuses it, naming
+  which; a memory filed meanwhile does not. What you typed, confirmed or pinned is kept exactly as it is — words,
+  kind and topic — unless you move a suggestion under "Yours, changed" yourself, and then the question says each
+  change in full. Until you adopt, the tidy asks the model nothing about old memories. With `memory.model` off the
+  plan keeps every memory and only the caps and the prune apply.
+- **A project's card, and a job's brief, carry its rules and no longer its facts.** The card that arrives when a
+  project comes up says every rule of that project, whole — it used to cut them to fit and point at a search —
+  then what was read off its files, where it was left and its workflows. Its facts and the traps jobs learned are
+  looked up: by the chat before it asks you something. A job has nobody to ask, so code looks on its behalf: its
+  brief carries the project's facts that its task's own words call up — a line each, in a small budget, counted as
+  used — and says how many more `search_memory` finds. A brief carries every rule that holds everywhere, whole. `sumo memory status` says what memory holds — rules, facts, archived, the
+  journal — and whether the home still waits to be adopted.
+- `sumo memory rebuild` and `sumo memory eval` are removed: with a journal of 30 days there is little to read
+  again, and a memory rests on the quote it carries. `sumo apply` takes no `--source`.
+
 - **Sumo hears its own chat, and nothing else: the hooks for Claude Code are removed.** `sumo hook <event>` and
   `sumo help hooks` are gone, with the spool that kept what a hook could not write, the "last heard from Claude
   Code" row and failure in `sumo memory status`, `check` and `sumo doctor`, the warning in the memory block, and the
@@ -80,16 +146,73 @@ What each release changed for you. The commit of each version has the full detai
   rule does not see.
 - **A project with no check says so when work is handed to it**, in the delegate call's answer, so the brief can
   name one under `## Check`.
+- **A reply that stops arriving no longer hangs the turn.** A request whose reply began and then went silent — the
+  connection dead without saying so — was waited on with nothing to end it but a job's time limit, or you. Now a
+  reply that sends nothing at all for 90 seconds, not even the API's keep-alive, is dropped and asked for again by
+  the loop: counted on the working line and said once in the scroll, as any retry is, for the chat and for jobs.
+  The wait before a reply's first byte is not counted — a long prompt being read sends nothing — and neither is a
+  model thinking or the API searching on its side, which the keep-alives cover. A run on Cursor that shows
+  nothing for five minutes while no tool of Sumo's is at work for it is ended with a line that says so.
+- **A job at work always says what it is waiting on, and since when.** Its row in the chat, `sumo job list`, `show`
+  and `watch`, and the status the chat's model reads now say one of: `model: request 12 (48s)` — or the wait
+  before a try again; `bash: npm test (3m12s, printed 4s ago)`; `checks: make check (3m12s)`; `waiting on you: …`
+  while an approval is on your screen; `queued after j12`; `waiting on a question`; or `stalled`. One function
+  answers for all of them, read from the job's folder by another terminal. A row keeps to the window: at 120
+  columns who it is, its state and its meter; narrower, what is least needed is left off whole, and at 40 a stall
+  is still said. A job run with `sumo job run` now writes the record `sumo job watch` follows, as one run in the
+  chat does: a watcher in another terminal used to be shown nothing of it.
+- **A stalled job is seen, and the model is told.** A job with no sign of life for ten minutes — no byte of a
+  reply, no call begun or ended, nothing printed by a running command, no check begun — is marked `stalled` on its
+  row and in every status, written to the ledger and to the record `sumo job watch` follows, and put once to the
+  chat's model as an automated event that says what it was doing and since when, and what it can do: stop it, tell
+  it something, or leave it. A command that keeps printing, a nine-minute check and a question waiting on you are
+  not stalls. The mark goes when the job shows life again; a second stall is said again; one nobody read is not
+  said after the job has ended.
+- **Each job is shown its meter.** A job learned of its limits when 80% was gone. Now its brief says them up front
+  — requests, dollars, minutes — and every ten requests a line after the tool results says where it stands:
+  `req 20/150 · $0.41/$10.00 · 7/60 min · ctx 48k`. The same meter stands on its row, in `sumo job list` and `show`,
+  and in the status the chat's model reads. The warnings at 80% stay.
+- **A reply that floods in no longer gets "Maximum update depth exceeded" written into it.** Words that came a
+  millisecond apart were each drawn by themselves, and fifty draws on React printed its warning into the middle of
+  the chat. What the model says and thinks is now drawn a frame at a time, however fast it comes: every word, in
+  order, the last one too; a tool row, a retry or a question still appears at once.
+- **A stopped command says how to ask for longer.** A command gets nine minutes, two of them silent, and
+  `timeout N` in front asks for up to thirty of either — but the line that said a command ran past its limit did
+  not say so. Now every stop names the line to run again, with a longer limit worked out for that command
+  (`timeout 1200 npm test`; for a long or many-line command, to put it in front), and the background way with its
+  log; at the most a command gets it says that, and a limit asked over the most is said to have been held to it.
+  The job's prompt says the limits in a line, and Cursor's models are told the same.
+- **A long output is kept whole, and the cut names the file.** What the model is shown of a long output is its two
+  ends; the file kept beside it held only those ends too. Now the whole of it is kept — up to 8 MB, and past that
+  its start and its end with the gap counted — without its secrets, for you alone, and the cut names the path
+  and how many lines it has, so the model greps it or reads a range instead of running the command again. The
+  same for what an MCP server sends back, a job's baseline and verify, and what your own `!` command printed. A
+  folder holds 40 such files and 64 MB at most, the oldest going first and said when they go; they live in the
+  job's folder or `~/.sumo-agents/logs/output`, which the sandboxed shell reads and cannot write.
+- **A strong model is given a leaner prompt.** The standing instructions come in two weights. A model in the
+  upper third of the scorecard — or, with no scorecard, of the price ladder — is given them without four lines
+  that hold a weaker model's hand: how to read code, when to plan, to stop after two failed attempts at one fix (the
+  loop holds that in code for every model), and a worker's plan as a checklist. Every line on safety, on what the
+  tools refuse, the report and the DONE checklist is in both. The weight goes by the model alone, so a route's
+  prompt is the same on every request. Not yet measured by the coding eval:
+  `SUMO_AGENTS_PROMPT_WEIGHT=full|lean` sets one weight for every model, to compare them on the same route.
 - **The local model is gone.** Sumo no longer downloads or runs a model on your Mac: no llama.cpp to install, no 2.5 GB
   file, no server to keep up. Its two jobs are now calls to a model of yours, each picked on the settings page from the
   models that are on, and each the cheapest that is on until you pick one — no model's name is written in code.
   **Routing › Sorted by** (`route.model`) sorts a job or a turn on auto: its kind, its size, whether it is risky; the
   check for a job going round in circles asks it too. **Memory › Filed by** (`memory.model`) files what you say, and now
-  also tidies memory and judges look-alikes, which only the local model did before. One of Cursor's models is shown
+  also tidies memory, which only the local model did before. One of Cursor's models is shown
   there and cannot be picked: it holds an answer to no schema. These calls cost money, a fraction of a cent each, and
   `sumo cost` shows them under their own names: `router`, `circling check`, `memory pass`. A pick you made that is
-  switched off since, and the `local` an earlier Sumo stored, read as cheapest. With no Claude model on there is nobody
-  to sort: a job or a turn on auto is refused saying so.
+  switched off since, and the `local` an earlier Sumo stored, read as cheapest. Only a model known to hold an answer to
+  a schema is offered — Claude's four, and any other the API's own listing says so of at Discover; one that is on and not
+  known to is shown `(no schema)` and passed over.
+- **A sorter that is down stops nothing.** Sorting is an API call now, so it can be overloaded, rate-limited, slow, or
+  have no model on to ask. It is asked once and waited on for fifteen seconds at most; then the work is routed all the
+  same: taken as routine, in a few files, by the scorecard or the rule as usual, with a reason that says it was not
+  sorted and why. A job routed so is marked risky, so that it is reviewed. A chat on auto that already has a route
+  stays on it (`kept: not sorted`). Only an answer the schema does not allow still refuses. The look for a job going
+  round in circles is one request too, cancelled at its cap, never sent again behind the job.
 - **What the local model left is yours to delete.** `sumo doctor` and `sumo setup` say that `~/.sumo-agents/models` is
   no longer used, how big it is, and the `rm -r` that frees it; Sumo removes nothing there. A llama-server an earlier
   Sumo left running is stopped once. `sumo setup --no-model` is still taken, and does nothing; `model.url` is no
@@ -98,8 +221,10 @@ What each release changed for you. The commit of each version has the full detai
   in a chat; nothing else wrote one, so with none every job went by the router's old rule over Claude's models. Now a
   chat that starts with no scorecard to read has one written in the background — by a sumo of its own, so it finishes
   even if you close the chat — and says so, then says once how it ended and what it cost. One is written at a time; a
-  writing that fails is not tried again for six hours, and the chat says why and when; a scorecard over 30 days old is
-  said, never rewritten unasked. **Routing › Scorecard** (`route.scorecard`) turns this off. `sumo scorecard` shows
+  writing that fails is not tried again for six hours, and the chat says why and when; after two such failures in a row
+  Sumo starts no more by itself and says so once — `sumo scorecard write` or `/scorecard` tries again, and a writing that
+  succeeds clears it. A scorecard over 30 days old is said, never rewritten unasked, and one that is there and cannot be
+  read — a hand's edit with a slip in it — is never written over unasked: the chat says how to mend or rewrite it. **Routing › Scorecard** (`route.scorecard`) turns this off. `sumo scorecard` shows
   the scorecard outside a chat and `sumo scorecard write` writes it again.
 - **Routine work stops landing on Opus at high effort.** With a scorecard, a route's price came first from that
   route's own finished jobs. Those are whatever work happened to be sent there: on one ledger five small fixes on Opus
@@ -107,7 +232,10 @@ What each release changed for you. The commit of each version has the full detai
   under Opus at medium, so routine work in many parts — and hard work in a few files — went to Opus at high as "the
   cheapest". A route the benchmarks price is now priced by them, scaled to what your jobs cost: they ran every route
   on the same tasks, so a dearer model or effort stays dearer. Your ledger says how big your jobs are, never which
-  route is cheaper; a route the benchmarks do not price is still priced by its own jobs.
+  route is cheaper. An effort the benchmarks do not price takes its price from the efforts of the same model they do:
+  at most what a higher one costs, at least what a lower one costs — so more thought never costs less, and a route's
+  own handful of jobs never makes the higher effort the cheaper one. Only a model the benchmarks price nowhere is
+  priced by its own jobs. `sumo cost --project` now counts the sorting of a project's jobs and turns with it.
 - **A job on a Cursor model is not checked for circling at its first call.** Cursor counts a request when it ends, and
   the check ran while the count was still none — on every such job.
 

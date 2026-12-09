@@ -7,10 +7,8 @@ import { DatabaseSync } from './sqlite.mjs';
 
 const KEEP_BACKUPS = 5;
 export const SECTIONS = [
-  ['preference', 'Preferences'],
-  ['decision', 'Decisions'],
+  ['rule', 'Rules'],
   ['fact', 'Facts'],
-  ['gotcha', 'Gotchas'],
   ['procedure', 'Workflows'],
 ];
 
@@ -20,7 +18,7 @@ export const SECTIONS = [
  */
 export function exportMarkdown(db, now = new Date().toISOString()) {
   const projects = new Map(db.prepare('SELECT slug, name, path FROM projects').all().map((p) => [`project:${p.slug}`, p]));
-  const rows = db.prepare(`SELECT * FROM memories WHERE state IN ('active', 'unconfirmed') ORDER BY id`).all();
+  const rows = db.prepare(`SELECT * FROM memories WHERE state IN ('active', 'unconfirmed', 'archived') ORDER BY id`).all();
   const machine = getMeta(db, 'machine');
   const out = [`# Memory${machine ? ` — ${machine}` : ''} — ${now.slice(0, 10)}`, ''];
 
@@ -45,13 +43,21 @@ export function exportMarkdown(db, now = new Date().toISOString()) {
     for (const m of unconfirmed) out.push(...entry(m));
     out.push('');
   }
+  // Put away, not gone: what a search with --archived finds, and sumo confirm brings back.
+  const archived = rows.filter((r) => r.state === 'archived');
+  if (archived.length > 0) {
+    out.push('## Archived', '');
+    for (const m of archived) out.push(...entry(m));
+    out.push('');
+  }
   if (rows.length === 0) out.push('Nothing remembered yet.', '');
   return out.join('\n');
 }
 
 function entry(m) {
   const meta = `m${m.id} · ${m.provenance} · ${m.valid_from.slice(0, 10)}${m.pinned ? ' · pinned' : ''}`;
-  if (m.type !== 'procedure') return [`- ${m.body} _(${meta})_`];
+  // A memory the pass filed carries the user's own words it was drawn from.
+  if (m.type !== 'procedure') return [`- ${m.body} _(${meta})_`, ...(m.source_quote ? [`  > ${m.source_quote}`] : [])];
   const body = m.body.split('\n').map((l) => `  ${l}`);
   return [`- **${m.title}**${m.cue ? ` — when: "${m.cue}"` : ''}${m.gate ? ` — gates: \`${m.gate}\`` : ''} _(${meta})_`, ...body];
 }
@@ -185,8 +191,8 @@ export function restoreLines(copy, live, now = new Date()) {
 }
 
 /**
- * Every copy this machine keeps of the database — the weekly backups, and what was set aside beside it before a
- * migration or by a restore — put through `erase(db, has)`, which says how much it took out: a copy it changed is
+ * Every copy this machine keeps of the database — the weekly backups, what was set aside beside it before a
+ * migration or by a restore, and the copies an adoption made — put through `erase(db, has)`, which says how much it took out: a copy it changed is
  * rewritten whole, indexes and pages, so nothing of what went is left in it. All of it or none: a copy that cannot be
  * cleaned whole is left as it was, and named. `{ cleaned, failed }`.
  */
@@ -194,7 +200,8 @@ function cleanBackups(erase) {
   const { backups, db: live } = paths();
   const within = (dir, keep) => (existsSync(dir) ? readdirSync(dir).filter(keep).map((f) => join(dir, f)) : []);
   const aside = (f) => f.startsWith(`${basename(live)}.`) && (/\.pre-v\d+\.bak$/.test(f) || /\.(?:damaged|replaced)-[^/]*$/.test(f)) && !/-(?:wal|shm)$/.test(f);
-  const files = [...within(backups, (f) => /^memory-.*\.db$/.test(f)), ...within(dirname(live), aside)];
+  // And the copies `sumo memory adopt` makes beside its plans.
+  const files = [...within(backups, (f) => /^memory-.*\.db$/.test(f)), ...within(dirname(live), aside), ...within(paths().adopt, (f) => /^memory-before-.*\.db$/.test(f))];
   const failed = [];
   let cleaned = 0;
   for (const file of files) {

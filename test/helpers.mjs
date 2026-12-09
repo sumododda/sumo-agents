@@ -75,15 +75,15 @@ export const HAS_PTY = spawnSync('python3', ['-c', 'import pty, os; os.waitstatu
 const SORTER = 'claude-sorter-1';
 
 /**
- * A Claude model that only sorts work for the router: listed, switched on, and with no price, so routing never picks it.
- * A home whose routes are all Cursor's still needs one — Cursor's models hold an answer to no schema — and a test about
- * such routes puts it there. `db` is the home's database, open.
+ * A Claude model that only sorts work for the router: listed as taking an answer held to a schema, switched on, and with
+ * no price, so routing never picks it. A test about how work sorted one way or another is routed over Cursor's models
+ * alone puts it there: with nobody to sort, such a home routes everything unsorted. `db` is the home's database, open.
  */
 export function sorterOn(db) {
   const read = (key) => JSON.parse(db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? '{}');
   const write = (key, value) => db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, JSON.stringify(value));
   const listed = read('models.listed');
-  write('models.listed', { cursor: [], ...listed, claude: [...(listed.claude ?? []).filter((e) => e.id !== SORTER), { id: SORTER, label: 'Sorter', efforts: [] }] });
+  write('models.listed', { cursor: [], ...listed, claude: [...(listed.claude ?? []).filter((e) => e.id !== SORTER), { id: SORTER, label: 'Sorter', efforts: [], schema: true }] });
   write('models.state', { ...read('models.state'), [SORTER]: { on: true, note: 'found 2026-11-18' } });
 }
 

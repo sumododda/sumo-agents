@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ADVISOR_BETA, ADVISOR_SPENT, ADVISOR_SPENT_AT, ADVISOR_STOP_AT, advisorIn, advisorLine, advisorOf, advisorResult, advisorRuns, advisorTool, isAdvisorCall, isAdvisorResult } from './advisor.mjs';
@@ -6,7 +7,7 @@ import { describeApiError, effortOn, laneOf, MODEL_IDS, modelId, modelName, offL
 import { converseCursor } from './cursor.mjs';
 import { getMeta, tx } from './db.mjs';
 import { handleEvent } from './hooks.mjs';
-import { ASK_TO_ACCEPT, brief, getJob, goesOn, hasBrief, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, takeInbox, toldToClose, treeOf } from './jobs.mjs';
+import { ASK_TO_ACCEPT, beat, brief, getJob, goesOn, hasBrief, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, stallLine, takeInbox, toldToClose, treeOf } from './jobs.mjs';
 import { isJobTool, jobTools, runJobTool } from './jobtools.mjs';
 import { takeLock } from './lock.mjs';
 import { DECLINED, gateMcp, isMcpTool, mcpReady, runMcpTool, TOOL_SEARCH } from './mcp.mjs';
@@ -20,6 +21,7 @@ import { CONFIG_DEFAULTS } from './setup.mjs';
 import { ASK_TOOL, BASH_TOOL, childEnv, digest, EDITOR_TOOL, INTERRUPTED, killGroup, runTool } from './tools.mjs';
 import { changesSince, diffStat, verdictLines } from './verify.mjs';
 import { isWebCall, isWebResult, isWebTool, WEB_TOOLS, webResult } from './web.mjs';
+import { weighed, weightOf } from './weight.mjs';
 
 // The loop is what makes requests: whatever imports it is about to, so the SDK is loaded with it (auth.mjs loads it
 // for no one else). Its error classes are what a failed request is told apart by.
@@ -37,6 +39,14 @@ const MAX_TURNS = 150;
 /** Every model always thinks, and the thinking counts toward this: it holds a long turn's thinking and its reply. */
 const MAX_OUTPUT_TOKENS = 64_000;
 const REQUEST_TIMEOUT_MS = 600_000;
+/**
+ * How long a reply that has begun may send nothing at all before the request is given up and sent again. The API keeps a
+ * stream it is working on alive with `ping` events between the model's words — through long thinking, and through a
+ * search or a fetch it runs on its own side — so a minute and a half without one byte is a connection that died without
+ * saying so, not a model at work. Counted from the reply's first byte: the wait before it, while a long prompt is read,
+ * is the client's own (`REQUEST_TIMEOUT_MS`), since nothing is sent then by a request that is perfectly well.
+ */
+export const STREAM_IDLE_MS = 90_000;
 const BETAS = ['context-management-2025-06-27'];
 /** What a tool call is answered with when the reply that made it ended before the call was whole. */
 const CUT_OFF = 'not run: the reply was cut off before this call was complete';
@@ -174,7 +184,8 @@ export function codingRules() {
   const section = /^## Coding\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(agents)?.[1] ?? '';
   return section.split('\n').filter((l) => l.trim() && !/guides\//.test(l)).join('\n');
 }
-export const systemPrompt = () => [promptFile('agent.md'), `## How the user wants code changed\n${codingRules()}`].join('\n\n');
+/** A job's standing instructions at a weight (src/weight.mjs): whole, or lean for a model that stands high — the same for a model every time, so its cache holds. */
+export const systemPrompt = (weight = 'full') => [weighed(promptFile('agent.md'), 'prompts/agent.md', weight), `## How the user wants code changed\n${weighed(codingRules(), 'AGENTS.md', weight)}`].join('\n\n');
 
 /**
  * How a model thinks: every model always does, and is asked to say in summary what it thought, so a turn that runs for
@@ -291,6 +302,16 @@ export const tampersMarker = (command) => TAMPERS.test(command.replace(/\\\n/g, 
 export const TAMPER_REFUSED = 'Refused: the marker that says this shell is the model\'s is not yours to clear or set. What it holds back, the user does themselves.';
 const SELF_GRANT_REFUSED = `Refused: work is never taken unverified on its author's word. ${ASK_TO_ACCEPT}`;
 
+/**
+ * How many requests apart a job is told where it stands against its limits — requests, money, time, context — so it paces
+ * itself long before the warnings at 80%: a line after the tool results, as the plan is, never a change to what was sent before.
+ */
+const METER_EVERY = 10;
+const METER = (line) => `Where this job stands against its limits, for pacing — nothing to answer: ${line}`;
+/** A job's limits, said in its brief before its first request: what ends the run, and that it will be told how far along it is. */
+const LIMITS = ({ usd, minutes, compacts }) =>
+  `\n\n## Limits\nThis run is stopped at ${MAX_TURNS} requests${usd === null ? '' : `, $${usd.toFixed(2)}`}${minutes === null ? '' : `, ${minutes} minutes`} — whichever comes first${compacts ? ` — and its conversation is summarized past ${COMPACT_AT / 1000}k tokens` : ''}. Every ${METER_EVERY} requests a line says where you stand. Leave room to close with \`finish\`: a run stopped at a limit has reported nothing.`;
+
 /** How many requests apart a job is shown its own plan again, and how. */
 const PLAN_EVERY = 10;
 const PLAN_AGAIN = (plan) => `Your plan, as your latest checklist note has it — when a step is done, note the list again with it ticked:\n${plan}`;
@@ -328,18 +349,68 @@ export function markTail(messages) {
 export const textOf = (content) => content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
 
 /**
+ * Who is listening to the bytes of the request being made: `{ heard, ended }`, set around one `sendToApi` and read by the
+ * client's `fetch` below. The SDK drops the API's `ping` events before any listener of its own hears them, so the bytes are
+ * the only place a quiet stream can be told from a dead one.
+ */
+const listening = new AsyncLocalStorage();
+/** The client's `fetch`: the reply's body passed on untouched, each piece of it said to whoever listens, and its end. */
+async function heardFetch(url, init) {
+  const response = await fetch(url, init);
+  const listener = listening.getStore();
+  if (!listener || !response.body) return response;
+  listener.heard();
+  const body = response.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        listener.heard();
+        controller.enqueue(chunk);
+      },
+      flush: () => listener.ended(),
+    }),
+  );
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+/** A reply that began and then sent nothing for `ms`: a failure of the connection, so the loop sends the request again (`retryable`). */
+export const wentSilent = (ms) => new Anthropic.APIConnectionTimeoutError({ message: `the reply stopped arriving: nothing came for ${Math.round(ms / 1000)} s, not even the API's keep-alive` });
+
+/**
  * The default transport: streamed, so a long turn never trips the HTTP timeout; the text and the thinking said as they come,
  * and each block of the reply as it ends. The client sends nothing again by itself: the loop does, where the wait is
  * counted on the screen. A request nothing sends again — a summary, a hand-off — asks for the client's quiet `retries`.
+ * A reply that has begun and then sends no byte for `idleMs` is dropped and fails as a connection does (`wentSilent`), for
+ * the loop to send again; `onAlive` hears every piece that does arrive, the API's keep-alives included.
  */
-export async function sendToApi(params, { onText, onThinking, onBlock, signal, retries = 0 } = {}) {
+export async function sendToApi(params, { onText, onThinking, onBlock, onAlive, signal, retries = 0, idleMs = STREAM_IDLE_MS } = {}) {
   const credential = resolveAnthropicCredential();
-  const client = anthropicClient({ timeout: REQUEST_TIMEOUT_MS, maxRetries: retries }, credential);
-  const stream = client.beta.messages.stream(authenticatedRequest(params, credential), signal ? { signal } : undefined);
-  if (onText) stream.on('text', onText);
-  if (onThinking) stream.on('thinking', (delta, snapshot) => onThinking(delta, snapshot));
-  if (onBlock) stream.on('contentBlock', onBlock);
-  return stream.finalMessage();
+  const client = anthropicClient({ timeout: REQUEST_TIMEOUT_MS, maxRetries: retries, fetch: heardFetch }, credential);
+  const silence = new AbortController();
+  let timer = null;
+  const listener = {
+    heard() {
+      onAlive?.();
+      clearTimeout(timer);
+      timer = setTimeout(() => silence.abort(), idleMs);
+    },
+    // A body that ended is not a silence: what follows it is the client's wait before a quiet retry, or nothing.
+    ended: () => clearTimeout(timer),
+  };
+  try {
+    return await listening.run(listener, () => {
+      const stream = client.beta.messages.stream(authenticatedRequest(params, credential), { signal: signal ? AbortSignal.any([signal, silence.signal]) : silence.signal });
+      if (onText) stream.on('text', onText);
+      if (onThinking) stream.on('thinking', (delta, snapshot) => onThinking(delta, snapshot));
+      if (onBlock) stream.on('contentBlock', onBlock);
+      return stream.finalMessage();
+    });
+  } catch (cause) {
+    // The user's stop wins: a turn they ended is interrupted, whatever the stream was doing.
+    if (silence.signal.aborted && !signal?.aborted) throw wentSilent(idleMs);
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -452,9 +523,10 @@ export const heardFrom = (inbox) => (inbox?.() ?? []).map((said) => ({ type: 'te
  * again, a round gone round, a file changed too often, an error come back — and says whether to stop: going round, or declined
  * too often. `circles` puts the last calls to the sorting model every so many requests; `notes` are said after the results — near
  * the budget, near the time limit, near the turn limit (at that request, or with `past`, at the first one past it); `reminder` is
- * the caller's plan; `outOfTurns`, the turn limit.
+ * the caller's plan; `outOfTurns`, the turn limit. With a `meter` — `{ every, say }` — what `say()` answers is among the notes
+ * every so many requests, once a request: where a job stands against its limits.
  */
-export function roundWatch({ ctx = null, budget = null, clock = null, circling = null, remind = null, now }) {
+export function roundWatch({ ctx = null, budget = null, clock = null, circling = null, remind = null, meter = null, now }) {
   /** The last call made and answered, and how many times in a row it has been exactly that. */
   const repeat = { key: null, count: 0 };
   /** The last calls made, by name and input, to find a round in; and how many times the editor changed each file. */
@@ -467,6 +539,8 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
   const recent = [];
   let declined = 0;
   let toldLast = false;
+  /** The request the meter was last said at: on Cursor the notes are asked for with every call, and it is said once a request. */
+  let meteredAt = 0;
   // How long a job has run, from the start of its run.
   const ranMs = () => Date.parse(now()) - clock.from;
   return {
@@ -520,7 +594,7 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
     async circles(turns, results, signal) {
       // Not at none: the Cursor lane counts a request when it ends, and its first results come while the count is still 0.
       if (circling && turns > 0 && turns % circling.every === 0 && recent.length > 0) {
-        const why = await within(Promise.resolve().then(() => circling.ask([...recent])), circling.ms, signal);
+        const why = await within(Promise.resolve().then(() => circling.ask([...recent], signal)), circling.ms, signal);
         if (typeof why === 'string' && why.trim()) results[results.length - 1] = { ...results.at(-1), content: `${results.at(-1).content}${inCircles(recent.length, why.trim())}` };
       }
     },
@@ -532,7 +606,9 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
       const at = MAX_TURNS - CLOSING_TURNS;
       const last = !toldLast && (past ? turns >= at : turns === at) ? [{ type: 'text', text: LAST_TURN }] : [];
       if (last.length > 0) toldLast = true;
-      return [...low, ...late, ...last];
+      const stands = meter !== null && turns > 0 && turns % meter.every === 0 && turns !== meteredAt ? [{ type: 'text', text: METER(meter.say()) }] : [];
+      if (stands.length > 0) meteredAt = turns;
+      return [...stands, ...low, ...late, ...last];
     },
     // What the caller keeps in the model's view — a job's plan, from runJob — goes last with the results, when it has something to say.
     reminder: (turns) => remind?.(turns),
@@ -566,8 +642,12 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
  * is: the stop is `closed`. `maxTurns` is how many requests this run may make.
  * With `resumeCut`, a reply cut off at the output limit inside a tool call is told
  * so and the conversation goes on, once — a job has nobody there to say "go on".
+ * `onRequest` hears each request as it is sent — its number, again on every try —
+ * and `onAlive` every piece of a reply as it arrives: what a job's pulse is kept by.
+ * `meter` — `{ every, say }` — is a job's line on where it stands against its limits,
+ * said with the tool results every so many requests (`roundWatch`).
  */
-export async function converse(db, params, { send = sendToApi, ctx, ledger, beforeTool = null, concurrent = null, onText = null, onThinking = null, onTool = null, onOutput = null, onResult = null, onTurn = null, onRetry = null, onCompact = null, inbox = null, signal = null, retry = RETRY, compact = null, budget = null, clock = null, circling = null, remind = null, closed = null, maxTurns = MAX_TURNS, resumeCut = false, now = () => new Date().toISOString() }) {
+export async function converse(db, params, { send = sendToApi, ctx, ledger, beforeTool = null, concurrent = null, onText = null, onThinking = null, onTool = null, onOutput = null, onResult = null, onTurn = null, onRequest = null, onAlive = null, onRetry = null, onCompact = null, inbox = null, signal = null, retry = RETRY, compact = null, budget = null, clock = null, circling = null, remind = null, meter = null, closed = null, maxTurns = MAX_TURNS, resumeCut = false, now = () => new Date().toISOString() }) {
   const totals = { inputTokens: 0, outputTokens: 0, costUsd: 0, toolCalls: 0, contextTokens: 0 };
   let turns = 0;
   let stop = 'max_turns';
@@ -587,7 +667,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: interrupted`);
     return { turns, stop: 'interrupted', error: null, text, totals, toldLast };
   };
-  const watch = roundWatch({ ctx, budget, clock, circling, remind, now });
+  const watch = roundWatch({ ctx, budget, clock, circling, remind, meter, now });
   // What a job has spent, over this run and the one before it.
   const costSoFar = () => (budget?.spent ?? 0) + totals.costUsd;
   const overBudget = () => budget !== null && costSoFar() >= budget.usd;
@@ -666,8 +746,9 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     // The same request, sent again while the API or the connection is the trouble; nothing of a failed try is kept.
     for (let attempt = 0; ; ) {
       if (overTime()) return { turns, stop: 'time', error: null, text, totals, toldLast };
+      onRequest?.(turns);
       try {
-        response = await send(params, { onText, onThinking, onBlock, signal });
+        response = await send(params, { onText, onThinking, onBlock, onAlive, signal });
         break;
       } catch (cause) {
         endHosted();
@@ -761,7 +842,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
       onTool?.(call);
       let out;
       try {
-        out = (await beforeTool?.(call)) ?? (isMcpTool(call.name) ? await runMcpTool(call, { signal }) : await runTool(call, ctx, { signal, onOutput: onOutput && ((chunk) => onOutput(call, chunk)) }));
+        out = (await beforeTool?.(call)) ?? (isMcpTool(call.name) ? await runMcpTool(call, { signal, spill: ctx?.spill }) : await runTool(call, ctx, { signal, onOutput: onOutput && ((chunk) => onOutput(call, chunk)) }));
       } catch (cause) {
         // A call that is not answered makes the next request invalid; a failure is an answer.
         out = { content: `the tool failed: ${cause.message}`, isError: true };
@@ -862,8 +943,12 @@ export const networkOn = (db) => shellSwitch(db, 'shell.network') !== 'off';
  * the background ends with it, before anything is settled. A job that closed has its worktree, if it
  * was given one, settled before the run returns (`settle`, src/jobs.mjs): what
  * became of it is in `settled`, and in the report.
+ * While it runs, what it is doing is kept where every reader finds it (`beat`,
+ * `stateOf`, src/jobs.mjs), and a run that shows no sign of life is marked
+ * stalled, written to the ledger, and said to `onStall` — once; `onRevive`
+ * hears it show life again. `stallLookMs` is how often that is looked at.
  */
-export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, signal = null, onStart = null, onTool = null, onResult = null, onTurn = null, onThinking = null, onRetry = null, onCompact = null, inbox = null, approve = null } = {}) {
+export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, signal = null, onStart = null, onTool = null, onResult = null, onTurn = null, onThinking = null, onRetry = null, onCompact = null, onStall = null, onRevive = null, stallLookMs = undefined, inbox = null, approve = null } = {}) {
   const job = getJob(db, id);
   if (job.status !== 'running' && job.status !== 'needs_input') throw new UsageError(`j${id} is ${job.status} — only a running job can be run`);
   // Queued behind other jobs, it has no brief and no start yet: it is started first (`startQueued`, src/jobs.mjs), never run as it is.
@@ -888,8 +973,21 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
   const clock = minutes === null ? null : { ms: minutes * 60_000, from: Date.parse(now?.() ?? new Date().toISOString()), warned: false };
   const lock = tx(db, () => takeRunLock(id));
   const heard = () => [...(inbox?.() ?? []), ...takeInbox(id)];
+  /** What the run is doing right now and where it stands against its limits, for every reader; made as the run begins, below. */
+  let pulse = null;
+  // Whoever is there is asked with the job named, and while they are, the job waits on them and on nothing else: never a stall.
+  const asks =
+    approve &&
+    (async (ask) => {
+      pulse?.asking(`${ask.server} · ${ask.tool}`);
+      try {
+        return await approve({ ...ask, job: id });
+      } finally {
+        pulse?.asked();
+      }
+    });
   // A command the sandbox blocked is put to the user with the job named, as its MCP calls are; its background commands are its own to end.
-  const ctx = { ...contextFor(project, { jobId: id, sandbox: sandboxOn(db), network: networkOn(db), tree: tree?.path }), approve: approve && ((ask) => approve({ ...ask, job: id })), opened: new Set(), background: new Set() };
+  const ctx = { ...contextFor(project, { jobId: id, sandbox: sandboxOn(db), network: networkOn(db), tree: tree?.path }), approve: asks, opened: new Set(), background: new Set() };
   // The workflow gate holds a job's commands as it holds the chat's: once per session for this job, which has a context of its own,
   // and with the job's own project in scope whether or not its card came up in the session.
   // A call on Cursor is handed its run's own signal, which also ends when that run does; on Claude, the job's.
@@ -901,7 +999,7 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
       seeHead(db, id, { shell: call.name === BASH_TOOL.name || ctx.background.size > 0, edits });
     }
     if (isJobTool(call)) return runJobTool(call, { job, ctx, signal: until });
-    if (isMcpTool(call.name)) return gateMcp(call, { approve, signal: until, job: id });
+    if (isMcpTool(call.name)) return gateMcp(call, { approve: asks, signal: until, job: id });
     if (call.name !== BASH_TOOL.name) return null;
     if (grantsItself(String(call.input?.command ?? ''))) return { content: SELF_GRANT_REFUSED, isError: true };
     // A job created where no session had begun is still gated, under a session of its own: it holds no turns, only what was shown.
@@ -933,6 +1031,28 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     const registry = await Promise.race([mcpReady(), stopped]);
     signal?.removeEventListener('abort', cancelSetup);
     onStart?.(job);
+    const ledger = { kind: job.agent, jobId: id, sessionId: job.session_id };
+    pulse = beat(id, {
+      limits: { requests: MAX_TURNS, usd, ms: clock?.ms ?? null },
+      ...(now ? { now: () => Date.parse(now()) } : {}),
+      ...(stallLookMs === undefined ? {} : { lookMs: stallLookMs }),
+      // Nobody may be there to hear it: the ledger holds that it happened, and when, beside the requests around it.
+      onStall: (stall) => {
+        logRun(db, { kind: ledger.kind, model: modelId(job.model), result: { ok: false, usage: usageOf(modelId(job.model), null) }, note: stallLine(stall), now: now?.() ?? new Date().toISOString(), jobId: id, sessionId: ledger.sessionId });
+        onStall?.(stall);
+      },
+      onRevive,
+    });
+    // Each call begun and answered is the pulse's to know before whoever watches hears of it.
+    const begun = (call) => {
+      pulse.tool(call.name, call.name === BASH_TOOL.name ? String(call.input?.command ?? '') : null);
+      onTool?.(call);
+    };
+    const answered = (call, result) => {
+      pulse.done();
+      onResult?.(call, result);
+    };
+    const onCursor = laneOf(job.model) === 'cursor';
     // A worker's baseline is taken here, before its first request, instead of costing it a turn to ask: the project's checks as they
     // stand, run in the job's sandbox by the same command the `baseline` tool runs, and shown to whoever watches as that call. Its
     // brief then carries what they found. One that cannot be taken — files already changed, as in a run picked up again — is said there too.
@@ -941,17 +1061,18 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
       seeHead(db, id, { shell: false });
       const record = readState(db, id);
       if (record && !record.baseline && job.status === 'running' && !signal?.aborted) {
-        onTool?.(BASELINE_FIRST);
+        begun(BASELINE_FIRST);
         const taken = await runJobTool(BASELINE_FIRST, { job, ctx, signal });
-        onResult?.(BASELINE_FIRST, taken);
+        answered(BASELINE_FIRST, taken);
         if (!(readState(db, id)?.baseline?.length > 0)) baselined = `\n\n## Baseline\n${taken.content}`;
       }
     }
-    const params = jobParams({ job, text: `${brief(db, id)}${baselined}`, system: withServers(systemPrompt(), registry), mcp: registry?.tools(), advisor });
+    // Its limits are said before its first request, and where it stands against them as it goes (`METER`): one learned of at 80% is met too late to plan for.
+    const params = jobParams({ job, text: `${brief(db, id)}${LIMITS({ usd, minutes, compacts: !onCursor })}${baselined}`, system: withServers(systemPrompt(weightOf(db, job.model)), registry), mcp: registry?.tools(), advisor });
     // A job that outgrows the context is summarized and goes on; its brief is on disk for whatever the summary left out, and what code
     // recorded of its work is said after the summary.
     const compact = { at: COMPACT_AT, instructions: COMPACT_INSTRUCTIONS, brief: `Your brief, whole, is printed by: sumo job brief ${id}`, state: () => jobWork(db, id, ctx.cwd) };
-    const circling = { ...CIRCLES, ask: (calls) => circlingWhy(db, calls, id) };
+    const circling = { ...CIRCLES, ask: (calls, signal) => circlingWhy(db, calls, id, signal) };
     // The job's plan — the latest checklist among its notes — is put back in front of it every so often, as the notes have it then.
     const remind = (turns) => {
       const plan = turns % PLAN_EVERY === 0 ? planOf(id) : null;
@@ -966,13 +1087,11 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
         noteOutsideRead(db, id, call.name);
         noteSessionOutside(db, job.session_id, call.name);
       }
-      onTool?.(call);
+      begun(call);
     };
-    const ledger = { kind: job.agent, jobId: id, sessionId: job.session_id };
     // On a Cursor model the loop is Cursor's (src/cursor.mjs): Sumo's tools, gate and caps the same, and its web search unseen —
     // so a job given it (a scout, as on Claude) is taken to have read the web before it starts, and what it learns is held for
     // the user, as above. A worker or a reviewer is given none, and is not marked.
-    const onCursor = laneOf(job.model) === 'cursor';
     if (onCursor && params.tools.some(isWebTool)) {
       noteOutsideRead(db, id, 'web_search');
       noteSessionOutside(db, job.session_id, 'web_search');
@@ -984,16 +1103,45 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
       const { status } = getJob(db, id);
       return status !== 'running' && (status !== 'needs_input' || job.status === 'running');
     };
+    // What an earlier conversation of this run made and spent: the meter counts the run, not the conversation.
+    const prior = { turns: 0, usd: 0 };
+    let asked = 0;
+    const meter = { every: METER_EVERY, say: () => pulse.meter() };
+    const watched = {
+      onTool: told,
+      onResult: answered,
+      onOutput: () => pulse.printed(),
+      onAlive: () => pulse.alive(),
+      meter,
+    };
     const run = (maxTurns = MAX_TURNS) =>
       onCursor
-        ? converseCursor(db, params, { ctx, ledger, beforeTool: gate, onTool: told, onResult, signal, budget, clock, circling, remind, closed, inbox: heard, now, sdk: cursorSdk })
-        : converse(db, params, { send, now, signal, onTool: told, onResult, onTurn, onThinking, onRetry, onCompact, compact, budget, clock, circling, remind, closed, maxTurns, resumeCut: true, inbox: heard, beforeTool: gate, ctx, ledger });
+        ? converseCursor(db, params, {
+            ...watched,
+            onRequest: (turn) => pulse.request(prior.turns + turn),
+            onUsage: (totals, turns) => pulse.spent({ requests: prior.turns + turns, usd: prior.usd + totals.costUsd, context: totals.contextTokens }),
+            ctx, ledger, beforeTool: gate, signal, budget, clock, circling, remind, closed, inbox: heard, now, sdk: cursorSdk,
+          })
+        : converse(db, params, {
+            ...watched,
+            onRequest: (turn) => pulse.request((asked = prior.turns + turn)),
+            onTurn: (response, totals) => {
+              pulse.spent({ requests: asked, usd: prior.usd + totals.costUsd, context: totals.contextTokens });
+              onTurn?.(response, totals);
+            },
+            onRetry: (retry) => {
+              pulse.retry(retry);
+              onRetry?.(retry);
+            },
+            send, now, signal, onThinking, onCompact, compact, budget, clock, circling, remind, closed, maxTurns, resumeCut: true, inbox: heard, beforeTool: gate, ctx, ledger,
+          });
     /** The conversation gone on with `text` said to it, and both runs counted as one. On Claude the text joins the last answers, where there are any: two turns of the user's in a row say nothing more. */
     const again = async (text, maxTurns) => {
       const last = params.messages.at(-1);
       if (!onCursor && last?.role === 'user' && Array.isArray(last.content)) last.content.push({ type: 'text', text });
       else params.messages.push({ role: 'user', content: [{ type: 'text', text }] });
-      if (budget) budget.spent = outcome.totals.costUsd;
+      Object.assign(prior, { turns: outcome.turns, usd: outcome.totals.costUsd });
+      if (budget) budget.spent = prior.usd;
       const more = await run(maxTurns);
       const totals = Object.fromEntries(Object.keys(more.totals).map((k) => [k, k === 'contextTokens' ? more.totals[k] : outcome.totals[k] + more.totals[k]]));
       return { ...more, turns: outcome.turns + more.turns, text: more.text || outcome.text, totals, toldLast: outcome.toldLast || more.toldLast };
@@ -1015,13 +1163,16 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     for (const group of ctx.background) killGroup(group);
     // The run's last look at the branch: what is committed from here on, with the job at rest, is nobody's shell command.
     if (job.agent === 'worker') seeHead(db, id, { shell: false });
+    pulse.closing();
     // With whoever is there to ask: a change that holds guarded files is theirs to allow (`applyTree`, src/jobs.mjs).
-    const settled = await settle(db, id, now?.(), { approve: approve && ((ask) => approve({ ...ask, job: id })) });
+    const settled = await settle(db, id, now?.(), { approve: asks });
     return { ...outcome, job: getJob(db, id), settled };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', cancelSetup);
     for (const group of ctx.background) killGroup(group);
+    // Before the lock goes: a reader that finds the run gone must not find its pulse still there.
+    pulse?.end();
     rmSync(lock, { force: true });
   }
 }
@@ -1082,11 +1233,13 @@ function jobWork(db, id, root) {
 }
 
 /** Why the sorting model finds a job's last calls going round in circles, or null: when it does not, answers outside its shape, or cannot be asked. */
-async function circlingWhy(db, calls, jobId) {
+async function circlingWhy(db, calls, jobId, signal = null) {
   const model = pickedModel(db, 'route.model');
   if (model === null) return null;
-  // Given up on as the turn gives up on it: a question still open when the cap is reached would hold the process after the job is over.
-  const result = await callModel(db, { system: CIRCLES_SYSTEM, prompt: calls.join('\n'), schema: CIRCLES_SCHEMA, model, kind: 'circles', timeoutMs: CIRCLES.ms });
+  // One request, cancelled a moment before the turn gives up on it (`CIRCLES.ms`) and when the run is stopped: a question
+  // left open, or sent again, ran on behind the job, held the process after it was over and lost its row to a closed database.
+  const cap = AbortSignal.timeout(Math.max(1, CIRCLES.ms - Math.min(1000, CIRCLES.ms / 4)));
+  const result = await callModel(db, { system: CIRCLES_SYSTEM, prompt: calls.join('\n'), schema: CIRCLES_SCHEMA, model, kind: 'circles', timeoutMs: CIRCLES.ms, retries: 0, signal: signal ? AbortSignal.any([signal, cap]) : cap });
   logRun(db, { kind: 'circles', model, result, note: result.ok ? 'ok' : result.error, now: new Date().toISOString(), jobId });
   const { stuck, why } = result.ok ? (result.data ?? {}) : {};
   return stuck === true && typeof why === 'string' && why.trim() ? why.replace(/\s+/g, ' ').trim() : null;

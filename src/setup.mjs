@@ -53,7 +53,7 @@ const RETIRED = {
   'chat.motion': 'chat.motion is now chat.screen — Chat › Screen, still, on the settings page (sumo config)',
   'chat.plain': 'chat.plain is now chat.screen — Chat › Screen, plain, on the settings page (sumo config)',
   ...Object.fromEntries(['model.url', 'model.source', 'model.repo', 'model.file'].map((key) => [key, `${key} is no longer a setting: Sumo has no local model now — Routing › Sorted by and Memory › Filed by, on the settings page (sumo config), pick the models that do its work`])),
-  'prime.budget': 'prime.budget is no longer a setting: the memory block every session starts with holds 800 tokens; the rest is found by search',
+  'prime.budget': 'prime.budget is no longer a setting: the memory block every session starts with holds every rule and 600 tokens of the rest; what is left is found by search',
   'scratch.days': 'scratch.days is no longer a setting: a scratch folder nothing is written in for 14 days is deleted',
   'jobs.escalate': 'jobs.escalate is no longer a setting: a worker\'s first attempt that fails is always retried once, one step up',
   'guides.auto': 'guides.auto is no longer a setting: a guide always rides in with a message that asks for its kind of work (--guide none on a job for none)',
@@ -328,7 +328,7 @@ export async function doctor() {
     }
     // Sorting for routing and filing memory are paid calls to one model each: which, and a pick that is not in force said beside it.
     for (const { key, stored: picked, inUse, why } of stored.pickers) {
-      const aside = picked === inUse ? '' : picked === CHEAPEST ? ', the cheapest that is on' : `: ${picked}, as stored, is ${picked === 'local' ? 'gone with the local model' : why}, so the cheapest that is on`;
+      const aside = picked === inUse ? '' : picked === CHEAPEST ? ', the cheapest that is on' : `: ${picked}, as stored, is ${picked === 'local' ? 'gone with the local model' : why === 'no schema' ? 'not known to hold an answer to a schema' : why}, so the cheapest that is on`;
       check(inUse !== null, inUse === 'off' ? `${key} is off: nothing is filed by itself` : inUse === null ? `${key} runs on no model` : `${key} runs on ${inUse}${aside}`, NONE_ASKABLE);
     }
   }
@@ -486,11 +486,11 @@ export function leftSpool() {
 /** How far back doctor looks for a crash to say. */
 const CRASH_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
 /** The folders of the home whose every file and folder holds the user's words or settings. */
-const PRIVATE_TREES = ['logs', 'backups', 'scribe'];
+const PRIVATE_TREES = ['logs', 'backups', 'scribe', 'adopt'];
 
 /**
  * What in the home others can read, by full path: the home and its own files; everything in the logs, the backups,
- * and the scribe's folder; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
+ * the scribe's folder and the plans and exports of `sumo memory adopt`; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
  * worktree holds a copy of a project whose files keep their own modes. The models, the launcher's folder and scratch (a
  * project) are not the user's words. Only group and other bits count: what the owner may do is the owner's.
  */
@@ -698,6 +698,7 @@ export function config(key, value) {
         const takes = [CHEAPEST, ...(key === 'memory.model' ? ['off'] : []), ...askableModels(db)].join(', ');
         if (!allModels(db).includes(value)) throw new UsageError(`no such model "${value}" — one of: ${takes}`);
         if (unaskable(db, value) === 'Cursor') throw new UsageError(`${value} runs through Cursor, which holds an answer to no schema: ${PICKERS[key]} is one of Claude's — one of: ${takes}`);
+        if (unaskable(db, value) === 'no schema') throw new UsageError(`${value} is not known to hold an answer to a schema — API models › Discover, on the settings page (sumo config), asks the API which models do — one of: ${takes}`);
         assertOn(db, value);
       }
       setMeta(db, `config.${key}`, value);
@@ -727,7 +728,7 @@ function launcherRuns() {
  * What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. `spool` is
  * from before the hooks for Claude Code were removed: a home made then may still hold one.
  */
-const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db']);
+const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db', 'adopt']);
 const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name);
 
 /** The servers of the local model an older Sumo ran for this home: every llama-server whose command line names its models folder. */
