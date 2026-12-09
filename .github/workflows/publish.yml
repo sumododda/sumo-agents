@@ -1,7 +1,7 @@
-# A version reaches npm only when you publish a GitHub Release; a push or merge to main only tests (test.yml). The
-# release is refused unless its tag is `v` and package.json's version exactly, the tagged commit is on main, and npm
-# does not have that version yet. The suite then runs again on that commit, and the version is published once a
-# person approves it in the `release` environment. A prerelease is published under npm's `next` dist-tag, never
+# A version reaches npm only when you publish a GitHub Release; a merge to main publishes nothing. The release is
+# refused unless its tag is `v` and package.json's version exactly, the tagged commit is on main, and npm does not
+# have that version yet. The suite is not run again here: main takes only pull requests, and each ran it (test.yml).
+# The version is published once a person approves it in the `release` environment. A prerelease is published under npm's `next` dist-tag, never
 # `latest`, and must carry a prerelease version (v0.8.0-rc.1); a full release must carry a plain one, so a prerelease
 # never takes the number the release needs. No token is stored anywhere: npm trusts this workflow by its file name and
 # the `release` environment (OIDC trusted publishing) and signs the provenance itself, so the publish job stays here.
@@ -21,7 +21,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  # A release that could never be published is refused here, before the suite runs or anyone is asked to approve it.
+  # A release that could never be published is refused here, before anyone is asked to approve it.
   check:
     name: check the release
     runs-on: ubuntu-latest
@@ -81,16 +81,9 @@ jobs:
           fi
           echo "dist-tag=$dist_tag" >> "$GITHUB_OUTPUT"
           echo "$name@$version, from $TAG on main, goes to npm as $dist_tag once approved"
-  # The whole suite again, on the commit the tag names, exactly as test.yml runs it on main.
-  test:
-    name: test
-    needs: check
-    uses: $/.github/workflows/test.yml # this repository at the commit this run is on
-    permissions:
-      contents: read # to check out the code
   publish:
     name: publish to npm
-    needs: [check, test]
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # A person approves each publish here: the environment's required reviewers are set in the repository's settings,
@@ -103,7 +96,7 @@ jobs:
       contents: read # to check out the code
       id-token: write # to prove this workflow's identity to npm (trusted publishing) and sign the provenance
     steps:
-      # The same commit the check and the suite saw: the one the tag named when the release was published.
+      # The same commit the check saw: the one the tag named when the release was published.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
