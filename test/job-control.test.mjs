@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { acceptInconclusive, answer, ask, finish, getJob, newJob, readState, reportOf, seeHead, seeOutside, show, startQueued, statusLines, takeInbox, tell, treeOf, verifyJob } from '../src/jobs.mjs';
+import { acceptInconclusive, answer, ask, brief, finish, getJob, newJob, readState, reportOf, seeHead, seeOutside, show, startQueued, statusLines, takeInbox, tell, treeOf, verifyJob } from '../src/jobs.mjs';
 import { addProject } from '../src/projects.mjs';
 import { grantsItself, runJob } from '../src/loop.mjs';
 import { paths } from '../src/paths.mjs';
@@ -183,6 +183,81 @@ test("a job's question reaches the model as an event, whole, with how to answer;
   });
 });
 
+test("a job run again on an answer is told so where its brief ends — that its question was answered, by whom, that the step of asking is done, and to go on; and the same question asked again after its answer is not the model's to answer twice: it goes to the user, said as a question that came back", async () => {
+  const ASK_FIRST = '## Goal\nBefore you look at anything, use your ask tool to ask which package manager this project uses; then report the answer you were given.\n';
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    const asks = (question) => ({ db: at, id }) => void ask(at, id, question, NOW);
+    const answerIt = (id, input) => reply('tool_use', [job(id, { action: 'answer', job: 1, ...input })]);
+    const { session, asked, ran, answers } = chatWith(db, {
+      chat: [
+        reply('tool_use', [delegate('t1', { agent: 'scout', title: 'ask the package manager', task: ASK_FIRST })]),
+        says('it is asking'),
+        answerIt('t2', { text: 'npm: package.json names npm@11.0.0 and there is a package-lock.json.' }),
+        says('answered from the repository'),
+        // The same question comes back: answering it again is refused, and it is the user's.
+        answerIt('t3', { text: 'npm, as I said.' }),
+        says('The scout asked the same question again after my answer. Which package manager is it?'),
+        answerIt('t4', { text: 'npm', from_user: true }),
+        says('passed on'),
+        says('done'),
+      ],
+      jobs: {
+        1: [asks('Which package manager does this project use?'), asks('  which package manager does this project use ? '), ({ db: at, id }) => void finish(at, id, { status: 'DONE', report: '## Summary\nnpm.\n' }, NOW)],
+      },
+    });
+    await session.say('ask it');
+    await until(() => session.waiting() === 1, 'the question');
+    assert.doesNotMatch(ran[0].params.messages[0].content[0].text, /has been answered/, 'nothing was answered yet');
+    await session.wake();
+
+    // Run again, it reads its brief from the top — the task that says "ask first" among it. Where the brief ends, after everything of an earlier run, it says that was done.
+    await until(() => ran.length === 2, 'the job to be run again');
+    const resumed = ran[1].params.messages[0].content[0].text;
+    assert.match(
+      resumed,
+      /\n\n## Your question has been answered — go on from there\nYou asked: Which package manager does this project use\?\nThe answer, from the chat's model, which looked in memory and the code — rely on it as on your own reading of them, though it is not the user's word: npm: package\.json names npm@11\.0\.0 and there is a package-lock\.json\.\nIf asking that was a step of your task, that step is done: do not ask it again\. Carry on with what comes after it\. Ask only if the answer leaves open something you cannot go on without — and then ask that, in other words, saying what is still open\.\n\n## Limits\n/,
+    );
+
+    // It asks the very same thing again all the same. That is not a new question for the model to settle.
+    await until(() => session.waiting() === 1, 'the question, again');
+    assert.equal(getJob(db, 1).waits, 'repeat');
+    assert.match(statusLines(db).join('\n'), /j1 .*waiting on a question \(the same one again, after its answer\): which package manager does this project use \?/);
+    await session.wake();
+    assert.match(
+      asked[4].messages.at(-1).content[0].text,
+      /j1 asks again, after it was answered: which package manager does this project use \?\nIt was answered before \(by you\): npm: package\.json names npm@11\.0\.0 and there is a package-lock\.json\.\nThe same question came back, so another answer of yours settles nothing: put it to the user with the ask tool, saying it came back after that answer, and pass on what they say with the job tool — action answer, job 1, text, from_user\. Or stop it: action stop or abandon\./,
+    );
+    assert.equal(answers(5).t3.is_error, true);
+    assert.match(answers(5).t3.content, /j1 asks the same question again, after your answer to it: a second answer of yours is not taken\. Put it to the user with the ask tool, saying the question came back, and pass their answer on with from_user — or abandon the job\./);
+    assert.equal((qa(1).match(/^### Answer/gm) ?? []).length, 1, 'nothing more was written');
+
+    // The user's own answer is taken, and said as theirs when the job is run again.
+    await session.say('npm. Tell it to stop asking.');
+    assert.match(answers(7).t4.content, /^j1 was answered — recorded as the user's answer, passed on by you — and resumed\./);
+    await until(() => ran.length === 3, 'the job to be run a third time');
+    assert.match(ran[2].params.messages[0].content[0].text, /## Your question has been answered — go on from there\nYou asked: which package manager does this project use \?\nThe answer, the user's own, passed on by the chat's model: npm\n/);
+    await until(() => getJob(db, 1).status === 'done', 'the job to close');
+    await session.settle();
+  });
+
+  // Another question after an answer is a question like any other; and the user's answer from a terminal is said as theirs.
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    const id = (await newJob(db, { project: 'simba', title: 'look', agent: 'scout', task: TASK, now: NOW })).job.id;
+    ask(db, id, 'npm or pnpm?', NOW);
+    assert.doesNotMatch(brief(db, id), /has been answered/, 'still waiting: nothing to go on from');
+    answer(db, id, 'pnpm', NOW);
+    assert.match(brief(db, id), /## Your question has been answered — go on from there\nYou asked: npm or pnpm\?\nThe answer, the user's own: pnpm\n/);
+    ask(db, id, 'And which version of it?', NOW);
+    assert.equal(getJob(db, id).waits, 'question');
+    answer(db, id, '9', NOW, { by: 'model' });
+    // Asked again in other words, it is a question still; only the same words are the same question.
+    ask(db, id, 'Is it really pnpm 9?', NOW);
+    assert.equal(getJob(db, id).waits, 'question');
+  });
+});
+
 test('reports are never left unread, and unattended spending is bounded: after three turns in a row that nobody typed the next report is still put to the model, but no new job is made and no job already run or answered since the user spoke is run or answered again — until they speak', async () => {
   await inHome(async ({ db, project }) => {
     project('simba');
@@ -247,7 +322,9 @@ test('reports are never left unread, and unattended spending is bounded: after t
 test("a job that asks again each time it is answered does not go round unattended: the model's own answers stop after three turns nobody typed, and the question waits for the user", async () => {
   await inHome(async ({ db, project }) => {
     project('simba');
-    const asks = ({ db: at, id }) => void ask(at, id, 'And then?', NOW);
+    // A new question each time: the same one again would be the user's at once (`repeat`).
+    let n = 0;
+    const asks = ({ db: at, id }) => void ask(at, id, `And after step ${++n}?`, NOW);
     const answer = (id) => reply('tool_use', [job(id, { action: 'answer', job: 1, text: 'Carry on as the README says.' })]);
     const { session, answers } = chatWith(db, {
       chat: [reply('tool_use', [delegate('t0', { agent: 'scout', title: 'look around' })]), says('started'), answer('a1'), says('answered'), answer('a2'), says('answered'), answer('a3'), says('answered'), answer('a4'), says('it keeps asking: over to you')],
