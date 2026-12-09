@@ -4,6 +4,22 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+- **A reply reads as neatly as Claude Code's.** Drawn side by side with Claude Code 2.1.340 in a real terminal at 80,
+  100 and 120 columns, a reply now follows Claude Code where that was the neater, and keeps what you approved where
+  it was not. A list stands at the reply's margin, its marker under the first letter of the paragraph over it — two
+  columns back from where it was — an item that wraps goes on under its words whatever its marker's width (`10.`, a
+  plain-mode `[ ]`), and a nested list sits two columns in. A list written with a blank line between its items is
+  drawn close, as one list; a paragraph inside an item keeps its row. A quote's bar stands at the margin too, upright
+  on every row the quote wraps to. The blank rows are the screen's now, not the model's: one row over and under a
+  heading, a code block, a table and a rule whether or not the reply left one (Claude Code runs them together), never
+  two however many it left, and none before a reply's first words — the mark is never left beside an empty row. A
+  table whose cells fold has a rule between its rows, so the second line of a cell is not read as a row; a table of
+  one-line rows stays as close as it was. While a reply arrives nothing above the line being written moves: the row
+  over a paragraph, a heading or code is there with its first letters, a mark with no word after it yet (`-`, `1.`,
+  `##`) draws nothing, and a table is drawn from its rule on and grows a row at a time — no line of pipes drawn and
+  then taken away. Kept as they were: the marks, `•` for a bullet, the faint rule, a link's address beside its words,
+  and code whole from the first column so a copy is the code. Plain mode and the pager follow the same rows.
+
 ## 0.9.0 — 2026-11-30
 
 - **A refusal becomes a question you can answer.** Three things the model was told to have you do by hand are now

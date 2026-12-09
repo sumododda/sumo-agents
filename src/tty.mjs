@@ -157,14 +157,24 @@ export function inline(line, s) {
 /** A list item's marker: a bullet, or a number with its stop. */
 const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 
+/** A heading's line: its level, its words. */
+const HEADING = /^(#{1,6})\s+(.*)$/;
+
+/** A line that is a rule across the reply. */
+const RULE = /^\s*(---|\*\*\*|___)\s*$/;
+
 /**
- * The indent a line that goes on with a list item is drawn at: under the item's text, not its marker. Null for a
- * line that is no list item.
+ * A list item as it is drawn — null for a line that is none: its marker at the indent the reply gave it, so a list
+ * stands at the margin of the paragraph over it and a nested one as deep as it was written; its words; and `hang`, the
+ * indent a line that goes on with the item is drawn at — under its words, not its marker, whatever the marker's width.
  */
-function hangOf(line) {
+function itemOf(line, s) {
   const item = LIST_ITEM.exec(line);
   if (!item) return null;
-  return `${item[1]}${' '.repeat(/\d/.test(item[2]) ? item[2].length + 3 : 4)}`;
+  const numbered = /\d/.test(item[2]);
+  const task = numbered ? null : /^\[([ xX])\]\s+(.*)$/.exec(item[3]);
+  const mark = numbered ? s.dim(`${item[2].slice(0, -1)}.`) : !task ? s.dim(s.g.bullet) : task[1] === ' ' ? s.dim(s.g.todo) : s.green(s.g.done);
+  return { lead: `${item[1]}${mark} `, text: task ? task[2] : item[3], hang: `${item[1]}${' '.repeat(visible(mark) + 1)}` };
 }
 
 const words = (list) => new Set(list.split(' '));
@@ -239,17 +249,19 @@ export function renderLine(line, s, { fence = false, width = MAX_WIDTH, hang = n
   // code. `whole`, a line too long for the window is left for the terminal to wrap, and a copy joins it again; else it
   // goes on under itself, at its own indent, so the code keeps its shape.
   if (fence) return whole ? highlight(line, lang, s, code) : wrap(highlight(line, lang, s, code), width, /^\s*/.exec(line)[0]);
-  const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+  const heading = HEADING.exec(line);
   if (heading) return wrap(heading[1].length === 1 ? s.bold(s.underline(inline(heading[2], s))) : s.bold(inline(heading[2], s)), width);
-  const item = LIST_ITEM.exec(line);
-  if (item && !/\d/.test(item[2])) {
-    const task = /^\[([ xX])\]\s+(.*)$/.exec(item[3]);
-    const mark = task ? (task[1] === ' ' ? s.dim(s.g.todo) : s.green(s.g.done)) : s.dim(s.g.bullet);
-    return wrap(`${item[1]}  ${mark} ${inline(task ? task[2] : item[3], s)}`, width, `${item[1]}    `);
+  const item = itemOf(line, s);
+  if (item) return wrap(`${item.lead}${inline(item.text, s)}`, width, item.hang);
+  // A quote's bar stands where the quote was written — the margin, or a list item's indent — on every row it wraps to,
+  // and upright on each: the slant is the words', ended before the bar of the next row and begun again after it.
+  const quote = /^(\s*)>\s?(.*)$/.exec(line);
+  if (quote) {
+    const bar = `${quote[1]}${s.dim(s.g.quote)} `;
+    const [slant, upright] = s.italic('\n').split('\n');
+    return wrap(`${bar}${slant}${inline(quote[2], s)}${upright}`, width, `${upright}${bar}${slant}`);
   }
-  if (item) return wrap(`${item[1]}  ${s.dim(`${item[2].slice(0, -1)}.`)} ${inline(item[3], s)}`, width, hangOf(line));
-  if (/^\s*>\s?/.test(line)) return wrap(`  ${s.dim(s.g.quote)} ${s.italic(inline(line.replace(/^\s*>\s?/, ''), s))}`, width, `  ${s.dim(s.g.quote)} `);
-  if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) return s.dim(s.g.rule.repeat(Math.min(40, width)));
+  if (RULE.test(line)) return s.dim(s.g.rule.repeat(Math.min(40, width)));
   if (hang !== null && /^\s+\S/.test(line)) return wrap(`${hang}${inline(line.trim(), s)}`, width, hang);
   return wrap(inline(line, s), width);
 }
@@ -360,7 +372,11 @@ export function renderTable(rows, s, width) {
     const height = Math.max(...cells.map((c) => c.length));
     return Array.from({ length: height }, (_, n) => `${bar} ${cells.map((c, i) => style(pad(c[n] ?? '', widths[i], aligns[i]))).join(` ${bar} `)} ${bar}`);
   };
-  return [edge(box.tl, box.tm, box.tr), ...draw(table[0], s.bold), edge(box.ml, box.mm, box.mr), ...table.slice(1).flatMap((row) => draw(row, (t) => t)), edge(box.bl, box.bm, box.br)].join('\n');
+  const drawn = table.slice(1).map((row) => draw(row, (t) => t));
+  // Rows of a line each stand close. Once one folds, a rule between them tells a row from the next: without it the second
+  // line of one cell reads as a row of its own.
+  const between = drawn.some((lines) => lines.length > 1) ? [edge(box.ml, box.mm, box.mr)] : [];
+  return [edge(box.tl, box.tm, box.tr), ...draw(table[0], s.bold), edge(box.ml, box.mm, box.mr), ...drawn.flatMap((lines, i) => (i === 0 ? lines : [...between, ...lines])), edge(box.bl, box.bm, box.br)].join('\n');
 }
 
 /**
@@ -430,9 +446,36 @@ export function codeBlocks(text) {
 }
 
 /**
+ * What a blank row always stands over and under, whether or not the reply left a line blank there: a heading, code, a
+ * table, a rule. `closed` is a code block that has ended — the block that begins next is another one.
+ */
+const APART = new Set(['heading', 'code', 'closed', 'table', 'rule']);
+/** What a line outside a code block is to the rows around it. A list of bullets and a list of numbers are two lists. */
+const blockOf = (raw) => {
+  if (!raw.trim()) return 'blank';
+  if (HEADING.test(raw)) return 'heading';
+  const item = LIST_ITEM.exec(raw);
+  return item ? (/\d/.test(item[2]) ? 'number' : 'bullet') : RULE.test(raw) ? 'rule' : 'text';
+};
+/**
+ * Whether a blank row is drawn over a block of `kind`: `last` is the block drawn before it (null at the top of a reply,
+ * which opens on its words) and `blank`, whether the reply left a line blank between them. However many it left, it is one
+ * row — and none between two items of one list, which is drawn close whether it was written close or loose. Where it left
+ * none, what stands apart still gets its row; a paragraph and the list or quote under it stay as close as they were written.
+ */
+const rowOver = (last, blank, kind) => last !== null && (blank ? !(last === kind && (kind === 'bullet' || kind === 'number')) : last !== kind && (APART.has(last) || APART.has(kind)));
+/**
+ * A line still arriving that is so far only a mark — a bullet, a number, a heading's hashes, a fence or a rule half
+ * written — says nothing yet, and what it turns out to be decides where it stands: it is drawn once it has a word.
+ */
+const ONLY_MARK = /^\s*(?:#{1,6}|[-*+_]{1,3}|\d{1,9}[.)]?|`{1,2}|~{1,2}|>)\s*$/;
+
+/**
  * A reply rendered as it streams, each finished line handed to `write` with `{ code }`: whether it is a line of a code
  * block. `whole` leaves a code line unbroken for the terminal to wrap (see renderLine); the line still arriving is
- * always wrapped, for it is drawn and drawn again inside the window.
+ * always wrapped, for it is drawn and drawn again inside the window. The rows between its blocks are the renderer's, not
+ * the reply's (`rowOver`): a blank line is held until the line after it says whether a row belongs there, and the blank
+ * lines a reply opens or ends on draw nothing — the row over the next thing on the screen is that thing's own.
  */
 export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = {}) {
   let tail = '';
@@ -447,9 +490,18 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
   let code = { comment: false };
   /** A code line loses the indent its fence has, as Markdown reads it: a block in a list item is not drawn, or copied, at the item's indent. */
   let indent = '';
+  /** The block written last, and whether a blank line has come since: what `rowOver` asks. */
+  let last = null;
+  let blank = false;
   const unindented = (raw) => outOf(indent, raw);
-  /** A line rendered, or null for a fence: outside plain mode it draws no row of its own. */
-  const line = (raw) => {
+  /** A block's rows written, the blank row over them first where one belongs. */
+  const out = (kind, text, end, isCode = false) => {
+    if (rowOver(last, blank, kind)) write('\n', { code: false });
+    [last, blank] = [kind, false];
+    write(`${text}${end}`, { code: isCode });
+  };
+  /** A finished line written as what it is. A fence draws no row of its own outside plain mode, and a blank line none until the next line asks for it. */
+  const put = (raw, end) => {
     const marks = fenceOf(raw, opened);
     if (marks) {
       fence = !fence;
@@ -459,20 +511,24 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
       indent = fence ? marks[1] : '';
       code = { comment: false };
       // Plain mode names the block in words, for a reader.
-      if (s.plain) return s.dim(fence ? `code${marks[3] ? ` (${marks[3]})` : ''}:` : 'end of code');
-      return null;
+      if (s.plain) out('code', s.dim(fence ? `code${marks[3] ? ` (${marks[3]})` : ''}:` : 'end of code'), end);
+      if (!fence && last === 'code') last = 'closed';
+      return;
     }
-    if (fence) return renderLine(unindented(raw), s, { fence, width, lang, code, whole });
-    hang = hangOf(raw) ?? (/^\s+\S/.test(raw) || raw.trim() === '' ? hang : null);
-    return renderLine(raw, s, { width, hang: hangOf(raw) === null ? hang : null });
+    if (fence) return out('code', renderLine(unindented(raw), s, { fence, width, lang, code, whole }), end, true);
+    const item = itemOf(raw, s);
+    hang = item?.hang ?? (/^\s+\S/.test(raw) || raw.trim() === '' ? hang : null);
+    const kind = blockOf(raw);
+    if (kind === 'blank') blank = last !== null;
+    else out(kind, renderLine(raw, s, { width, hang: item ? null : hang }), end);
   };
-  const put = (raw, end) => {
-    const isCode = fence && !fenceOf(raw, opened);
-    const shown = line(raw);
-    if (shown !== null) write(`${shown}${end}`, { code: isCode });
+  /** The rows held so far written: a table once its rule has come, the lines they were otherwise. */
+  const settle = (end) => {
+    const held = rows;
+    rows = [];
+    if (held.length > 1 && TABLE_RULE.test(held[1])) out('table', renderTable(held, s, width), end);
+    else held.forEach((row, i) => put(row, i < held.length - 1 ? '\n' : end));
   };
-  /** The rows held so far: a table once its rule has come, the lines they were otherwise. */
-  const held = () => (rows.length >= 2 && TABLE_RULE.test(rows[1]) ? renderTable(rows, s, width) : rows.map((r) => renderLine(r, s, { width })).join('\n'));
   return {
     write(chunk) {
       tail += untab(chunk);
@@ -484,8 +540,7 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
           rows.push(raw);
           continue;
         }
-        if (rows.length > 0) write(`${held()}\n`, { code: false });
-        rows = [];
+        settle('\n');
         put(raw, '\n');
       }
     },
@@ -494,25 +549,49 @@ export function createRenderer(write, s, { width = MAX_WIDTH, whole = false } = 
         rows.push(tail);
         tail = '';
       }
-      if (rows.length > 0) write(`${held()}${tail ? '\n' : ''}`, { code: false });
+      settle(tail ? '\n' : '');
       if (tail) put(tail, '');
       tail = '';
-      rows = [];
       fence = false;
       opened = '';
       hang = null;
       lang = '';
       indent = '';
       code = { comment: false };
+      last = null;
+      blank = false;
     },
     /** Whether the line still arriving is a line of code. */
     get fenced() {
       return fence;
     },
-    /** What has not been written yet, rendered as far as it has got: the rows of a table, and the line still arriving. */
+    /**
+     * What has not been written yet, drawn as far as it has got and standing where it will once it is written — the blank
+     * row over it there already, so nothing above it moves when its line ends. A table is drawn from its rule on and
+     * grows a row at a time: a row of one is never drawn while it is written — cell by cell it would move every column
+     * with every word, and as a line of pipes it would be there and then gone. So a line that opens on a pipe waits to be
+     * whole, and one such line alone waits for the next to say whether it heads a table.
+     */
     get tail() {
-      const going = /^\s+\S/.test(tail) && hangOf(tail) === null ? hang : null;
-      return [rows.length > 0 ? held() : '', tail && !fenceOf(tail, opened) ? renderLine(fence ? unindented(tail) : closedForNow(tail), s, { fence, width, hang: going, lang, code: { ...code } }) : ''].filter(Boolean).join('\n');
+      const drawn = [];
+      let [over, gap] = [last, blank];
+      const add = (kind, text) => {
+        if (rowOver(over, gap, kind)) drawn.push('');
+        drawn.push(text);
+        [over, gap] = [kind, false];
+      };
+      const piped = !fence && /^\s*\|/.test(tail);
+      if (rows.length > 1 && TABLE_RULE.test(rows[1])) {
+        // Plain, a table is its rows as records: until one has come there is nothing of it to read.
+        if (!s.plain || rows.length > 2) add('table', renderTable(rows, s, width));
+      } else if (rows.length > 1 || (tail && !piped)) for (const held of rows) add('text', renderLine(held, s, { width }));
+      if (!tail || piped || fenceOf(tail, opened)) return drawn.join('\n');
+      if (fence) add('code', renderLine(unindented(tail), s, { fence, width, lang, code: { ...code } }));
+      else if (tail.trim() && !ONLY_MARK.test(tail)) {
+        const going = /^\s+\S/.test(tail) && !itemOf(tail, s) ? hang : null;
+        add(blockOf(tail), renderLine(closedForNow(tail), s, { width, hang: going }));
+      }
+      return drawn.join('\n');
     },
   };
 }

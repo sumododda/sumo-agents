@@ -256,9 +256,9 @@ test('a code block ends at its own fence: one of four backticks holds a block of
     reply.flush();
     return out;
   };
-  assert.deepEqual(drawn('````markdown\n# Title\n```js\nconst a = 1;\n```\nmore *text*\n````\nAfter, **bold**.\n'), ['code|# Title', 'code|```js', 'code|const a = 1;', 'code|```', 'code|more *text*', 'text|After, bold.']);
-  assert.deepEqual(drawn('~~~js\nconst a = `x`;\n~~~\nafter\n'), ['code|const a = `x`;', 'text|after']);
-  assert.deepEqual(drawn('```\na\n~~~\nb\n```\nafter\n'), ['code|a', 'code|~~~', 'code|b', 'text|after'], 'a fence of the other mark is a line of the block');
+  assert.deepEqual(drawn('````markdown\n# Title\n```js\nconst a = 1;\n```\nmore *text*\n````\nAfter, **bold**.\n'), ['code|# Title', 'code|```js', 'code|const a = 1;', 'code|```', 'code|more *text*', 'text|', 'text|After, bold.']);
+  assert.deepEqual(drawn('~~~js\nconst a = `x`;\n~~~\nafter\n'), ['code|const a = `x`;', 'text|', 'text|after']);
+  assert.deepEqual(drawn('```\na\n~~~\nb\n```\nafter\n'), ['code|a', 'code|~~~', 'code|b', 'text|', 'text|after'], 'a fence of the other mark is a line of the block');
 });
 
 test('a paste while a call waits for its answer is dropped: it answers nothing and is not left in the box behind', async () => {
