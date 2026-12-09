@@ -275,19 +275,34 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   // the run — a command has limits of its own. `quiet` is what the wait on the SDK loses to when it comes.
   let wentQuiet = false;
   let hush = null;
+  /** The run is over: nothing is counted, and nothing the SDK says late is a sign of life. */
+  let over = false;
   let giveUp;
   const quiet = new Promise((_, reject) => (giveUp = reject));
   quiet.catch(() => {});
-  const lively = () => {
-    onAlive?.();
+  // The count, begun again. While a tool is at work the count only waits — that is not life: a tool that hangs must still
+  // look silent to whoever watches the job for a stall.
+  const arm = () => {
     clearTimeout(hush);
+    if (over) return;
     hush = setTimeout(() => {
-      if (working.size > 0) return lively();
+      if (working.size > 0) return arm();
       wentQuiet = true;
       cancel('error');
       giveUp(new Error(WENT_QUIET(idleMs)));
     }, idleMs);
   };
+  const lively = () => {
+    if (over) return;
+    onAlive?.();
+    arm();
+  };
+  const finished = () => {
+    over = true;
+    clearTimeout(hush);
+  };
+  /** A wait on Cursor that says nothing while it lasts — an agent being made, a message being taken — lost to the silence as the stream is. */
+  const within = (asked) => Promise.race([asked, quiet]);
 
   // One call: refused once the run is stopping; else through the gate and the tool as on Claude, under the run's own signal,
   // its result watched as a round on Claude is, and the call and its answer joined to the conversation together.
@@ -404,20 +419,30 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   let agent;
   const send = async (said) => {
     const told = params.messages.at(-1);
-    run = await agent.send(said, { onDelta });
+    const sending = agent.send(said, { onDelta });
+    // A run that begins after the wait for it was given up is cancelled as soon as it comes: nothing is left running at Cursor.
+    sending.then((late) => over && late?.cancel?.().catch(() => {}), () => {});
+    run = await within(sending);
     agents.set(params, { agentId: agent.agentId, last: told, workspace: ctx.cwd });
     onRequest?.(turns + 1);
     lively();
   };
   const tools = cursorTools(params);
-  const made = () => Agent.create({ apiKey, model, tools, local });
+  // An agent that is made after the wait for it was given up is let go as soon as it comes.
+  const held = (making) => {
+    making.then((late) => over && late?.close?.(), () => {});
+    return within(making);
+  };
+  const made = () => held(Agent.create({ apiKey, model, tools, local }));
   try {
     let message = toSend(from, first);
+    arm();
     if (first) agent = await made();
     else {
       try {
-        agent = await Agent.resume(known.agentId, { apiKey, model, tools, local });
-      } catch {
+        agent = await held(Agent.resume(known.agentId, { apiKey, model, tools, local }));
+      } catch (cause) {
+        if (wentQuiet) throw cause;
         // An agent that cannot be picked up again — gone from Cursor's store, or refused — is let go, and a new one is told the
         // whole conversation: kept, it would be asked for again, and refused again, on every turn after this one.
         agents.delete(params);
@@ -427,6 +452,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     }
     await send(message);
   } catch (cause) {
+    finished();
     agent?.close?.();
     return failed(describeCursorError(cause));
   }
@@ -484,7 +510,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns + 1}: ${why}`);
     return { turns, stop: 'error', error: why, text, totals, toldLast: watch.toldLast };
   } finally {
-    clearTimeout(hush);
+    finished();
     signal?.removeEventListener('abort', onAbort);
     await drain();
     agent.close?.();

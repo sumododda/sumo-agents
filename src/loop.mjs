@@ -18,7 +18,7 @@ import { paths, REPO_ROOT } from './paths.mjs';
 import { getProject } from './projects.mjs';
 import { noteSessionOutside } from './sessions.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
-import { ASK_TOOL, BASH_TOOL, childEnv, digest, EDITOR_TOOL, INTERRUPTED, killGroup, runTool } from './tools.mjs';
+import { ASK_TOOL, BASH_TOOL, childEnv, digest, EDITOR_TOOL, INTERRUPTED, killGroup, runTool, sweepKept } from './tools.mjs';
 import { changesSince, diffStat, verdictLines } from './verify.mjs';
 import { isWebCall, isWebResult, isWebTool, WEB_TOOLS, webResult } from './web.mjs';
 import { weighed, weightOf } from './weight.mjs';
@@ -908,6 +908,8 @@ export function contextFor(project, { jobId = null, sandbox = true, network = tr
   // configuration, take work unverified, write memory as if they had said it — is refused where it is read, however it was spelled.
   const env = { ...childEnv(), SUMO_TOOL: '1', ...(jobId === null ? {} : { SUMO_JOB: String(jobId) }) };
   const spill = jobId === null ? join(paths().logs, 'output') : join(paths().jobs, String(jobId), 'output');
+  // Where outputs are kept is tidied as a process first learns of it: what a closed job left there is a week old some day, and nothing else comes by.
+  sweepKept();
   const root = tree ?? project.path;
   return { cwd: root, roots: [root, ...(jobId === null ? [] : [join(paths().jobs, String(jobId))])], env, spill, sandbox, network };
 }
@@ -946,9 +948,9 @@ export const networkOn = (db) => shellSwitch(db, 'shell.network') !== 'off';
  * While it runs, what it is doing is kept where every reader finds it (`beat`,
  * `stateOf`, src/jobs.mjs), and a run that shows no sign of life is marked
  * stalled, written to the ledger, and said to `onStall` — once; `onRevive`
- * hears it show life again. `stallLookMs` is how often that is looked at.
+ * hears it show life again. `stall` is how that is looked at, for tests: `{ lookMs, sleptMs }`.
  */
-export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, signal = null, onStart = null, onTool = null, onResult = null, onTurn = null, onThinking = null, onRetry = null, onCompact = null, onStall = null, onRevive = null, stallLookMs = undefined, inbox = null, approve = null } = {}) {
+export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, signal = null, onStart = null, onTool = null, onResult = null, onTurn = null, onThinking = null, onRetry = null, onCompact = null, onStall = null, onRevive = null, stall = {}, inbox = null, approve = null } = {}) {
   const job = getJob(db, id);
   if (job.status !== 'running' && job.status !== 'needs_input') throw new UsageError(`j${id} is ${job.status} — only a running job can be run`);
   // Queued behind other jobs, it has no brief and no start yet: it is started first (`startQueued`, src/jobs.mjs), never run as it is.
@@ -1035,7 +1037,7 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     pulse = beat(id, {
       limits: { requests: MAX_TURNS, usd, ms: clock?.ms ?? null },
       ...(now ? { now: () => Date.parse(now()) } : {}),
-      ...(stallLookMs === undefined ? {} : { lookMs: stallLookMs }),
+      ...stall,
       // Nobody may be there to hear it: the ledger holds that it happened, and when, beside the requests around it.
       onStall: (stall) => {
         logRun(db, { kind: ledger.kind, model: modelId(job.model), result: { ok: false, usage: usageOf(modelId(job.model), null) }, note: stallLine(stall), now: now?.() ?? new Date().toISOString(), jobId: id, sessionId: ledger.sessionId });

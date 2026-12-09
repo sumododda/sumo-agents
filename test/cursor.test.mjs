@@ -1315,3 +1315,100 @@ test('a job on Cursor is shown its meter as one on Claude is: its limits in the 
     }
   });
 });
+
+const SIMPLE = () => ({ model: 'composer-2.5', system: [], messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [BASH_TOOL] });
+/** The timers this process still has pending: a run that is over must have left none of its own. */
+const pendingTimers = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length;
+
+test('a tool of Sumo\'s at work on Cursor is not a sign of life while it runs: past the bound the run is left alone, and nobody is told the job showed life', async () => {
+  await withHome(freshHome(), KEY, async () => {
+    const db = openDb();
+    try {
+      const alive = [];
+      let began = 0;
+      let ended = 0;
+      const hung = fakeCursor([
+        async function* ({ tools, onDelta }) {
+          began = Date.now();
+          // Four times the bound and not a word: a command that hangs.
+          await tools.bash.execute({ command: 'sleep 1.2' }, {});
+          ended = Date.now();
+          used(onDelta, 1000);
+          yield said('done');
+        },
+      ]);
+      const outcome = await converseCursor(db, SIMPLE(), { ctx: { cwd: place(), roots: [place()], sandbox: false }, ledger: { kind: 'worker' }, idleMs: 300, onAlive: () => alive.push(Date.now()), now: () => NOW, sdk: hung.sdk });
+      assert.equal(outcome.stop, 'end_turn', 'the run is not ended for a tool that takes long');
+      const during = alive.filter((at) => at > began + 100 && at < ended - 100);
+      assert.deepEqual(during, [], 'no sign of life is said while the tool says nothing: the stall watchdog must still see a hung one');
+      assert.ok(alive.some((at) => at <= began + 100), 'the call beginning was one');
+      assert.ok(alive.some((at) => at >= ended - 100), 'and its answer');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('nothing of a Cursor run ticks on after it: one whose first send fails after the SDK had already said something leaves no timer behind', async () => {
+  await withHome(freshHome(), KEY, async () => {
+    const db = openDb();
+    try {
+      const before = pendingTimers();
+      const alive = [];
+      const Agent = {
+        create: async () => ({
+          agentId: 'agent-1',
+          close() {},
+          // An update arrives, and then the send is refused.
+          send: async (_message, { onDelta }) => {
+            onDelta({ update: { type: 'status', text: 'queued' } });
+            throw new Error('the plan leaves this model out');
+          },
+        }),
+      };
+      const outcome = await converseCursor(db, SIMPLE(), { ctx: { cwd: place() }, ledger: { kind: 'worker' }, idleMs: 60_000, onAlive: () => alive.push(1), now: () => NOW, sdk: { Agent, emptyFs: () => EMPTY_FS } });
+      assert.equal(outcome.stop, 'error');
+      assert.match(outcome.error, /the plan leaves this model out/);
+      assert.equal(pendingTimers(), before, 'the silence is no longer being counted');
+      // And a run that ended well: nothing either, and a late update from the SDK is not a sign of life.
+      let late;
+      const fine = fakeCursor([
+        async function* ({ onDelta }) {
+          late = onDelta;
+          used(onDelta, 1000);
+          yield said('done');
+        },
+      ]);
+      await converseCursor(db, SIMPLE(), { ctx: { cwd: place() }, ledger: { kind: 'worker' }, idleMs: 60_000, onAlive: () => alive.push(2), now: () => NOW, sdk: fine.sdk });
+      assert.equal(pendingTimers(), before);
+      const heard = alive.length;
+      late({ update: { type: 'status', text: 'after the end' } });
+      assert.equal(alive.length, heard, 'nothing is heard from a run that is over');
+      assert.equal(pendingTimers(), before, 'and no count is started again');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('an agent Cursor never makes, and a send it never takes, are held to the same bound as a run that shows nothing', async () => {
+  await withHome(freshHome(), KEY, async () => {
+    const db = openDb();
+    try {
+      const never = new Promise(() => {});
+      const began = Date.now();
+      const unmade = await converseCursor(db, SIMPLE(), { ctx: { cwd: place() }, ledger: { kind: 'worker' }, idleMs: 1000, now: () => NOW, sdk: { Agent: { create: () => never }, emptyFs: () => EMPTY_FS } });
+      assert.equal(unmade.stop, 'error');
+      assert.match(unmade.error, /^Cursor sent nothing for 1 s/);
+      let closed = 0;
+      const agent = { agentId: 'agent-1', close: () => closed++, send: () => never };
+      const unsent = await converseCursor(db, SIMPLE(), { ctx: { cwd: place() }, ledger: { kind: 'worker' }, idleMs: 1000, now: () => NOW, sdk: { Agent: { create: async () => agent }, emptyFs: () => EMPTY_FS } });
+      assert.equal(unsent.stop, 'error');
+      assert.match(unsent.error, /^Cursor sent nothing for 1 s/);
+      assert.equal(closed, 1, 'the agent that was made is let go');
+      assert.ok(Date.now() - began < 10_000);
+    } finally {
+      db.close();
+    }
+  });
+});
