@@ -601,7 +601,7 @@ function runShow(db, { args, flags }) {
 
 function savedLines({ memory: saved, similar, redacted, archived, topicTaken }) {
   const out = [`saved ${line(saved)}`];
-  // One memory to a topic: named for one another memory holds, it is kept as typed, without it.
+  // One memory to a topic in a scope: named for one another memory holds, of either kind, it is kept as typed, without it.
   if (topicTaken) out.push(`topic ${topicTaken.topic} is m${topicTaken.id}'s: saved without a topic`);
   // One in, one out: said, with how the one put away is found again.
   if (archived) out.push(`${scopeLabel(saved.scope)} already held ${memory.capOf(saved.type)}: m${archived}, which the pass derived, was archived to make room — sumo search --archived finds it`);

@@ -196,7 +196,10 @@ function runIn(root, model) {
   // A conversation is read once, when it is over.
   const close = () => {
     raise('session-end', { session_id: `probe-${session}` });
-    passes.push(`session ${session}: ${sumo(['memory', 'run']).stdout.split('\n')[0]}`);
+    // What the pass read and spent, then each thing it filed and each proposal the rules dropped, with the reason: a
+    // statement that left nothing was either never proposed or dropped here, and the two are mended in different places.
+    const [first, ...rest] = sumo(['memory', 'run']).stdout.trimEnd().split('\n');
+    passes.push(`session ${session}: ${first}`, ...rest.map((l) => `  ${l}`));
   };
   for (const [id, text] of TURNS) {
     if (session !== null && id !== session) close();

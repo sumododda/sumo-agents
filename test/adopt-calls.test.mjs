@@ -142,6 +142,30 @@ test('what the model is asked is terse: thinking turned down, a limit to the siz
   assert.match(plan, new RegExp(`^keep m${ids[0]} fact staging-port \\|`, 'm'), 'the rest of its call is not lost with it');
 });
 
+test('a topic is one memory\'s in a scope whatever its kind: a rule and a fact given one topic are sent back, and one may be merged into the other across kinds', () => {
+  const s = home();
+  const ids = seed(s, 'project:slate', ['slate uses pnpm, never npm', 'slate moved from pnpm to bun last week']);
+  const table = join(s.root, 'answers.json');
+  writeFileSync(table, JSON.stringify({ byId: { [ids[0]]: { id: ids[0], action: 'rule', topic: 'package-manager' }, [ids[1]]: { id: ids[1], action: 'fact', topic: 'package-manager' } }, extra: [] }));
+  const clash = adopt(s, { FAKE_ANSWERS: table });
+  assert.ok(clash.asked[1].prompt.includes(`- m${ids[1]} and m${ids[0]} share the topic package-manager: merge one into the other, or name what tells them apart`));
+  // Asked for alone, each is given it again: the plan lets one hold it.
+  assert.equal(clash.plan.match(/^keep m\d+ (?:rule|fact) package-manager \|/gm).length, 1);
+  assert.equal(clash.plan.match(/^keep m\d+ (?:rule|fact) - \|/gm).length, 1);
+
+  // Said twice, once as how things are done and once as what is so: the fact is merged into the rule.
+  writeFileSync(table, JSON.stringify({ byId: { [ids[0]]: { id: ids[0], action: 'merge', into: ids[1] }, [ids[1]]: { id: ids[1], action: 'rule', topic: 'package-manager' } }, extra: [] }));
+  const merged = adopt(s, { FAKE_ANSWERS: table });
+  assert.equal(merged.asked.length, 1, 'nothing to send back');
+  assert.match(merged.plan, new RegExp(`^merge m${ids[0]} into m${ids[1]}$`, 'm'));
+  const file = /^to take it: sumo memory adopt --apply (.+)$/m.exec(merged.out)[1];
+  assert.equal(s.sumo(['memory', 'adopt', '--apply', file, '--yes']).code, 0);
+  assert.deepEqual(s.sql((db) => db.prepare('SELECT id, type, state, topic FROM memories ORDER BY id').all().map((m) => ({ ...m }))), [
+    { id: ids[0], type: 'fact', state: 'archived', topic: null },
+    { id: ids[1], type: 'rule', state: 'active', topic: 'package-manager' },
+  ]);
+});
+
 test('the price said before the first call is the most the run can spend — "at most $X", counted from the calls planned and the halvings allowed, each answer at the limit — and a model that bills every answer at the limit spends no more', () => {
   for (const env of [{ FAKE_AT_CAP: '1' }, { FAKE_AT_CAP: '1', FAKE_TOKENS_EACH: '1500' }, { FAKE_AT_CAP: '1', FAKE_TOKENS_EACH: '9000' }, {}]) {
     const s = home();
