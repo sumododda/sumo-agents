@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline/promises';
 import { isAdvisorTool } from './advisor.mjs';
 import { getMeta } from './db.mjs';
 import { closeTab, openWatchTab, runHerdr } from './herdr.mjs';
-import { acceptInconclusive, activityOf, afterOf, answer as answerJob, appendLive, attemptsSettled, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, runFollowed, seeHead, settle as settleJob, standingOf, startLive, startQueued, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
+import { abandon as abandonJob, acceptInconclusive, activityOf, afterOf, answer as answerJob, appendLive, attemptsSettled, atWork, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, retry as retryJob, runFollowed, seeHead, seeOutside, settle as settleJob, shellOpen, standingOf, startLive, startQueued, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
 import { runJobTool } from './jobtools.mjs';
 import { handleEvent } from './hooks.mjs';
 import { COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
@@ -27,7 +27,7 @@ import { verifyCommands } from './scan.mjs';
 import { spawnDetached } from './scribe.mjs';
 import { passLines, runMemoryPass } from './keeper.mjs';
 import { currentProject, describeSaved, findSaved, loadState, lockFile, noteSessionOutside, saveState, savedSessions, sessionLine, shortId, withoutThinking } from './sessions.mjs';
-import { ASK_TOOL, BASH_TOOL, cap, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, JOB_TOOL, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
+import { ASK_TOOL, backgrounded, BASH_TOOL, cap, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, JOB_TOOL, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
 import { ago, closest } from './text.mjs';
 import { changedRegions, colourEnabled, createRenderer, explained, header, pathFrom, prompt, renderBlock, safeForTerminal, styles, tilde, toolView, widthOf, wrap } from './tty.mjs';
@@ -416,9 +416,20 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   const stoppedByUser = new Set();
   /** What background jobs reported and the model has not read yet: `{ id, text, quiet }`. */
   const reports = [];
-  /** Turns nobody typed since the user last did: past UNWATCHED_TURNS no new job is made. And the jobs made since they spoke. */
+  /** Turns nobody typed since the user last spoke: past UNWATCHED_TURNS no new job is made. And the jobs made since they spoke. */
   let woken = 0;
   let madeUnwatched = 0;
+  /** The jobs run or answered here since the user last spoke: past UNWATCHED_TURNS none of them is run or answered again unasked. */
+  const ranUnwatched = new Set();
+  /**
+   * Where each repository this chat works in stood at its last look, and whether a shell command of the chat's own or of a
+   * job it runs could have run since (`seeOutside`, src/jobs.mjs): what shows a commit to be nobody's here. `shells` holds
+   * those commands in flight, each by its call; `leftRunning` says the chat's own shell left one in the background — nothing
+   * here hears it end, so from then on this process never shows itself at rest.
+   */
+  const looks = new Map();
+  const shells = new Set();
+  let leftRunning = false;
   /** The jobs made here to follow others and not started yet, each with how its delegate call is answered if that still waits (`settle`). */
   const queue = new Map();
   /** The jobs whose delegate call is still at work here — the job, then whatever follows it unasked: a job waiting for one of them waits for the call. */
@@ -476,6 +487,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     seen = new Map();
     opened = new Set();
     keys.clear();
+    // What an earlier session saw is not this one's to vouch for: its looks begin again.
+    looks.clear();
     spoken = Boolean(saved);
     transcript = join(paths().logs, 'sessions', `${sessionId}.jsonl`);
     const block = handleEvent(db, 'session-start', { session_id: sessionId, cwd, transcript_path: transcript, source }, now());
@@ -524,7 +537,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   function persist() {
     if (!spoken) return;
     try {
-      saveState({ id: sessionId, messages: params.messages, model, effort, routed, cwd, contextTokens: lastContext, now: now(), pending: reports.map(({ id, quiet, text }) => ({ id, quiet, text })) });
+      saveState({ id: sessionId, messages: params.messages, model, effort, routed, cwd, contextTokens: lastContext, now: now(), pending: reports.map(({ id, quiet, text, asks }) => ({ id, quiet, text, asks })) });
     } catch (cause) {
       throw new UsageError(`the session could not be saved: ${cause.message}`);
     }
@@ -616,10 +629,10 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     // A pick is the user's decision in the MODEL's words — the question and the option are both its own — so it is no
     // turn of theirs: kept as one, the model wrote "the user's latest message" itself, and the memory pass cited it.
     // The transcript holds the pick, as this tool's result. Only what they typed is a turn.
-    if (picked) spokeAt = tick++;
+    if (picked) spoke();
     if (picked) return { content: `The user chose: ${picked.label}` };
     const text = typeof answer?.text === 'string' ? answer.text.trim() : '';
-    if (text) spokeAt = tick++;
+    if (text) spoke();
     if (!text) return { content: 'no answer: the user turned the question away. Do not ask it again; decide it yourself and say what you assumed, or carry on another way.', isError: true };
     const brought = event('prompt', { prompt: text, context_tokens: lastContext });
     noteGuides(brought);
@@ -666,6 +679,53 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     return made.then(({ answer }) => answer);
   }
 
+  /** The user has spoken — a message, a word while the chat worked, an answer to a question put to them: what counts turns nobody typed starts again. */
+  function spoke() {
+    spokeAt = tick++;
+    woken = 0;
+    madeUnwatched = 0;
+    ranUnwatched.clear();
+  }
+
+  /** The reports the model is about to read, taken off the list. A job's question among them is on the screen and before the model from this moment: what the user says after it can be their answer to it. */
+  function read() {
+    const taken = reports.splice(0);
+    for (const report of taken) for (const id of report.asks ?? []) askedAt.set(id, tick++);
+    return taken;
+  }
+
+  /** The calls that run a command which could commit: the shell, and an MCP server's tool. Sumo's own checks, an edit, a note cannot. */
+  const runsShell = (call) => call.name === BASH_TOOL.name || isMcpTool(call.name);
+  /** Whether a shell command of this chat's — its own, or one of a job it runs, a worker's left in the background among them — is running, or may be. */
+  const shellBusy = () => shells.size > 0 || leftRunning || [...jobs.keys()].some((id) => shellOpen(db, id));
+  /** A look at every repository this chat has worked in (`seeOutside`): what landed since the last one, with no such command running, was nobody's here. */
+  function look() {
+    for (const [root, last] of looks) looks.set(root, seeOutside(db, sessionId, root, last, shellBusy()));
+  }
+  /** A repository joins the ones looked at: from here on, not before. */
+  function track(root) {
+    if (!looks.has(root)) looks.set(root, seeOutside(db, sessionId, root, null, shellBusy()));
+  }
+  /** Around every shell command of the chat's or of a job's here, named by its call (`key`): a look before it runs and a look once it has. */
+  function shellBegins(root, key) {
+    if (root) track(root);
+    shells.add(key);
+    look();
+  }
+  function shellEnds(key) {
+    shells.delete(key);
+    look();
+  }
+
+  /** What is said to a new job past the turns nobody typed. */
+  const NOT_MADE = () =>
+    `not made: the user has not spoken since ${madeUnwatched} job${madeUnwatched === 1 ? '' : 's'} ago — ${woken} turns in a row were started by reports, not by them. ` +
+    'Tell them where things stand — what is done, what is left — and wait for their word before starting new work. An open job not run or answered since they spoke can still be continued or answered, once; any can be stopped.';
+  /** What is said to a continuation or an answer of the model's own, past the turns nobody typed, for a job already run or answered since the user spoke. */
+  const UNWATCHED = (id) =>
+    `not done: j${id} has already been run or answered since the user last spoke, and ${woken} turns in a row were started by reports, not by them — each run spends afresh. ` +
+    'Tell them where things stand and wait for their word. Reports are still read; status, stop and tell still work.';
+
   /** Places among the jobs at work promised to calls still being made: counted with the jobs at work, so nothing started meanwhile takes them. */
   let reserved = 0;
 
@@ -708,8 +768,28 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
 
   /** One delegate call, made: the job picked up or created, and begun or queued. What comes back holds the call's answer, which may be a long way off. */
   async function prepare(input, callId) {
+    // A job closed from a terminal since the last look may have freed a queued one: seen before this call is judged.
+    advance();
     if (input.job !== undefined && input.job !== null) {
       const job = getJob(db, parseJobId(input.job));
+      // A closed job is tried again, as `sumo job retry` tries one: a new job a step up, with what the attempt before it found
+      // (`retry`, src/jobs.mjs — a failed one, or a done one a review found wanting). New work, like any job made.
+      if (job.status !== 'running' && job.status !== 'needs_input') {
+        if (woken > UNWATCHED_TURNS) throw new UsageError(NOT_MADE());
+        const held = hold(job.agent, job.project, !hasCommit(getProject(db, job.project).path));
+        let again;
+        try {
+          activity(`briefing a ${job.agent}…`);
+          again = await retryJob(db, job.id, { now: now() });
+        } catch (cause) {
+          held.release();
+          advance();
+          throw cause;
+        }
+        madeUnwatched++;
+        return { answer: launch(again.job.id, [], again.warnings, callId, held) };
+      }
+      if (woken > UNWATCHED_TURNS && ranUnwatched.has(job.id)) throw new UsageError(UNWATCHED(job.id));
       if (jobs.has(job.id) || atCall.has(job.id)) throw new UsageError(`j${job.id} is at work here already — its report comes when it ends`);
       if (queue.has(job.id)) throw new UsageError(`j${job.id} is queued here already — it starts once the jobs it waits for have closed DONE`);
       // One left queued by a chat that closed is queued here again: code starts it as it would have.
@@ -719,13 +799,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       }
       return { answer: launch(job.id, [], [], callId, hold(job.agent, job.project, treeOf(db, job.id) === null)) };
     }
-    // Reports are always read; what stops after a run of turns nobody typed is new work. An open job can still be continued.
-    if (woken > UNWATCHED_TURNS) {
-      throw new UsageError(
-        `not made: the user has not spoken since ${madeUnwatched} job${madeUnwatched === 1 ? '' : 's'} ago — ${woken} turns in a row were started by reports, not by them. ` +
-          'Tell them where things stand — what is done, what is left — and wait for their word before starting new work. An open job can still be continued (`job`), answered or stopped.',
-      );
-    }
+    // Reports are always read; what stops after a run of turns nobody typed is new work — and a second run or answer for a job (`UNWATCHED`).
+    if (woken > UNWATCHED_TURNS) throw new UsageError(NOT_MADE());
     const asked = [2, 3].includes(input.attempts) ? input.attempts : 1;
     const agent = input.agent ?? 'worker';
     const project = getProject(db, input.project ?? '');
@@ -778,9 +853,11 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     // A job made to follow this one — its retry, or its review — is at work under the same call, and stopped with it.
     const follow = (next) => {
       ids.push(next);
+      ranUnwatched.add(next);
       if (own) stops.set(next, handle);
     };
     atCall.add(id);
+    for (const each of ids) ranUnwatched.add(each);
     const work = (siblings.length === 0 ? runFollowedHere(id, warnings, { signal, callId, begun }, follow) : runAttempts(ids, warnings, { signal, callId, begun })).finally(() => {
       held.release();
       atCall.delete(id);
@@ -791,6 +868,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       return work.then(
         (result) => {
           advance();
+          // With no background the call's answer is where the model reads a job's question.
+          for (const each of ids) if (getJob(db, each).status === 'needs_input') askedAt.set(each, tick++);
           return result;
         },
         (cause) => {
@@ -823,7 +902,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
             return handle.claim({ result, closed });
           }
           // Its own report first, then what its end starts or closes: a job closed because this one failed is said after the failure.
-          reports.push({ id, quiet, text: `${AUTOMATED} ${ids.map((each) => `j${each}`).join(', ')} ${ids.length === 1 ? 'has' : 'have'} reported.\n${result.content}${stillBehind(id)}` });
+          reports.push({ id, quiet, asks: ids.filter((each) => getJob(db, each).status === 'needs_input'), text: `${AUTOMATED} ${ids.map((each) => `j${each}`).join(', ')} ${ids.length === 1 ? 'has' : 'have'} reported.\n${result.content}${stillBehind(id)}` });
           // Kept with the session as soon as it comes: a chat closed before the next message still has it when picked up again.
           keepQuietly();
           advance();
@@ -965,15 +1044,17 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   async function jobTool(input, callId = null) {
     const action = String(input.action ?? '');
     if (action === 'status') {
+      advance();
       const at = [jobs.size > 0 && `at work here: ${[...jobs.keys()].map((j) => `j${j}`).join(', ')} (${MAX_JOBS} at most)`, queue.size > 0 && `queued here: ${[...queue.keys()].map((j) => `j${j}`).join(', ')}`].filter(Boolean);
       return { content: capRedacted([...statusLines(db, { here }), ...(at.length > 0 ? [at.join(' · ')] : [])].join('\n')) };
     }
-    if (!['stop', 'tell', 'answer', 'accept'].includes(action)) throw new UsageError('`action` is one of: status, stop, tell, answer, accept');
+    if (!['stop', 'tell', 'answer', 'accept', 'abandon'].includes(action)) throw new UsageError('`action` is one of: status, stop, tell, answer, accept, abandon');
     if (input.job === undefined || input.job === null) throw new UsageError(`${action} needs \`job\`: the job's number`);
     const id = parseJobId(input.job);
     const job = getJob(db, id);
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (action === 'stop') return stopForModel(job);
+    if (action === 'abandon') return abandonForModel(job);
     if (action === 'tell') {
       if (!text) throw new UsageError('tell needs `text`: the line for the job');
       if (job.queued) throw new UsageError(`j${id} has not started — nothing reads a message yet; it will have the reports of the jobs it waits for`);
@@ -990,7 +1071,15 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       if (jobs.has(id) || atCall.has(id)) throw new UsageError(`j${id} has asked, and its run here is still ending — answer it when its report has reached you`);
       // The user's own answer is one they gave: after the question reached this chat, they typed, steered or answered an ask.
       const relayed = input.from_user === true;
-      if (relayed && spokeAt < (askedAt.get(id) ?? 0)) throw new UsageError(`from_user says this answer is the user's, but they have said nothing since j${id} asked. Put the question to them with the ask tool first — or, if memory or the code settles it, answer without from_user and say what you looked at.`);
+      // A question this chat never put before the model — from an earlier session, or before it was picked up again — was
+      // never on the user's screen here either: it is shown now, and nothing they said before this counts as its answer.
+      if (relayed && !askedAt.has(id)) {
+        askedAt.set(id, tick++);
+        throw new UsageError(`from_user says this answer is the user's, but j${id}'s question had not been shown in this chat until now. It asks: ${questionOf(db, id)}\nPut that to the user with the ask tool, then pass their answer on.`);
+      }
+      // A turn of the model's own may answer once: past the turns nobody typed, a job already run or answered since the user spoke waits for them.
+      if (!relayed && woken > UNWATCHED_TURNS && ranUnwatched.has(id)) throw new UsageError(UNWATCHED(id));
+      if (relayed && spokeAt < askedAt.get(id)) throw new UsageError(`from_user says this answer is the user's, but they have said nothing since j${id} asked. Put the question to them with the ask tool first — or, if memory or the code settles it, answer without from_user and say what you looked at.`);
       // Its place is taken before the answer is written: an answer given and a job left where it stood helps nobody.
       const held = hold(job.agent, job.project, treeOf(db, id) === null);
       try {
@@ -1025,7 +1114,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       return { content: lines.join('\n') };
     }
     const handle = stops.get(id);
-    if (!handle) throw new UsageError(`j${id} is not at work in the background here${job.status === 'running' || job.status === 'needs_input' ? ` — it is open (${job.status === 'needs_input' ? 'waiting on a question' : 'not being run'}); to close it for good: sumo job abandon ${id}` : ` — it is ${job.status}`}`);
+    if (!handle) throw new UsageError(`j${id} is not at work in the background here${job.status === 'running' || job.status === 'needs_input' ? ` — it is open (${job.status === 'needs_input' ? 'waiting on a question' : 'not being run'}); to close it for good: action abandon` : ` — it is ${job.status}`}`);
     // Not the user's stop: its end is not quiet — it comes back here, as this call's answer.
     handle.byModel = true;
     const ended = new Promise((resolve) => (handle.claim = resolve));
@@ -1051,6 +1140,28 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   }
 
   /**
+   * `job` abandon: an open job that nothing is working on is closed for good, as `sumo job abandon` closes one — its
+   * notes and report kept, a worktree of its own settled with its change kept as a patch, and what was queued behind it
+   * closed as not started. Said on the screen as a report is.
+   */
+  async function abandonForModel(job) {
+    const { id } = job;
+    if (jobs.has(id) || atCall.has(id) || atWork(id)) throw new UsageError(`j${id} is at work — stop it first (action stop), then abandon it`);
+    const behind = abandonJob(db, id, now());
+    // Queued here itself, its delegate call may still be waiting on it.
+    const own = queue.get(id);
+    queue.delete(id);
+    const lines = notStarted(behind, { say: false });
+    const settled = await settleJob(db, id, now(), { approve: approve && ((ask) => approve({ ...ask, job: id })) });
+    const result = { content: capRedacted([`j${id} "${job.title}" is abandoned: closed for good, its notes and report kept — sumo job show ${id}`, ...lines, ...settled].join('\n')) };
+    if (own && !own.answered) own.settle({ ...result, isError: true });
+    askedAt.delete(id);
+    advance();
+    watch({ type: 'job-report', job: id, result, quiet: true });
+    return result;
+  }
+
+  /**
    * `job` accept: the model takes a worker's DONE that code left open as inconclusive. The checks are run again first, as
    * the job's own `verify` runs them — in a process of its own, in the job's sandbox — so the verdict it is judged on is
    * of the tree as it stands; who may be taken, and on what, is `acceptInconclusive`'s to say (src/jobs.mjs).
@@ -1063,10 +1174,17 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     activity(`running j${id}'s checks again…`);
     // Commits that landed while it waited were nobody's shell command of the job's: seen as that before the checks judge the tree.
     seeHead(db, id, { shell: false });
+    // And this chat's own look: a commit is shown to be nobody's here only when it landed with no shell command of the chat's running.
+    track(getProject(db, job.project).path);
+    look();
     const ctx = contextFor(getProject(db, job.project), { jobId: id, sandbox: sandboxOn(db), network: networkOn(db), tree: treeOf(db, id)?.path });
-    await runJobTool({ id: `accept-${id}-${tick++}`, name: 'verify', input: {} }, { job, ctx, signal: stopper.signal });
+    // The verdict taken is the one this run of the checks gives: one recorded before now is not it, whatever the run printed.
+    const since = new Date().toISOString();
+    const ran = await runJobTool({ id: `accept-${id}-${tick++}`, name: 'verify', input: {} }, { job, ctx, signal: stopper.signal });
     if (stopper.signal.aborted) throw new UsageError(`j${id} was not accepted: the turn was interrupted while its checks ran`);
-    const { learned } = acceptInconclusive(db, id, input, now());
+    // `sumo job verify` exits 0 whatever the verdict: anything else is a run of the checks that gave none.
+    if (ran.isError) throw new UsageError(`j${id} was not accepted: its checks could not be run again — ${ran.content.split('\n')[0]}. That stays the user's to decide: put it to them with the ask tool.`);
+    const { learned } = acceptInconclusive(db, id, { ...input, session: sessionId, since }, now());
     const settled = await settleJob(db, id, now(), { approve: approve && ((ask) => approve({ ...ask, job: id })) });
     askedAt.delete(id);
     advance();
@@ -1117,6 +1235,14 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     jobs.set(id, inbox);
     const began = Date.now();
     here.set(id, { since: began, last: null });
+    // Where its repository stands is looked at from now on (`seeOutside`): around each of its shell commands, and after every other call.
+    let root = null;
+    try {
+      root = getProject(db, getJob(db, id).project).path;
+      track(root);
+    } catch {
+      // A project that is gone has nothing to look at; the run says so itself.
+    }
     // Its work is written down as it happens, for `sumo job watch` — in a Herdr tab of its own, or any terminal —
     // and without its secrets, through the same redaction as what the model sees.
     const record = (t) => appendLive(id, redact(t).text);
@@ -1151,11 +1277,14 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         onTool: (call) => {
           live.onTool(call);
           here.get(id).last = describeCall(call);
+          if (runsShell(call)) shellBegins(root, `j${id}:${call.id}`);
           activity(`j${id} ${describeCall(call)}`);
           watch({ type: 'tool', call, job: id });
         },
         onResult: (call, result) => {
           live.onResult(call, result);
+          if (runsShell(call)) shellEnds(`j${id}:${call.id}`);
+          else look();
           watch({ type: 'result', call, result, job: id });
         },
         onTurn: (response, totals) => {
@@ -1178,7 +1307,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       const { job, turns, totals } = outcome;
       // Stopped on a question: it reaches the model as the job asked it, whole, with how it is answered — not only the user's screen.
       const question = job.status === 'needs_input' ? questionOf(db, id) : '';
-      if (question) askedAt.set(id, tick++);
       const asks = question ? [`j${id} asks: ${question}`, job.waits?.startsWith('accept:') ? HOW_TO_ACCEPT(id, job.waits.slice(7)) : HOW_TO_ANSWER(id), ''] : [];
       return {
         content: capRedacted([...asks, ...warnings, ...ended, ...(report ? ['', reportForModel(report, id, REPORT_TOKENS)] : [])].join('\n')),
@@ -1190,6 +1318,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     } finally {
       jobs.delete(id);
       here.delete(id);
+      // Its run is over, and its last shell command with it: the look every later one is measured from.
+      look();
       endLive(id, ended.map((l) => redact(l).text));
       tabStart.abort();
       shutTab();
@@ -1233,12 +1363,13 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   async function wake() {
     if (waiting() === 0) return null;
     woken++;
-    return say(reports.splice(0).map((r) => r.text).join('\n\n'), '', [], { automated: true });
+    return say(read().map((r) => r.text).join('\n\n'), '', [], { automated: true });
   }
 
   /**
    * How many reports wait for a turn of their own. A report is never left unread: it is put to the model at once when the
-   * chat is idle, however many such turns ran in a row — what a long run of them stops is new jobs (`UNWATCHED_TURNS`).
+   * chat is idle, however many such turns ran in a row — what a long run of them stops is new jobs, and a second run or
+   * answer for a job already run or answered since the user spoke (`UNWATCHED_TURNS`).
    */
   const waiting = () => reports.filter((r) => !r.quiet).length;
 
@@ -1307,7 +1438,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
    */
   function heard() {
     const said = steers.splice(0);
-    if (said.length > 0) spokeAt = tick++;
+    if (said.length > 0) spoke();
     if (said.length > 0) watch({ type: 'heard', said });
     return [
       ...said.map((text) => {
@@ -1317,7 +1448,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         return brought ? `${text}\n<sumo>\n${brought}\n</sumo>` : text;
       }),
       // What a background job reported while the model worked: read now, as something that happened, not as the user's words.
-      ...reports.splice(0).map((report) => ({ event: report.text })),
+      ...read().map((report) => ({ event: report.text })),
     ];
   }
 
@@ -1408,15 +1539,13 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     noteGuides(injected);
     note = null;
     if (running) told = routeOf(on);
-    if (!automated) {
-      woken = 0;
-      madeUnwatched = 0;
-      spokeAt = tick++;
-    }
+    if (!automated) spoke();
+    // What closed while nobody here was running it — a job finished from a terminal — may have freed a queued one.
+    advance();
     const pictures = images.flatMap(({ label, mediaType, data }) => [{ type: 'text', text: label }, { type: 'image', source: { type: 'base64', media_type: mediaType, data } }]);
     // What background jobs reported while nobody was looking rides in with the message, as blocks of its own: an event in the user's turn,
     // never operator text — a report repeats what a page or a file said, and that is nobody's instruction.
-    const events = reports.splice(0).map((r) => eventBlock(r.text));
+    const events = read().map((r) => eventBlock(r.text));
     const at = params.messages.push(automated ? { role: 'user', content: [eventBlock(text)] } : { role: 'user', content: [...pictures, { type: 'text', text }, ...events] }) - 1;
     spoken = true;
     if (!automated) counts.turns++;
@@ -1451,6 +1580,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         },
         onTool: (call) => {
           counts.calls++;
+          if (runsShell(call)) shellBegins(workspace().cwd, call.id);
+          if (call.name === BASH_TOOL.name && backgrounded(String(call.input?.command ?? '')) !== null) leftRunning = true;
           watchShell(call);
           activity(describeCall(call));
           watch({ type: 'tool', call });
@@ -1459,6 +1590,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         },
         onResult: (call, result) => {
           noteResult(call, result);
+          if (runsShell(call)) shellEnds(call.id);
           watch({ type: 'result', call, result });
         },
         onTurn: (response, totals) => {

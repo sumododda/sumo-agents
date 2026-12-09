@@ -25,11 +25,11 @@ Hard, with a check → `attempts: 2` or 3 (2–3× the cost).
 **3. The result:** STATUS, cost, report. A worker's DONE: code ran the checks against a baseline;
 `UNVERIFIED` or `look at:` → read closely. Relay Concerns and Decisions. Work that matters → a reviewer
 with `reviews`, then guides/review.md. Code retries a failed first attempt once and reviews risky work;
-failed again, or `important >= 3` → `sumo job retry <id>`, then `delegate` with that `job`.
+failed again, or `important >= 3` → `delegate` with only that `job` retries it.
 
-**4. The `job` tool:** `status`, `stop`, `tell`, `answer`, `accept`. "jN asks: …" → answer yourself only
+**4. The `job` tool:** `status`, `stop`, `tell`, `answer`, `accept`, `abandon`. "jN asks: …" → answer yourself only
 when memory or the code settles it; the user's to decide → `ask` first, then `from_user`. `accept` only
 a DONE unverified for want of any check, or only somebody else's commits changed tests — with
 evidence; never a failed check.
 
-**An open job:** `sumo job show <id>`, then `delegate` with only `job`, or `sumo job abandon <id>`.
+**An open job:** `sumo job show <id>`, then `delegate` with only `job`, or `abandon` it.

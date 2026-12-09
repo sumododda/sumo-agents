@@ -29,7 +29,7 @@ export const DELEGATE_TOOL = {
     'as an automated event. Several calls in one reply run at the same time; one worker per project at a time. ' +
     'Work that needs another job\'s result first: `after` — the job is made now and queued, code starts it when every job it names has closed DONE, ' +
     'with their reports in its brief; if one fails or is stopped it is closed as not started and you are told. ' +
-    'To continue an open job instead (one from an earlier session, or one left queued), give only `job`.',
+    'To continue an open job instead (one from an earlier session, or one left queued), give only `job`; a failed one named so is tried again, a step up.',
   input_schema: {
     type: 'object',
     properties: {
@@ -45,7 +45,7 @@ export const DELEGATE_TOOL = {
       effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'with `model` only: the effort the user named' },
       key: { type: 'string', description: 'a short name for this job, so a later call — in this reply or after — can name it in `after`' },
       after: { type: 'array', items: { type: 'string' }, description: 'the jobs this one waits for: job numbers ("12") or keys given earlier' },
-      job: { type: 'integer', description: 'continue this open job; nothing else is given' },
+      job: { type: 'integer', description: 'continue this open job, or retry this failed one; nothing else is given' },
     },
   },
 };
@@ -61,11 +61,12 @@ export const JOB_TOOL = {
     'what is the user\'s to decide goes to them first with `ask`, and their answer is passed on with `from_user`. ' +
     '`accept`: close as DONE a worker whose DONE could not be verified, for two reasons only — `no_check`: the project has no check at all; ' +
     '`others_commits`: the only thing in the way is somebody else\'s commits that changed tests during the run — with your `evidence`: what you ran or read. ' +
-    'A check that failed or could not be compared, or tests the job itself changed, is never yours to accept: that is the user\'s.',
+    'A check that failed or could not be compared, or tests the job itself changed, is never yours to accept: that is the user\'s. ' +
+    '`abandon`: close for good an open job that is not at work — not worth finishing; what was queued behind it is closed as not started.',
   input_schema: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['status', 'stop', 'tell', 'answer', 'accept'] },
+      action: { type: 'string', enum: ['status', 'stop', 'tell', 'answer', 'accept', 'abandon'] },
       job: { type: 'integer', description: 'the job; not needed for status' },
       text: { type: 'string', description: 'tell: the line. answer: the answer, whole' },
       from_user: { type: 'boolean', description: 'answer only: the answer is the user\'s own, from `ask` or their message — not yours' },

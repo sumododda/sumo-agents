@@ -162,7 +162,7 @@ test("a first attempt sumo told to close — near its budget or its time — and
 
     const broke = await tries(() => NOW);
     assert.deepEqual(broke.ran.map((step) => step.id), [broke.id, null]);
-    const line = `j${broke.id} failed on sonnet/medium after it was told to close near its budget: it is not retried one step up, which would start again on a dearer route with a fresh budget. To retry it anyway: sumo job retry ${broke.id}`;
+    const line = `j${broke.id} failed on sonnet/medium after it was told to close near its budget: it is not retried one step up, which would start again on a dearer route with a fresh budget. To retry it anyway: \`delegate\` with job ${broke.id} (from a terminal: sumo job retry ${broke.id})`;
     assert.equal(broke.ran[1].line, line);
     assert.ok(readFileSync(join(paths().jobs, String(broke.id), 'report.md'), 'utf8').includes(`## Not retried\n${line}\n`));
 
