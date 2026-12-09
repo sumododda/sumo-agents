@@ -244,7 +244,7 @@ test('a stop still reaches everything a sandboxed command started, and so does i
   assert.equal(await settled(() => !alive(child)), true, 'the sleep the shell started is gone too');
 
   const late = await runBash({ command: 'sleep 30 & echo $! > late.pid; wait' }, ctx, { timeoutMs: 400 });
-  assert.match(late.content, /\(stopped: it ran past 0\.4 seconds\)$/);
+  assert.match(late.content, /\(stopped: it ran past 0\.4 seconds — to give it longer, run it again as `timeout 1200 sleep 30 & echo \$! > late\.pid; wait` [^\n]+\)$/);
   assert.equal(await settled(() => !alive(Number(readFileSync(join(root, 'late.pid'), 'utf8')))), true);
 });
 
@@ -253,7 +253,7 @@ test('a command that prints nothing for too long is stopped, with the way to wai
   const ctx = { cwd: root, roots: [root], env };
   const quiet = await runBash({ command: 'echo begun; sleep 5' }, ctx, { idleMs: 300 });
   assert.equal(quiet.isError, true);
-  assert.equal(quiet.content, 'begun\n(stopped: it printed nothing for 0.3 seconds — to wait longer, run it again as `timeout 600 echo begun; sleep 5`, or in the background with a trailing `&` and read its log)');
+  assert.equal(quiet.content, 'begun\n(stopped: it printed nothing for 0.3 seconds — to wait longer, run it again as `timeout 600 echo begun; sleep 5` (`timeout N` in front gives one command N seconds to run and to stay silent, 1800 at most), or in the background with a trailing `&` and read its log)');
   assert.deepEqual(await runBash({ command: 'for i in 1 2 3 4 5 6; do echo $i; sleep 0.15; done' }, ctx, { idleMs: 500 }), { content: '1\n2\n3\n4\n5\n6', isError: false }, 'each line starts the wait again');
 
   const bin = join(root, 'bin');
@@ -266,7 +266,8 @@ test('a command that prints nothing for too long is stopped, with the way to wai
 test('`timeout N` sets both limits, at most half an hour; without a timeout on the PATH the prefix is taken off and the limit kept here', async () => {
   assert.deepEqual(askedLimit('timeout 90 npm test', ''), { ms: 90_000, command: 'npm test' });
   assert.deepEqual(askedLimit('timeout 2m make', ''), { ms: 120_000, command: 'make' });
-  assert.deepEqual(askedLimit('timeout 99999 make', ''), { ms: 1_800_000, command: 'make' });
+  assert.deepEqual(askedLimit('timeout 99999 make', ''), { ms: 1_800_000, command: 'make', over: 99_999 }, 'held to the most, and what was asked kept to say so');
+  assert.deepEqual(askedLimit('timeout 30m make', ''), { ms: 1_800_000, command: 'make' });
   assert.equal(askedLimit('make', ''), null);
   assert.equal(askedLimit('timeout -k 5 60 make', ''), null, 'flags are left to the binary, if there is one');
 
@@ -278,7 +279,7 @@ test('`timeout N` sets both limits, at most half an hour; without a timeout on t
     assert.deepEqual(await runBash({ command: 'timeout 5 echo hi' }, ctx), { content: 'hi', isError: false });
     const began = Date.now();
     const late = await runBash({ command: 'timeout 1 sleep 5' }, ctx, { idleMs: 300 });
-    assert.equal(late.content, '\n(stopped: it ran past 1 second)', 'the asked limit, not the shorter silence');
+    assert.match(late.content, /^\n\(stopped: it ran past 1 second — to give it longer, run it again as `timeout 1200 sleep 5` /, 'the asked limit, not the shorter silence');
     assert.ok(Date.now() - began < 3000);
   }
   const bin = join(root, 'bin');

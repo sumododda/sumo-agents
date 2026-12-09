@@ -55,13 +55,14 @@ export function resolveAnthropicCredential(env = process.env) {
  */
 const clients = new Map();
 /** A client for the credential; the SDK is loaded first (`await loadSdk()`), by whoever is about to make the request. */
-export function anthropicClient({ timeout, maxRetries = undefined } = {}, credential = resolveAnthropicCredential(), env = process.env) {
+export function anthropicClient({ timeout, maxRetries = undefined, fetch: through = null } = {}, credential = resolveAnthropicCredential(), env = process.env) {
   if (!sdk) throw new Error('the Anthropic SDK is not loaded yet: await loadSdk() before asking for a client');
-  // The base URL is read from the shell when a client is made: one made for another is not this one.
-  const key = JSON.stringify([credential?.type ?? null, credential?.token ?? null, timeout ?? null, maxRetries ?? null, env.ANTHROPIC_BASE_URL ?? null]);
+  // The base URL is read from the shell when a client is made: one made for another is not this one. Nor is one whose
+  // requests go through a `fetch` of the caller's (the loop's, which watches a reply's bytes arrive).
+  const key = JSON.stringify([credential?.type ?? null, credential?.token ?? null, timeout ?? null, maxRetries ?? null, env.ANTHROPIC_BASE_URL ?? null, through ? 'through' : null]);
   let client = clients.get(key);
   if (!client) {
-    client = new sdk({ ...anthropicClientOptions(timeout, credential), ...(maxRetries === undefined ? {} : { maxRetries }) });
+    client = new sdk({ ...anthropicClientOptions(timeout, credential), ...(maxRetries === undefined ? {} : { maxRetries }), ...(through ? { fetch: through } : {}) });
     clients.set(key, client);
   }
   return client;

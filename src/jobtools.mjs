@@ -1,7 +1,7 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { paths, SELF } from './paths.mjs';
-import { capRedacted, checksWrap, runCommand } from './tools.mjs';
+import { capKept, checksWrap, runCommand } from './tools.mjs';
 
 /**
  * What a sub-agent notes, asks, reads memory and closes its job with: tools of
@@ -76,7 +76,7 @@ export async function runJobTool(call, { job, ctx, signal = null }) {
     const env = command.checks ? { ...ctx.env, SUMO_CHECKS_WRAP: JSON.stringify(checksWrap(ctx)) } : ctx.env;
     const run = await runCommand(sumo(args), { cwd: ctx.cwd, env, signal, timeoutMs: command.checks ? null : 60_000 });
     if (run.error) return { content: run.error, isError: true };
-    const output = capRedacted(run.output.trim(), undefined, run.omitted);
+    const output = capKept(run.output.trim(), { dir: ctx.spill, omitted: run.omitted, whole: run.whole });
     return { content: output || '(done)', isError: run.stopped !== null || run.status !== 0 };
   } finally {
     if (file) rmSync(file, { force: true });

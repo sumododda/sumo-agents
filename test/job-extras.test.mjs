@@ -80,7 +80,8 @@ test('a running job is shown its plan again every ten requests, after the result
       const plans = seen.map((m, i) => [i, m.content.filter((b) => b.type === 'text' && /^Your plan/.test(b.text))]).filter(([, found]) => found.length > 0);
       assert.deepEqual(plans.map(([i]) => i), [10, 20], 'with the 11th and 21st requests: after the 10th and the 20th rounds of results');
       const [, [first]] = plans[0];
-      assert.deepEqual(seen[10].content.map((b) => b.type), ['tool_result', 'text'], 'one short block, after the results');
+      assert.deepEqual(seen[10].content.map((b) => b.type), ['tool_result', 'text', 'text'], 'after the results: the meter of the same tenth request, then the plan, a short block each');
+      assert.match(seen[10].content[1].text, /^Where this job stands against its limits/);
       assert.match(first.text, /\n- \[ \] read\n- \[ \] fix\n- \[ \] test$/);
       assert.match(plans[1][1][0].text, /\n- \[x\] read\n- \[x\] fix\n- \[ \] test$/, 'the plan as it stands then');
     } finally {

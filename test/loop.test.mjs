@@ -747,7 +747,7 @@ test('output too long to show is kept whole where the model can read a range of 
   const spillDir = join(root, 'out');
   const ctx = { cwd: root, roots: [root], env: childEnv({ PATH: process.env.PATH }), spill: spillDir };
   const out = await runBash({ command: `printf 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789\\n'; for i in $(seq 1 2000); do echo "line $i of the output"; done` }, ctx);
-  const named = /are in (\S+): read a range of it/.exec(out.content);
+  const named = /the whole output is in (\S+) \(2001 lines\): grep it or read a range of it/.exec(out.content);
   assert.ok(named, out.content.slice(0, 400));
   const [, file] = named;
   assert.ok(file.startsWith(`${spillDir}/`));
@@ -1445,6 +1445,14 @@ test('a job gets the MCP tools too, deferred behind tool search and named in its
       assert.equal(asked[0].job, id);
       assert.equal(asked[0].tool, 'echo');
       assert.deepEqual(readConfig().mcpServers.demo.allow, ['echo']);
+
+      // What a server sends back too long to show is kept whole in the job's own folder, and the cut names the file.
+      const flooded = canned([reply('tool_use', [call('t4', 'mcp__demo__flood', {})]), reply('end_turn', [{ type: 'text', text: 'read' }]), reply('end_turn', [])]);
+      await runJob(db, id, { send: flooded.send, now: () => NOW, approve: async () => 'once' });
+      const cut = flooded.seen[1].messages.at(-1).content[0].content;
+      const kept = / is in (\S+)/.exec(cut)?.[1];
+      assert.ok(kept?.startsWith(`${join(paths().jobs, String(id), 'output')}/`), cut.slice(7900, 8500));
+      assert.equal(readFileSync(kept, 'utf8'), `S${'x'.repeat(100_000)}E`);
     } finally {
       await closeMcp();
       db.close();

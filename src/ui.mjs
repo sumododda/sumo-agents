@@ -108,6 +108,12 @@ const QUIET_AFTER_MS = 20_000;
 const LIVE_LINES = 3;
 const LIVE_KEPT_CHARS = 4000;
 const LIVE_DRAW_MS = 100;
+/**
+ * What the model says and thinks is drawn a frame at a time, however fast its words come. Drawn a word at a time, words a
+ * millisecond apart leave React no turn between two draws to settle the room's measuring (Ink's `useBoxMetrics` sets state
+ * after every draw): fifty draws on, it prints "Maximum update depth exceeded" into the screen.
+ */
+const STREAM_DRAW_MS = 16;
 /** The most rows of the box, and of a message once sent, that are drawn: a long paste must not push the screen past the window. */
 const INPUT_ROWS = 10;
 const ECHO_LINES = 10;
@@ -406,7 +412,7 @@ function Tool(props) {
     ),
     step.note ? h(Text, { dimColor: true }, `  ${g.under}  ${step.note}`) : null,
     ...step.live.map((line, i) => h(Text, { key: `live-${i}`, dimColor: true, wrap: 'truncate' }, `     ${line}`)),
-    ...step.jobs.map(([id, job]) => h(JobAtWork, { key: id, id, job })),
+    ...step.jobs.map(([id, job]) => h(JobAtWork, { key: id, id, job, columns: props.columns })),
     ...step.under,
   );
 }
@@ -475,30 +481,79 @@ const jobColour = (id) => JOB_COLOURS[Number(id) % JOB_COLOURS.length];
 /** The most of a job's title its row under the box shows. */
 const TITLE_CHARS = 32;
 
+/** The least of a job's title worth drawing: under it the row says who works on it and leaves the title off. */
+const TITLE_LEAST = 8;
+
 /**
- * A job at work, in one line: how long, how many calls, and that it is working — what it runs and thinks is in its record,
- * a step and Enter away, not here. Under the call that waits for it; or — at work in the background, with no call standing
- * over it — in a row of its own under the box, with who it is, marked when it is the one stepped on (`picked`) or the one
- * whose record is open.
+ * The words of a job's row, cut to the window: `{ lead, doing, rest }` — who it is, what it is doing right now, and what
+ * follows that. What does not fit is left off whole, the least needed first: where to follow it, its count of calls and how
+ * long it has run (the meter counts both); then its title is cut to the room there is, the meter left off, the title, then
+ * its agent — and at the last the state is said in a word and its time (`stalled 12m05s`): the one thing a narrow window
+ * must still show is what the job is in. A job is named by its `agent` with its `title` (in a row of its own) or its `route` (under
+ * the call that names it); `state` is what the session knows (`jobState`): `{ kind, line, short, meter }`, or null — then
+ * it is `working`.
  */
-function JobAtWork({ id, job, alone = false, picked = false, open = false }) {
+export function jobRow({ id, agent, title = null, route = null, ran, calls, state, where }, room) {
+  const line = state?.line ?? 'working';
+  const short = state?.short ?? line;
+  const named = title === null ? ` ${agent} · ${route}` : ` ${agent} — ${title.length > TITLE_CHARS ? `${title.slice(0, TITLE_CHARS - 1)}…` : title}`;
+  const said = ({ who = '', counted = [], after = [], doing = line }) => ({ lead: `${[`j${id}${who}`, ...counted].join(' · ')}${who || counted.length > 0 ? ' · ' : ' '}`, doing, rest: after.map((part) => ` · ${part}`).join('') });
+  const wide = (row) => visible(`${row.lead}${row.doing}${row.rest}`);
+  const fits = (row) => wide(row) <= room;
+  const meter = state?.meter ? [state.meter] : [];
+  const time = ran ? [ran] : [];
+  // The title cut to the room a row leaves it, while enough of it is left to say which job this is.
+  const cut = (after) => {
+    const left = title === null ? 0 : room - wide(said({ who: ` ${agent} — `, after }));
+    return left >= TITLE_LEAST && left < title.length ? said({ who: ` ${agent} — ${title.slice(0, left - 1)}…`, after }) : null;
+  };
+  return (
+    [{ who: named, counted: [...time, calls], after: [...meter, ...(where ? [where] : [])] }, { who: named, counted: [...time, calls], after: meter }, { who: named, counted: time, after: meter }, { who: named, after: meter }].map(said).find(fits) ??
+    (meter.length > 0 ? cut(meter) : null) ??
+    [said({ who: named })].find(fits) ??
+    cut([]) ??
+    [said({ who: ` ${agent}` }), said({})].find(fits) ??
+    [said({ who: named, doing: short }), said({ who: ` ${agent}`, doing: short })].find(fits) ??
+    said({ doing: short })
+  );
+}
+
+/**
+ * A job at work, in one line: who it is, how long, how many calls, what it is doing right now — the request it waits on,
+ * the command it runs and when that last printed, the check, the question it waits on you for, or that it has stalled —
+ * and where it stands against its limits. What it runs and thinks is in its record, a step and Enter away, not here. Under
+ * the call that waits for it; or — at work in the background, with no call standing over it — in a row of its own under
+ * the box, marked when it is the one stepped on (`picked`) or the one whose record is open.
+ */
+function JobAtWork({ id, job, columns, alone = false, picked = false, open = false }) {
   // Plain, the row says what the job has done, not for how long: a clock would have it read out every second.
   const g = useMarks();
   const plain = g === glyphs(true);
   useAnimation({ interval: 1000, isActive: !plain });
-  const calls = `${job.calls} tool call${job.calls === 1 ? '' : 's'}`;
   const mark = alone ? (picked ? `  ${g.pick} ` : `  ${g.tool} `) : `  ${g.under}  `;
+  const state = job.state?.() ?? null;
   // Under the call that started it the title is the call's own: the row says who works on it, on what, and where to follow it.
-  const who = alone ? ` ${job.agent} — ${job.title.length > TITLE_CHARS ? `${job.title.slice(0, TITLE_CHARS - 1)}…` : job.title}` : ` ${job.agent} · ${job.route}`;
-  const lead = `j${id}${who} · ${plain ? '' : `${elapsed(Date.now() - job.since)} · `}${calls} · `;
+  const row = jobRow(
+    {
+      id,
+      agent: job.agent,
+      ...(alone ? { title: job.title } : { route: job.route }),
+      ran: plain ? null : elapsed(Date.now() - job.since),
+      calls: `${job.calls} tool call${job.calls === 1 ? '' : 's'}`,
+      // A clock in the state is a clock all the same: plain, the state is said without its times.
+      state: state && plain ? { ...state, line: state.line.replace(/ \([^()]*\)$/, ''), short: state.kind } : state,
+      where: alone || !job.where ? null : job.where.replace(/^follow it: /, ''),
+    },
+    columns - visible(mark),
+  );
   return h(
     Text,
     { wrap: 'truncate' },
     h(Text, picked || open ? { color: ACCENT } : { color: jobColour(id) }, mark),
-    h(Text, { dimColor: !picked }, lead),
-    // A check the job waits on is named, with how long it has run: minutes of `make check` once read as a job that was stuck.
-    h(Text, { dimColor: true }, job.doing?.() ?? 'working'),
-    !alone && job.where ? h(Text, { dimColor: true }, ` · ${job.where.replace(/^follow it: /, '')}`) : null,
+    h(Text, { dimColor: !picked }, row.lead),
+    // What it waits on is named, with how long: minutes of `make check` once read as a job that was stuck. Yellow is what wants a look: a stall, or a question that waits on the user.
+    h(Text, state?.kind === 'stalled' || state?.kind === 'user' ? { color: 'yellow' } : { dimColor: true }, row.doing),
+    row.rest ? h(Text, { dimColor: true }, row.rest) : null,
   );
 }
 
@@ -1287,8 +1342,15 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
   const [, drawAgain] = useReducer((n) => n + 1, 0);
   // Nothing is drawn before the box is clean: see `cleanBox`.
   const redraw = () => {
+    // A draw shows everything said so far: the one waiting for the frame's end has nothing left to show.
+    clearTimeout(state.streamSoon);
+    state.streamSoon = null;
     cleanBox();
     drawAgain();
+  };
+  /** A draw at the end of this frame, for words that may come faster than they can be drawn: the last of them is always drawn. */
+  const redrawSoon = () => {
+    state.streamSoon ??= setTimeout(redraw, STREAM_DRAW_MS);
   };
   // Addresses in a reply open on a click; the pager gets none of that, since a pager may draw its codes as text.
   const s = styles(colourEnabled(stdout), { links: true, plain });
@@ -2209,7 +2271,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       state.plan = planOf(state.raw) ?? state.plan;
       // Text came: a request sent again has gone through.
       state.retry = null;
-      redraw();
+      redrawSoon();
     };
     // What the model is thinking, so far: shown under the working line until it acts. A job's thought is its own: it is not drawn here.
     const onThinking = ({ text, job }) => {
@@ -2217,7 +2279,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       state.thinking ??= Date.now();
       state.thought = text;
       state.heard = Date.now();
-      redraw();
+      redrawSoon();
     };
     // A request being sent again, or a job's conversation summarized to make room: said where the work shows, with the job's id.
     // A request of the chat's own being sent again counts down on the working line; the scroll says why, in words — once
@@ -2312,7 +2374,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
     const onJob = ({ job, call = null, tab = null }) => {
       const where = tab?.pane ? 'working in its Herdr tab' : tab?.error ? `no Herdr tab (${tab.error}) — sumo job watch ${job.id}` : `follow it: sumo job watch ${job.id}`;
       const info = { id: job.id, agent: job.agent, title: job.title, route: routeOf(job), where };
-      state.jobs.set(job.id, { parent: call, calls: 0, since: Date.now(), agent: job.agent, title: job.title, route: info.route, where, doing: () => session.jobActivity?.(job.id) ?? null });
+      state.jobs.set(job.id, { parent: call, calls: 0, since: Date.now(), agent: job.agent, title: job.title, route: info.route, where, state: () => session.jobState?.(job.id) ?? null });
       state.known.set(job.id, info);
       // Started by a call still on the screen: it is told under that call, at work and once the call is answered.
       if (call && state.running.has(call)) {
@@ -2336,6 +2398,13 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       state.jobs.delete(job);
       dropEnded();
       redraw();
+    };
+    // A job that shows no sign of life: said once in the scroll — its row says so for as long as it lasts — and the model, told
+    // of it as it is of a report, gets a turn of its own for it when nothing is at work.
+    const onStall = ({ job, forMs, was }) => {
+      record({ kind: 'note', text: `j${job} has stalled: no sign of life for ${elapsed(forMs)} — ${was} · the model is told, and can stop it` });
+      alert(`${state.where.name}: j${job} has stalled`);
+      if (!state.working) drain();
     };
     const onUsage = ({ totals }) => {
       // A reply came back: a request that fails after it is a new run of tries, and its reason is said again.
@@ -2365,13 +2434,14 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
       if (error) record({ kind: 'error', text: `mcp: ${error}` });
       for (const server of servers.filter((s) => !s.ok)) record({ kind: 'error', text: `mcp ${server.name}: ${server.error} — sumo mcp shows every server` });
     };
-    events.on('text', onText).on('thinking', onThinking).on('retry', onRetry).on('compact', onCompact).on('budget', onBudget).on('tool', onTool).on('output', onOutput).on('heard', onHeard).on('guide', onGuide).on('sources', onSources).on('check', onCheck).on('result', onResult).on('usage', onUsage).on('job', onJob).on('tab-failed', onTabFailed).on('job-end', onJobEnd).on('job-report', onJobReport).on('approve', onApprove).on('ask', onAsk).on('mcp', onMcp).on('note', onNote);
+    events.on('text', onText).on('thinking', onThinking).on('retry', onRetry).on('compact', onCompact).on('budget', onBudget).on('tool', onTool).on('output', onOutput).on('heard', onHeard).on('guide', onGuide).on('sources', onSources).on('check', onCheck).on('result', onResult).on('usage', onUsage).on('job', onJob).on('tab-failed', onTabFailed).on('job-end', onJobEnd).on('stall', onStall).on('note', onNote).on('job-report', onJobReport).on('approve', onApprove).on('ask', onAsk).on('mcp', onMcp);
     return () => {
-      events.off('text', onText).off('thinking', onThinking).off('retry', onRetry).off('compact', onCompact).off('budget', onBudget).off('tool', onTool).off('output', onOutput).off('heard', onHeard).off('guide', onGuide).off('sources', onSources).off('check', onCheck).off('result', onResult).off('usage', onUsage).off('job', onJob).off('tab-failed', onTabFailed).off('job-end', onJobEnd).off('job-report', onJobReport).off('approve', onApprove).off('ask', onAsk).off('mcp', onMcp).off('note', onNote);
+      events.off('text', onText).off('thinking', onThinking).off('retry', onRetry).off('compact', onCompact).off('budget', onBudget).off('tool', onTool).off('output', onOutput).off('heard', onHeard).off('guide', onGuide).off('sources', onSources).off('check', onCheck).off('result', onResult).off('usage', onUsage).off('job', onJob).off('tab-failed', onTabFailed).off('job-end', onJobEnd).off('stall', onStall).off('note', onNote).off('job-report', onJobReport).off('approve', onApprove).off('ask', onAsk).off('mcp', onMcp);
       clearTimeout(state.leaving);
       clearTimeout(state.notice?.timer);
       clearTimeout(state.explain?.timer);
       clearTimeout(state.drawSoon);
+      clearTimeout(state.streamSoon);
       // The terminal as it was found: no more word of its focus, and its own title back.
       tell(`${FOCUS_OFF}${TITLE_BACK}`);
     };
@@ -2730,7 +2800,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
           // While a call waits on the user's word every key is the answer's: no box stands there to type into.
           state.asks.length > 0 && !state.asks[0].options ? null : h(Input, { state: state.ed, width: columns, room: boxRoom(), placeholder: said ? '' : 'Ask anything' }),
           // The jobs at work in the background, under the box, and the chat over them: they go on whether or not there is a turn.
-          ...rowsUnderBox().map((id) => (id === MAIN ? h(MainAtWork, { key: MAIN, working: Boolean(state.working), picked: state.pick === MAIN, shown: state.open === null }) : h(JobAtWork, { key: `j${id}`, id, job: state.jobs.get(id), alone: true, picked: id === state.pick, open: id === state.open }))),
+          ...rowsUnderBox().map((id) => (id === MAIN ? h(MainAtWork, { key: MAIN, working: Boolean(state.working), picked: state.pick === MAIN, shown: state.open === null }) : h(JobAtWork, { key: `j${id}`, id, job: state.jobs.get(id), columns, alone: true, picked: id === state.pick, open: id === state.open }))),
           // While a call waits on the user's word there is no box, and so nothing of the box's under it: the status row alone.
           menu.length > 0 && !approving ? h(Menu, { menu, pick: bare(state.ed) ? -1 : state.ed.pick, columns, rows }) : state.ed.search && !approving ? h(Search, { search: state.ed.search, columns }) : state.keys && !approving ? h(Keys, { columns, rows }) : h(Status, { session, leaving: Boolean(state.leaving), notice: state.notice?.text ?? unnamed, jobs: [...state.jobs.keys()], aside: session.running(), pick: state.pick, open: state.open, where: state.where, spent: state.spent, overBudget: state.overBudget, waiting: state.queue.length > 0, columns }),
         ),

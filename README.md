@@ -112,8 +112,11 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   do instead. Questions from several jobs queue, and the one shown says how many wait behind it.
 - The agent's shell gets your whole environment except Sumo's own credentials, Anthropic's and `CURSOR_API_KEY`,
   which are also redacted by their value wherever they would be written. It never waits on a prompt,
-  stops a command silent for 2 minutes (`timeout 600 <cmd>` asks for longer), and runs a command ending in
-  `&` in the background with its own log.
+  stops a command after 9 minutes or 2 of silence — `timeout 1200 <cmd>` asks for longer, up to 30 minutes of
+  either, and the line that says a command was stopped names the one to run again — and runs a command ending
+  in `&` in the background with its own log. An output too long to show is kept whole, without its secrets, in a
+  file the result names with its line count (`~/.sumo-agents/logs/output`, or the job's own folder; 40 files,
+  64 MB and a week at most), so the model searches it instead of running the command again.
 - A worker's first DONE is answered with its task as a numbered checklist beside its change, one answer per
   item; the second runs your checks.
   A failed first attempt is retried once on the next model up, and risky work is reviewed, without asking.
@@ -125,6 +128,12 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   A job made in a project with no check says so when it is delegated, so the brief can name one.
 - A job's run stops at $10 or 60 minutes (`jobs.budget`, `jobs.minutes`). `sumo cost` shows where the money went,
   and why the cache was written again when it was.
+- A job at work always says what it is waiting on, and since when: its row in the chat, `sumo job list`, `show` and
+  `watch` read `model: request 12 (48s)`, `bash: npm test (3m12s, printed 4s ago)`, `checks: make check (3m12s)` or
+  `waiting on you: …`, with its meter beside it — `req 12/150 · $0.41/$10.00 · 7/60 min · ctx 48k`. The job is shown
+  the same meter every ten requests, and its limits in its brief. A reply that stops arriving is asked for again after
+  90 seconds of nothing, counted like any retry. A job with no sign of life for ten minutes is marked `stalled` on
+  its row, and the chat's model is told once, so it can stop it, tell it something, or leave it.
 - `/undo` restores the last editor turn. A file changed since it was written, by you or a formatter, is named and the
   turn kept; `/undo` again lets that turn go, keeps your file, and goes on to the turn before.
   `/diff` shows what the editor has changed since the session began, a changed region at a time, however many turns

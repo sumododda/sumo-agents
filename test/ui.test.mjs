@@ -580,7 +580,7 @@ test('a job run in the chat keeps out of it — who it is and where to follow it
       try {
         await tty.type(`check simba${ENTER}`);
         // While it works, it stands under the call that started it: who, on what route, how long it has run, how many calls, and where to follow it.
-        await shows(new RegExp(`⏺ Delegate\\(j${id}\\)\\n\\s+⎿\\s+j${id} scout · haiku · \\d+s · 0 tool calls · working · sumo job watch ${id}`), 'the job at work, under its call');
+        await shows(new RegExp(`⏺ Delegate\\(j${id}\\)\\n\\s+⎿\\s+j${id} scout · haiku · model: request 1 \\(\\d+s\\)`), 'the job at work, under its call, with what it waits on');
         assert.match(latest(), new RegExp(`@ message talks to j${id}`), 'how to talk to it, under the box');
         assert.doesNotMatch(latest(), new RegExp(`⏺ j${id} scout · haiku — look`), 'no line of its own above the call');
 
@@ -1019,7 +1019,7 @@ test('jobs delegated side by side each stand under their own call while they wor
     await shows(/j42: its Herdr tab never started the watcher — follow it here: sumo job watch 42/, 'why the tab shows nothing, and how to follow it anyway');
     await shows(/j41 scout · sonnet\/low · \d+s · 1 tool call · working/, 'the job still there between its calls');
     // A job waiting on the project's checks says which, and for how long: minutes of them once read as a job that was stuck.
-    session.jobActivity = (id) => (id === 42 ? 'checks: make check (3m12s)' : null);
+    session.jobState = (id) => (id === 42 ? { kind: 'checks', line: 'checks: make check (3m12s)', short: 'checks 3m12s', meter: null } : null);
     await shows(/j42 worker · opus\/high · \d+s · 0 tool calls · checks: make check \(3m12s\)[\s\S]*j41 scout · sonnet\/low · \d+s · 1 tool call · working|j41 scout · sonnet\/low · \d+s · 1 tool call · working[\s\S]*j42 worker · opus\/high · \d+s · 0 tool calls · checks: make check \(3m12s\)/, 'the check the worker waits on, in its row');
     finish({ stop: 'end_turn' });
     await shows(/^(?![\s\S]*j41 scout ·)/, 'the job rows gone with the turn');
@@ -1452,7 +1452,7 @@ test('a job in the background: the turn that delegates ends and the box is free;
         await tty.type(`check simba${ENTER}`);
         // The turn ends with the job still at work: no working line, the box free, the job in a row of its own under it.
         await shows(/⏺ the scout is looking/, 'the end of the turn that delegated');
-        await shows(new RegExp(`^(?![\\s\\S]*esc to interrupt)[\\s\\S]*╯\\n {2}⏺ main · idle\\n {2}⏺ j${id} scout — look · \\d+s · 0 tool calls · working\\n`), 'the job under the box, and no turn at work');
+        await shows(new RegExp(`^(?![\\s\\S]*esc to interrupt)[\\s\\S]*╯\\n {2}⏺ main · idle\\n {2}⏺ j${id} scout — look · \\d+s · 0 tool calls · model: request 1 \\(\\d+s\\) · req 0/150 · \\$0\\.00/\\$10\\.00 · 0/60 min\\n`), 'the job under the box with what it waits on and its meter, and no turn at work');
         // What the call answered is the model's — how to wait, what not to guess. The screen says the one thing it means.
         assert.match(tty.screen(), new RegExp(`⏺ Delegate\\(j${id}\\)\\n {2}⎿ {2}j${id} scout · haiku — running in the background\\n {5}its report comes here when it is done · follow it: sumo job watch ${id}\\n`), 'that it runs in the background, who it is and where to follow it, under the call that started it');
         assert.doesNotMatch(tty.screen(), new RegExp(`⏺ j${id} scout · haiku — look`), 'not on a line of its own above that call');
@@ -1528,7 +1528,7 @@ test('/stop says what was queued behind the job it stops, and that those are clo
   });
 });
 
-test('a job thinking in the background does not redraw the screen at every word of the thought, and its line says only that it is working', async () => {
+test('a job thinking in the background does not redraw the screen at every word of the thought, and its line says what it waits on, never what it thinks', async () => {
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();
     try {
@@ -1563,7 +1563,7 @@ test('a job thinking in the background does not redraw the screen at every word 
       };
       try {
         await tty.type(`check simba${ENTER}`);
-        await shows(new RegExp(`^(?![\\s\\S]*esc to interrupt)[\\s\\S]*╯\\n {2}⏺ main · idle\\n {2}⏺ j${id} scout — look · \\d+s · 0 tool calls · working\\n`), 'the job under the box, and no turn at work');
+        await shows(new RegExp(`^(?![\\s\\S]*esc to interrupt)[\\s\\S]*╯\\n {2}⏺ main · idle\\n {2}⏺ j${id} scout — look · \\d+s · 0 tool calls · model: request 1 \\(\\d+s\\) · req 0/150 · \\$0\\.00/\\$10\\.00 · 0/60 min\\n`), 'the job under the box with what it waits on and its meter, and no turn at work');
 
         // The thought comes a word at a time, many times a second. Every frame is the whole screen written again.
         let frames = 0;
@@ -1579,7 +1579,7 @@ test('a job thinking in the background does not redraw the screen at every word 
         assert.ok(frames <= 2, `${frames} frames drawn for thirty words of one thought`);
         // The job's line says it is at work and no more: what it thinks and runs is in its record, a step and Enter away.
         await new Promise((r) => setTimeout(r, 1100));
-        assert.match(tty.screen(), /scout — look · \d+s · 0 tool calls · working\n/, 'still one line, at the next tick of the job\'s clock');
+        assert.match(tty.screen(), /scout — look · \d+s · 0 tool calls · model: request 1 \(\d+s\) · req 0\/150 · \$0\.00\/\$10\.00 · 0\/60 min\n/, 'still one line, at the next tick of the job\'s clock');
         assert.doesNotMatch(tty.screen(), /reading the code/, 'none of the thought on the job\'s line');
         tty.stdout.write = write;
 
