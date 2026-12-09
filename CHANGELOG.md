@@ -4,6 +4,10 @@ What each release changed for you. The commit of each version has the full detai
 
 ## 0.10.0 — 2026-12-09
 
+- **The suite runs once.** A pull request runs it; a merge to main and a release no longer run the same suite again on
+  the same code — main takes only pull requests, so what was tested is what is released. A release still checks its
+  tag, branch and version, and still waits for your approval before npm.
+
 - **Memory keeps less, and says it better: two kinds, rules and facts.** Sumo saved nearly everything you said in
   passing, searched it constantly, and a search answered with pages. Now a **rule** is how you want things done
   (always, never, prefer, from now on): every rule in force is in the block a session starts with — those that hold
