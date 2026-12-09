@@ -48,9 +48,14 @@ What each release changed for you. The commit of each version has the full detai
   carried over by code — a preference is a rule, a pinned decision too, every other decision, fact and trap a fact —
   with its words, its quote and its history, and a copy of the database is made first. Your memory then works, but
   it is as large as it was, and until you adopt nothing is archived for its age and the journal is not pruned.
-  `sumo memory adopt` writes memory as it stands to a file, asks the model that files memory (a few cents, said
-  before it spends) to sort every memory — keep as a rule or a fact in one clean sentence with a topic, merge into
-  another, or drop with the reason — and writes a plan you can read and edit, printing where. It changes nothing.
+  `sumo memory adopt` writes memory as it stands to a file, asks the model that files memory to sort every memory
+  — keep as a rule or a fact in one clean sentence with a topic, merge into another, or drop with the reason — and
+  writes a plan you can read and edit, printing where. It changes nothing. Before the first call it says what the
+  run is likely to cost and the most it can ("at most $0.07 (up to 14 calls…)"): the most is a bound, counted from
+  every call it may make, each answered to the limit. A call reads about twenty memories, so its answer fits; a
+  project too large for one call is read in several, those nearest in words together so a duplicate still meets
+  its twin, and the plan says so. An answer that is cut off all the same is asked again in halves, within that
+  bound; what still gets no proposal is said, kept as it is, and never put away by a cap unjudged.
   `sumo memory adopt --apply <plan>` does exactly what that file said when the question was put — it is read once
   — after showing the counts and taking a typed yes, a copy of the database made first (beside the plans, never
   among the weekly backups) and the command that restores it printed: a merge or a drop is an archive with its
@@ -59,7 +64,8 @@ What each release changed for you. The commit of each version has the full detai
   which; a memory filed meanwhile does not. What you typed, confirmed or pinned is kept exactly as it is — words,
   kind and topic — unless you move a suggestion under "Yours, changed" yourself, and then the question says each
   change in full. Until you adopt, the tidy asks the model nothing about old memories. With `memory.model` off the
-  plan keeps every memory and only the caps and the prune apply.
+  plan keeps every memory and only the journal is pruned: nothing is put away unjudged, so a scope over its cap
+  stays so until a model has sorted it.
 - **A project's card, and a job's brief, carry its rules and no longer its facts.** The card that arrives when a
   project comes up says every rule of that project, whole — it used to cut them to fit and point at a search —
   then what was read off its files, where it was left and its workflows. Its facts and the traps jobs learned are

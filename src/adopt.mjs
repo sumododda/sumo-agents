@@ -9,11 +9,11 @@ import { exportMarkdown } from './export.mjs';
 import { memoryModel } from './ledger.mjs';
 import * as memory from './memory.mjs';
 import { Refusal, UsageError } from './memory.mjs';
-import { callModel, logRun, priceOf } from './model.mjs';
+import { callModel, logRun, MAX_API_ANSWER_TOKENS, priceOf } from './model.mjs';
 import { paths, REPO_ROOT } from './paths.mjs';
 import { scopeLabel } from './render.mjs';
 import { JOURNAL_DAYS, pruneJournal } from './sessions.mjs';
-import { clip, estimateTokens, localDay, spaced } from './text.mjs';
+import { clip, estimateTokens, localDay, overlap, spaced } from './text.mjs';
 
 /**
  * `sumo memory adopt`: memory from before there were rules and facts, carried into the new process. The migration
@@ -30,12 +30,29 @@ import { clip, estimateTokens, localDay, spaced } from './text.mjs';
  * moves it under its own heading, and then said in full in the question their yes answers.
  */
 
-/** Memories one call reads: what a model answers well at once, each with a sentence to write. */
-const BATCH = 40;
+/**
+ * What a memory costs in the answer, in tokens: its entry — a sentence, a topic, a reason — and the thinking before
+ * it. Measured on the owner's 127 memories with the cheapest model (Dec 9 2026): 11,612 tokens for the 54 that were
+ * answered, 215 each. Forty to a call did not fit an answer's limit, and 73 of the 127 got no proposal.
+ */
+const ANSWER_TOKENS_EACH = 220;
+/** How much of an answer's limit a call plans to fill: the rest is room for a model that writes more than was measured. */
+const ANSWER_FILL = 0.6;
+/** The most memories one call reads: what fills that share of an answer. */
+const BATCH = Math.floor((MAX_API_ANSWER_TOKENS * ANSWER_FILL) / ANSWER_TOKENS_EACH);
+/** Two memories this near in words may say one thing: where a scope is read in several calls they are kept in one. */
+const NEAR = 0.9;
 /** How often a batch is asked again with what was wrong with its answer, before it is refused. */
 const TRIES = 2;
-/** What a kept memory is reckoned to cost in the answer, for the estimate said before anything is spent. */
-const ANSWER_TOKENS = 60;
+/**
+ * The calls a run may make beyond those it planned — to ask again an answer that was wrong, or in halves one that was
+ * cut off: as many again, and four at least. It is what makes the price said before the first call a bound.
+ */
+const extraCalls = (planned) => Math.max(4, planned);
+/** How much of what was wrong with an answer is sent back with the request to mend it: the bound's input counts it. */
+const PROBLEMS_MAX = 1500;
+/** Characters to a token, reckoned low, so that a prompt's tokens are never under-counted in the price said beforehand. */
+const CHARS_PER_TOKEN_LOW = 2.5;
 const REASON_MAX = 120;
 const SHOWN = 90;
 /** How many copies of the database adoption keeps beside its plans: the newest. Never among the weekly backups, whose five a few dry runs would push out. */
@@ -81,7 +98,7 @@ const promptFor = (batch, problems) =>
   [
     `Memories of ${batch[0].scope === 'global' ? 'the user, holding everywhere' : `the project "${scopeLabel(batch[0].scope)}"`} — propose one entry for each:`,
     ...batch.map(shownTo),
-    ...(problems.length > 0 ? ['', 'Your last answer was refused. Answer again, whole, with these mended:', ...problems.map((p) => `- ${p}`)] : []),
+    ...(problems.length > 0 ? ['', 'Your last answer was refused. Answer again, whole, with these mended:', clip(problems.map((p) => `- ${p}`).join('\n'), PROBLEMS_MAX)] : []),
   ].join('\n');
 
 /**
@@ -136,32 +153,76 @@ const reasonOf = (raw) => clip(spaced(typeof raw === 'string' ? raw : ''), REASO
 /** A memory kept exactly as it is: what stands in for a proposal nobody made, one that was refused, and every memory of the user's own. */
 const asItIs = (m) => ({ id: m.id, action: 'keep', kind: m.type, topic: m.topic, sentence: m.body });
 
-/** The candidates in batches: a scope at a time, so a merge is always within one, and a large scope in several. */
-function batchesOf(rows) {
-  const batches = [];
-  for (const m of rows) {
-    const last = batches.at(-1);
-    if (last && last[0].scope === m.scope && last.length < BATCH) last.push(m);
-    else batches.push([m]);
+/**
+ * A scope's memories in the order they are read: by kind, and within a kind each after the one it is nearest to in
+ * words — so that where the scope does not fit one call, two that may say the same thing are still read together. A
+ * merge is within one call; ordered by id, a duplicate filed months after its twin was never seen beside it.
+ */
+function nearestFirst(rows) {
+  const out = [];
+  for (const kind of memory.KINDS) {
+    const left = rows.filter((m) => m.type === kind);
+    while (left.length > 0) {
+      const last = out.at(-1);
+      const next = last?.type === kind ? left.reduce((best, m) => (overlap(last.body, m.body) > overlap(last.body, best.body) ? m : best)) : left[0];
+      out.push(left.splice(left.indexOf(next), 1)[0]);
+    }
   }
-  return batches;
+  return out;
 }
 
-/** What asking the model would cost, reckoned before anything is spent: `{ calls, usd }`, `usd` null for a model with no price. */
+/**
+ * The candidates in the calls planned for them: a scope at a time, so a merge is always within one; a scope too large
+ * for one answer in as few calls as hold it, of even size, not parted between two memories near in words where moving the cut a place or two avoids it.
+ * `[{ batch, of }]`, `of` how many calls its scope is read in.
+ */
+function batchesOf(rows) {
+  const planned = [];
+  for (const scope of [...new Set(rows.map((m) => m.scope))]) {
+    const ordered = nearestFirst(rows.filter((m) => m.scope === scope));
+    const calls = Math.ceil(ordered.length / BATCH);
+    const size = Math.ceil(ordered.length / calls);
+    for (let from = 0; from < ordered.length; ) {
+      let to = Math.min(ordered.length, from + size);
+      // Not between two that may be one: the pair goes to the next call, while this one keeps something to read.
+      for (let moved = 0; moved < 2 && to < ordered.length && to - from > 1 && overlap(ordered[to - 1].body, ordered[to].body) >= NEAR; moved++) to--;
+      planned.push({ batch: ordered.slice(from, to), of: calls });
+      from = to;
+    }
+  }
+  return planned;
+}
+
+/**
+ * What asking the model may cost, reckoned before anything is spent: `{ calls, most, likely, atMost }` in dollars,
+ * the two prices null for a model with none. `likely` is the calls planned at what an answer was measured to cost.
+ * `atMost` is the bound the user is told: every call the run may make (`most`: those planned and the extra allowed),
+ * each sending the largest prompt with the most that is ever sent back to mend an answer, its tokens counted high,
+ * and each answered to the limit.
+ */
 function estimate(model, batches, system) {
   const price = priceOf(model);
-  const input = batches.reduce((n, batch) => n + estimateTokens(system) + estimateTokens(promptFor(batch, [])), 0);
-  const output = batches.reduce((n, batch) => n + batch.length * ANSWER_TOKENS, 0);
-  return { calls: batches.length, usd: price ? (input * price.input + output * price.output) / 1_000_000 : null };
+  const most = batches.length + extraCalls(batches.length);
+  if (!price) return { calls: batches.length, most, likely: null, atMost: null };
+  const high = (text) => Math.ceil(text.length / CHARS_PER_TOKEN_LOW);
+  const largest = Math.max(...batches.map(({ batch }) => high(system) + high(promptFor(batch, [])))) + high('x'.repeat(PROBLEMS_MAX + 100));
+  const likely = batches.reduce((n, { batch }) => n + (estimateTokens(system) + estimateTokens(promptFor(batch, []))) * price.input + batch.length * ANSWER_TOKENS_EACH * price.output, 0) / 1_000_000;
+  return { calls: batches.length, most, likely, atMost: (most * (largest * price.input + MAX_API_ANSWER_TOKENS * price.output)) / 1_000_000 };
 }
+/** A price as it is said: never rounded below what it is. */
+const dollars = (usd) => `$${(Math.ceil(usd * 100 - 1e-9) / 100).toFixed(2)}`;
 
 /**
  * What the caps would put away once the plan's memories stand: per scope and kind, the kept ones past the cap, taken
  * from those a pass derived and the user never made their own — a rule never used first, then the least recently
- * used. `{ archive, over }`: the entries, and a note for each scope still over its cap because the rest are the user's.
+ * used — and only from those that were judged: `unjudged` are the ids the model gave no proposal for. Counted after
+ * the sorting, by the kind each was given. `{ archive, over }`: the entries, and a note for each scope still over its
+ * cap because the rest are the user's, or were not judged.
  */
-function heldToCaps(rows, entries) {
+function heldToCaps(rows, entries, unjudged) {
   const kept = entries.filter((e) => e.action === 'keep').map((e) => ({ ...rows.get(e.id), type: e.kind }));
+  // One that another is merged into stands for both: put away, the merge would have nothing to go into.
+  const mergedInto = new Set(entries.filter((e) => e.action === 'merge').map((e) => e.into));
   const groups = new Map();
   for (const m of kept) groups.set(`${m.scope}\n${m.type}`, [...(groups.get(`${m.scope}\n${m.type}`) ?? []), m]);
   const archive = [];
@@ -171,12 +232,21 @@ function heldToCaps(rows, entries) {
     const extra = group.length - CAP[type];
     if (extra <= 0) continue;
     const used = (m) => m.last_hit_at ?? m.created_at;
+    // Least used is a reason to put away what was looked at and kept, never what nobody judged: one the model gave no
+    // proposal for may be a rule filed as a fact, a duplicate, or nothing worth keeping — the next plan says.
+    const blind = group.filter((m) => unjudged.has(m.id) && !memory.theirs(m)).length;
     const out = group
-      .filter((m) => !memory.theirs(m))
+      .filter((m) => !memory.theirs(m) && !unjudged.has(m.id) && !mergedInto.has(m.id))
       .sort((a, b) => (type === 'rule' ? Number(b.hits === 0) - Number(a.hits === 0) : 0) || (used(a) < used(b) ? -1 : used(a) > used(b) ? 1 : a.id - b.id))
       .slice(0, extra);
     for (const m of out) archive.push({ id: m.id, action: 'archive', reason: `${scopeLabel(scope)} holds more than ${memory.capOf(type)}` });
-    if (out.length < extra) over.push(`${scopeLabel(scope)} keeps ${group.length - out.length} ${type}s, over the ${CAP[type]} a scope holds: every one is yours, and nothing of yours is put away by code — sumo forget <id> lets one go`);
+    if (out.length < extra) {
+      over.push(
+        blind > 0
+          ? `${scopeLabel(scope)} keeps ${group.length - out.length} ${type}s, over the ${CAP[type]} a scope holds: ${blind} of them were given no proposal, and nothing is put away unjudged — sumo memory adopt again, or archive lines by hand`
+          : `${scopeLabel(scope)} keeps ${group.length - out.length} ${type}s, over the ${CAP[type]} a scope holds: every one is yours, and nothing of yours is put away by code — sumo forget <id> lets one go`,
+      );
+    }
   }
   return { archive, over };
 }
@@ -187,7 +257,7 @@ const YOURS_CHANGED = 'Yours, changed';
 const STOOD = '# as they stood (how sumo tells a memory has changed since — leave this line as it is):';
 
 /** The plan as the file holds it: a header that says what it is and how to edit it, then a line a memory under headings. */
-function planText({ model, now, rows, entries, suggestions, refused, archive, over, journal }) {
+function planText({ model, now, rows, entries, suggestions, refused, parted, archive, over, journal }) {
   const mine = (e) => memory.theirs(rows.get(e.id));
   const reworded = (e) => e.sentence !== rows.get(e.id).body;
   const keeps = entries.filter((e) => e.action === 'keep' && !mine(e));
@@ -210,6 +280,7 @@ function planText({ model, now, rows, entries, suggestions, refused, archive, ov
     '# Whatever is merged, dropped or archived is found with sumo search --archived, and sumo confirm <id> brings it back.',
     `# Applying also prunes the journal to its ${JOURNAL_DAYS} days: ${journal.turns} turns and ${journal.replies} replies from before ${localDay(journal.before)} go${journal.unread > 0 ? ` (${journal.unread} of the turns no pass had read)` : ''}.`,
     ...refused.map((r) => `# Not proposed for: ${r}`),
+    ...parted.map((p) => `# ${p}`),
     ...over.map((o) => `# Over a cap: ${o}`),
     ...section(`Keep — rules and facts (${keeps.filter(reworded).length} reworded)`, keeps, (e) => [keepLine(e), ...was(e)]),
     ...section('Merge — said twice: one is left, the other archived', merges, (e) => [`merge m${e.id} into m${e.into}`, `#    m${e.id}: ${quoted(rows.get(e.id))} — said by m${e.into}: ${quoted(rows.get(e.into))}`]),
@@ -261,51 +332,81 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
   const copy = copyAside(db, dir, stamp);
 
   const rows = new Map(all.map((m) => [m.id, m]));
-  const batches = batchesOf(all);
   const model = memoryModel(db);
+  const asks = model !== 'off' && model !== null;
+  const batches = batchesOf(all);
   const system = readFileSync(join(REPO_ROOT, 'prompts', 'adopt.md'), 'utf8').trim();
   const entries = [];
   const suggestions = [];
   const refused = [];
+  const unjudged = new Set();
   let usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-  const asks = model !== 'off' && model !== null;
+  const cost = estimate(model, batches, system);
+  // What the user is told before a call is made is their consent to it: the most the run can spend, not a guess at it.
   if (asks) {
-    const cost = estimate(model, batches, system);
-    say(`asking ${model} to read ${all.length} memories in ${cost.calls} call${cost.calls === 1 ? '' : 's'}${cost.usd === null ? '' : ` — ${cost.usd < 0.01 ? 'under $0.01' : `about $${cost.usd.toFixed(2)}`}`}; nothing is changed by this`);
-  } else say(`${model === 'off' ? 'the memory pass is off (memory.model)' : NONE_ASKABLE}: no model is asked, and the plan keeps every memory as it is — only the caps and the journal's ${JOURNAL_DAYS} days apply`);
+    const price = cost.atMost === null ? '' : ` — likely about ${dollars(cost.likely)}, at most ${dollars(cost.atMost)} (up to ${cost.most} calls, should answers have to be asked again)`;
+    say(`asking ${model} to read ${all.length} memories in ${cost.calls} call${cost.calls === 1 ? '' : 's'}${price}; nothing is changed by this`);
+  } else say(`${model === 'off' ? 'the memory pass is off (memory.model)' : NONE_ASKABLE}: no model is asked, and the plan keeps every memory as it is — only the journal's ${JOURNAL_DAYS} days apply; a scope over its cap stays so, since nothing is put away unjudged`);
 
-  for (const batch of batches) {
-    let read = asks ? { entries: [], problems: ['not asked yet'] } : { entries: batch.map(asItIs), problems: [] };
-    let error = null;
-    for (let tries = 0; asks && tries < TRIES && read.problems.length > 0; tries++) {
-      const result = await callModel(db, { system, prompt: promptFor(batch, tries === 0 ? [] : read.problems), schema: SCHEMA, model, kind: 'adopt' });
-      usage = { inputTokens: usage.inputTokens + result.usage.inputTokens, outputTokens: usage.outputTokens + result.usage.outputTokens, costUsd: usage.costUsd + result.usage.costUsd };
-      read = result.ok ? readProposals(batch, result.data) : { entries: [], problems: [result.error] };
-      error = result.ok ? null : result.error;
-      logRun(db, { kind: 'scribe', model, result: result.ok && read.problems.length > 0 ? { ...result, ok: false } : result, note: read.problems.length > 0 ? `adopt: refused — ${read.problems[0]}` : `adopt: ${batch.length} memories read`, now });
-      // A model that cannot be asked is not asked again in the same words.
-      if (error) break;
+  let calls = 0;
+  /** One call: `{ read }` when the answer held, else `{ error, cutOff }`. Paid for and in the ledger whatever came back. */
+  const ask = async (batch, problems) => {
+    calls++;
+    const result = await callModel(db, { system, prompt: promptFor(batch, problems), schema: SCHEMA, model, kind: 'adopt' });
+    usage = { inputTokens: usage.inputTokens + result.usage.inputTokens, outputTokens: usage.outputTokens + result.usage.outputTokens, costUsd: usage.costUsd + result.usage.costUsd };
+    const read = result.ok ? readProposals(batch, result.data) : null;
+    const wrong = read && read.problems.length > 0;
+    logRun(db, { kind: 'scribe', model, result: wrong ? { ...result, ok: false } : result, note: !result.ok ? `adopt: ${result.error}` : wrong ? `adopt: refused — ${read.problems[0]}` : `adopt: ${batch.length} memories read`, now });
+    return result.ok ? { read } : { error: result.error, cutOff: result.cutOff === true };
+  };
+  /**
+   * A batch sorted, as far as the calls allowed go: `[{ batch, entries }]`, or `{ batch, why }` for what got no
+   * proposal. An answer with something wrong in it is asked again once, with what was wrong. One cut off at the limit
+   * is asked again in halves, down to the one memory: fewer memories are a shorter answer.
+   */
+  const sort = async (batch) => {
+    const used = () => calls >= cost.most;
+    let last = { error: 'the calls this run may make were used up' };
+    for (let tries = 0; tries < TRIES && !used(); tries++) {
+      last = await ask(batch, tries === 0 ? [] : last.read.problems);
+      if (last.error || last.read.problems.length === 0) break;
     }
-    if (read.problems.length > 0) {
-      // On one line, whatever the model's failure printed: a note in the plan that ran on would be read as its lines.
-      refused.push(`${batch.length} memories of ${scopeLabel(batch[0].scope)} (m${batch[0].id}…m${batch.at(-1).id}), kept as they are — ${clip(spaced(error ?? `the answer was refused: ${read.problems.slice(0, 3).join('; ')}${read.problems.length > 3 ? `; and ${read.problems.length - 3} more` : ''}`), 300)}`);
-      entries.push(...batch.map(asItIs));
-      continue;
+    if (last.read && last.read.problems.length === 0) return [{ batch, entries: last.read.entries }];
+    if (last.cutOff && batch.length > 1 && !used()) {
+      const half = Math.ceil(batch.length / 2);
+      return [...(await sort(batch.slice(0, half))), ...(await sort(batch.slice(half)))];
     }
-    for (const e of read.entries) {
-      const m = rows.get(e.id);
-      if (!memory.theirs(m)) {
-        entries.push(e);
+    const why = last.read ? `the answer was refused: ${last.read.problems.slice(0, 3).join('; ')}${last.read.problems.length > 3 ? `; and ${last.read.problems.length - 3} more` : ''}` : last.error;
+    return [{ batch, why: last.cutOff && batch.length > 1 ? `${why}, and the calls this run may make were used up` : why }];
+  };
+
+  for (const { batch } of batches) {
+    for (const part of asks ? await sort(batch) : [{ batch, why: null }]) {
+      if (part.entries === undefined) {
+        // On one line, whatever the model's failure printed: a note in the plan that ran on would be read as its lines.
+        const ids = part.batch.map((m) => m.id).sort((a, b) => a - b);
+        if (part.why !== null) refused.push(`${part.batch.length} memor${part.batch.length === 1 ? 'y' : 'ies'} of ${scopeLabel(part.batch[0].scope)} (m${ids[0]}${ids.length > 1 ? `…m${ids.at(-1)}` : ''}), kept as ${ids.length === 1 ? 'it is' : 'they are'} — ${clip(spaced(part.why), 300)}`);
+        for (const m of part.batch) unjudged.add(m.id);
+        entries.push(...part.batch.map(asItIs));
         continue;
       }
-      // What is the user's own stays exactly as it is — words, kind, topic: anything the model would change is a suggestion.
-      entries.push(asItIs(m));
-      const changes = e.action === 'keep' && (e.sentence !== m.body || e.kind !== m.type || e.topic !== m.topic);
-      if (changes) suggestions.push({ id: m.id, line: keepLine(e) });
-      if (e.action === 'merge') suggestions.push({ id: m.id, line: `merge m${m.id} into m${e.into}` });
-      if (e.action === 'drop') suggestions.push({ id: m.id, line: `drop m${m.id} | ${e.reason}` });
+      for (const e of part.entries) {
+        const m = rows.get(e.id);
+        if (!memory.theirs(m)) {
+          entries.push(e);
+          continue;
+        }
+        // What is the user's own stays exactly as it is — words, kind, topic: anything the model would change is a suggestion.
+        entries.push(asItIs(m));
+        const changes = e.action === 'keep' && (e.sentence !== m.body || e.kind !== m.type || e.topic !== m.topic);
+        if (changes) suggestions.push({ id: m.id, line: keepLine(e) });
+        if (e.action === 'merge') suggestions.push({ id: m.id, line: `merge m${m.id} into m${e.into}` });
+        if (e.action === 'drop') suggestions.push({ id: m.id, line: `drop m${m.id} | ${e.reason}` });
+      }
     }
   }
+  // A scope read in several calls: said in the plan, since a merge is only ever proposed within one.
+  const parted = asks ? [...new Map(batches.filter((b) => b.of > 1).map(({ batch, of }) => [batch[0].scope, of]))].map(([scope, of]) => `${scopeLabel(scope)} was read in ${of} calls, those nearest in words together: two that say one thing in different words may have been read apart — merge them here by hand`) : [];
   // A merge holds only into a memory the plan still keeps, of the merged one's kind: one of the user's own stayed what it was.
   const keptAs = new Map(entries.filter((e) => e.action === 'keep').map((e) => [e.id, e.kind]));
   for (const [i, e] of entries.entries()) if (e.action === 'merge' && keptAs.get(e.into) !== rows.get(e.id).type) entries[i] = asItIs(rows.get(e.id));
@@ -319,12 +420,12 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
     else topics.add(held);
   }
 
-  const { archive, over } = heldToCaps(rows, entries);
+  const { archive, over } = heldToCaps(rows, entries, unjudged);
   const archived = new Set(archive.map((a) => a.id));
-  const final = entries.filter((e) => !archived.has(e.id) && !(e.action === 'merge' && archived.has(e.into)));
+  const final = entries.filter((e) => !archived.has(e.id));
   const journal = pruneJournal(db, { now, dry: true });
   const file = join(dir, `plan-${stamp}.md`);
-  writeFileSync(file, planText({ model: asks ? model : null, now, rows, entries: final, suggestions, refused, archive, over, journal }), { mode: 0o600 });
+  writeFileSync(file, planText({ model: asks ? model : null, now, rows, entries: final, suggestions, refused, parted, archive, over, journal }), { mode: 0o600 });
   return { file, exported, copy, rows, entries: final, archive, suggestions, refused, over, journal, usage, asked: asks };
 }
 
