@@ -178,7 +178,7 @@ test('a job with no sign of life for ten minutes is marked stalled and said once
   await atWork(async ({ id, clock, state }) => {
     const stalls = [];
     const revived = [];
-    const pulse = beat(id, { limits: LIMITS, now: () => clock.at, onStall: (s) => stalls.push(s), onRevive: (r) => revived.push(r) });
+    const pulse = beat(id, { limits: LIMITS, now: () => clock.at, sleptMs: Infinity, onStall: (s) => stalls.push(s), onRevive: (r) => revived.push(r) });
     try {
       pulse.request(4);
       clock.at += 9 * MIN + 59_000;
@@ -215,7 +215,7 @@ test('a job with no sign of life for ten minutes is marked stalled and said once
 test('not a stall: a long command that keeps printing, a check nine minutes in, a question waiting on the person, a wait before a try again', async () => {
   await atWork(async ({ id, clock }) => {
     const stalls = [];
-    const pulse = beat(id, { limits: LIMITS, now: () => clock.at, onStall: (s) => stalls.push(s) });
+    const pulse = beat(id, { limits: LIMITS, now: () => clock.at, sleptMs: Infinity, onStall: (s) => stalls.push(s) });
     try {
       pulse.tool('bash', 'timeout 1800 make world');
       for (let minute = 0; minute < 25; minute++) {
@@ -244,12 +244,80 @@ test('not a stall: a long command that keeps printing, a check nine minutes in, 
       clock.at += 30_000;
       pulse.look();
       assert.equal(stalls.length, 0);
-      // And the same command gone silent is one.
+      // A command that asked for its own limit is silent by leave for as long as that limit runs: `timeout 1800 make`
+      // that prints nothing for twenty-nine minutes is doing what it said it would.
       pulse.tool('bash', 'timeout 1800 make world');
+      clock.at += 29 * MIN;
+      pulse.look();
+      assert.equal(stalls.length, 0, 'inside the thirty minutes it asked for');
+      // Past its limit and still not answered — the shell would have stopped it by now — it is one.
+      clock.at += 2 * MIN;
+      pulse.look();
+      assert.equal(stalls.length, 1, 'past the limit it asked for');
+      assert.equal(stalls[0].was, 'bash: timeout 1800 make world (31m00s, nothing printed yet)');
+      // And a call with no limit of its own asked for, silent for ten minutes, is one at ten.
+      pulse.done();
+      pulse.tool('mcp__db__query');
       clock.at += 10 * MIN;
       pulse.look();
-      assert.equal(stalls.length, 1);
-      assert.equal(stalls[0].was, 'bash: timeout 1800 make world (10m00s, nothing printed yet)');
+      assert.equal(stalls.length, 2);
+      assert.equal(stalls[1].was, 'tool: mcp__db__query (10m00s)');
+    } finally {
+      pulse.end();
+    }
+  });
+});
+
+test('a Mac that slept is not a job that stalled: a look that comes far later than looks come means the process was suspended, and the count starts again from there', async () => {
+  await atWork(async ({ id, clock, state }) => {
+    const stalls = [];
+    const pulse = beat(id, { limits: LIMITS, now: () => clock.at, lookMs: 15_000, onStall: (s) => stalls.push(s) });
+    try {
+      pulse.request(2);
+      // Nine minutes of looks a quarter of a minute apart, the job silent on a slow request.
+      for (let i = 0; i < 36; i++) {
+        clock.at += 15_000;
+        pulse.look();
+      }
+      // The lid is closed for two hours: no look ran, and the clock moved all the same.
+      clock.at += 120 * MIN;
+      pulse.look();
+      assert.equal(stalls.length, 0, 'two hours asleep are not two hours of silence');
+      assert.equal(state().kind, 'model');
+      // Awake, and still nothing from the job for ten minutes more: now it is a stall, counted from the waking.
+      const woke = clock.at;
+      for (let i = 0; i < 39; i++) {
+        clock.at += 15_000;
+        pulse.look();
+      }
+      assert.equal(stalls.length, 0, 'nine and three quarter minutes after waking');
+      clock.at += 15_000;
+      pulse.look();
+      assert.deepEqual(stalls.map((s) => ({ since: s.since, forMs: s.forMs })), [{ since: woke, forMs: 10 * MIN }]);
+    } finally {
+      pulse.end();
+    }
+  });
+});
+
+test('whoever listens for a stall may fail — a database that is busy, a record that cannot be written — and the look, the sign of life and the run go on', async () => {
+  await atWork(async ({ id, clock, state }) => {
+    let told = 0;
+    const busy = () => {
+      told++;
+      throw new Error('SQLITE_BUSY: database is locked');
+    };
+    const pulse = beat(id, { limits: LIMITS, now: () => clock.at, sleptMs: Infinity, onStall: busy, onRevive: busy });
+    try {
+      pulse.request(1);
+      clock.at += 10 * MIN;
+      assert.doesNotThrow(() => pulse.look());
+      assert.equal(told, 1);
+      assert.equal(state().kind, 'stalled', 'the mark stands whether or not anybody could be told');
+      // A byte of the reply: this is called from inside the stream that carries it.
+      assert.doesNotThrow(() => pulse.alive());
+      assert.equal(told, 2);
+      assert.equal(state().kind, 'model');
     } finally {
       pulse.end();
     }
@@ -329,7 +397,7 @@ test('a run whose request hangs is marked stalled — in the ledger, on its stat
         }
         return answer('tool_use', [call(`t${n}`, 'finish', { status: 'DONE', report: '## Summary\nhello\n## Files changed\nnone\n## Check\nnone\n## Learned\nnone' })]);
       };
-      const running = runJob(db, id, { send, now: () => new Date(clock).toISOString(), stallLookMs: 5, onStall: (s) => stalls.push(s), onRevive: (r) => revived.push(r) });
+      const running = runJob(db, id, { send, now: () => new Date(clock).toISOString(), stall: { lookMs: 5, sleptMs: Infinity }, onStall: (s) => stalls.push(s), onRevive: (r) => revived.push(r) });
       await until(() => stalls.length > 0, 'the stall');
       assert.deepEqual(stalls, [{ id, since: T0, forMs: 11 * MIN, was: 'model: request 1 (11m00s)' }]);
       const at = stateOf(db, getJob(db, id), clock);
@@ -358,6 +426,10 @@ test('a background job that stalls is put to the chat\'s model once, as an autom
     const held = gate();
     const again = gate();
     mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+    // Time passes a look at a time, as it does while the machine is awake: one jump of minutes is a Mac that slept.
+    const pass = (ms) => {
+      for (let gone = 0; gone < ms; gone += 15_000) mock.timers.tick(15_000);
+    };
     try {
       const at = chatWith(db, {
         chat: [
@@ -374,10 +446,10 @@ test('a background job that stalls is put to the chat\'s model once, as an autom
       await until(() => at.ran.length === 1, "the job's first request");
       assert.equal(at.session.waiting(), 0);
       // Ten minutes and a look later, with nothing heard from the job.
-      mock.timers.tick(10 * MIN + 15_000);
+      pass(10 * MIN + 15_000);
       await until(() => at.watched.some((e) => e.type === 'stall'), 'the stall on the screen');
       assert.equal(at.session.waiting(), 1, 'one event waits for the model');
-      mock.timers.tick(5 * MIN);
+      pass(5 * MIN);
       assert.equal(at.session.waiting(), 1, 'and only one, however long the stall lasts');
       await at.session.wake();
       const event = at.asked[2].messages.at(-1).content.at(-1).text;
@@ -391,7 +463,7 @@ test('a background job that stalls is put to the chat\'s model once, as an autom
       held.open();
       await until(() => at.ran.length === 2, "the job's second request");
       assert.match(readFileSync(join(paths().jobs, '1', 'live.log'), 'utf8'), /^ {2}showing life again$/m);
-      mock.timers.tick(10 * MIN + 15_000);
+      pass(10 * MIN + 15_000);
       await until(() => at.watched.filter((e) => e.type === 'stall').length === 2, 'the second stall');
       assert.equal(at.session.waiting(), 1, 'a second stall is said again');
       again.open();
@@ -400,6 +472,50 @@ test('a background job that stalls is put to the chat\'s model once, as an autom
       const read = at.asked[4].messages.at(-1).content.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
       assert.match(read, /j1 has reported/);
       assert.doesNotMatch(read, /no sign of life/, 'its end is the news: the stall nobody read is taken back');
+      await at.session.settle();
+    } finally {
+      mock.timers.reset();
+    }
+  });
+});
+
+test('a turn started by a stall is not one of the turns started by reports: however many times a job stalls and revives, the model may still hand off new work', async () => {
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    const gates = [gate(), gate(), gate(), gate(), gate(), gate()];
+    mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+    const pass = (ms) => {
+      for (let gone = 0; gone < ms; gone += 15_000) mock.timers.tick(15_000);
+    };
+    try {
+      const at = chatWith(db, {
+        chat: [
+          reply('tool_use', [delegate('t1', { agent: 'scout', title: 'look around' })]),
+          says('it is looking'),
+          says('stalled once; leaving it'),
+          says('stalled twice; leaving it'),
+          says('stalled a third time; leaving it'),
+          says('stalled a fourth time; leaving it'),
+          // The fifth turn nobody typed: after four started by reports a new job would be refused.
+          reply('tool_use', [delegate('t9', { agent: 'scout', title: 'look elsewhere' })]),
+          says('another is looking'),
+        ],
+        jobs: { 1: gates.map((held) => ({ signal }) => held.wait(signal).then(() => reply('tool_use', [call(`n${gates.indexOf(held)}`, 'note', { text: 'still here' })]))) },
+      });
+      await at.session.say('look around');
+      const stalls = () => at.watched.filter((e) => e.type === 'stall').length;
+      for (let round = 1; round <= 5; round++) {
+        await until(() => at.ran.filter((r) => r.id === 1).length === round, `the job's request ${round}`);
+        pass(10 * MIN + 15_000);
+        await until(() => stalls() === round, `stall ${round}`);
+        await at.session.wake();
+        // It shows life: the next request, and the mark is gone.
+        if (round < 5) gates[round - 1].open();
+      }
+      const made = at.answers(7).t9;
+      assert.doesNotMatch(made.content, /not made/, made.content);
+      assert.match(made.content, /^j2 is running in the background/);
+      for (const held of gates) held.open();
       await at.session.settle();
     } finally {
       mock.timers.reset();

@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { accessSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { CREDENTIAL_NAMES } from './auth.mjs';
 import { COMMAND_MAX, guardAsk, guardCommand, guardPath, judgedText } from './guard.mjs';
 import { paths, SELF } from './paths.mjs';
 import { readPlainFile } from './scan.mjs';
-import { redact } from './redact.mjs';
+import { redact, redactLong } from './redact.mjs';
 import { blockedWrite, closedPlaces, gitMistrust, guardedPlaces, guardedWhy, HOME_KEPT, openedPatterns, openedWhy, ownGit, pinOpened, readOnlyPatterns, readOnlyPlaces, sandboxWrap, unsandboxable, writablePlaces } from './sandbox.mjs';
 
 /**
@@ -113,8 +113,10 @@ const MAX_BUFFER_CHARS = 64 * 1024 * 1024;
 const KEPT_EACH_END = 64 * 1024;
 /**
  * What is held of a command's output from its start, for the file it is kept in: the whole of nearly every output — a
- * test run prints a few hundred KB — and still quick to take the secrets out of (8 MB of a test runner's lines in about
- * a tenth of a second, measured Dec 9 2026). Past it the file has this much and the end.
+ * test run prints a few hundred KB — and still quick to take the secrets out of, a piece at a time (`redactLong`): 8 MB
+ * of a test runner's lines in about a fifth of a second, and the worst 8 MB there is — key headers with no end, one
+ * unbroken token — in well under a second each (measured Dec 9 2026; test/redact-bounds.test.mjs holds them under a
+ * bound). Past it the file has this much and the end.
  */
 const KEPT_WHOLE = 8 * 1024 * 1024;
 
@@ -254,8 +256,9 @@ const cutMark = (cut, kept = null) =>
 
 /**
  * cap(), with the secrets taken out of what survives it. They are looked for before the cut, in a margin around each
- * end that is kept, so a key the cut would split is still whole when it is found — and a flood of output is never
- * scanned whole. `kept` is the file the whole of it went to (`keepOutput`), when it went somewhere.
+ * end that is kept, so a key the cut would split is still whole when it is found — and what is shown of a flood is
+ * never scanned whole. What is kept of it in a file is, a bounded piece at a time (`keepOutput`); `kept` is that file,
+ * when the whole of it went somewhere.
  */
 export function capRedacted(text, max = OUTPUT_CAP_CHARS, omitted = 0, kept = null) {
   // Capped after redacting too: what redaction adds — a marker for each hidden character — counts against the cap.
@@ -337,12 +340,21 @@ const SAVED_MAX_FILES = 40;
 const SAVED_MAX_BYTES = 64 * 1024 * 1024;
 let spilled = 0;
 
+/** A folder that is a folder: not a link to one, which would have sumo — outside the sandbox — list and remove files wherever it leads. */
+const realFolder = (dir) => {
+  try {
+    return lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Room made in a folder of saved outputs for one more of `size` bytes: whatever is a week old goes, a background
  * command's log too; then the oldest saved outputs (`.txt` — never a log, which may still be being written) until the
  * folder is within its count and its size. Another sumo may be tidying the same folder: each file is looked at and
  * removed on its own, and one that is gone or will not go is passed over. Returns how many this call removed to make
- * room — the ones it removed itself, not the week-old ones.
+ * room — the ones it removed itself, not the week-old ones. `size` null only takes away what is a week old.
  */
 function makeRoom(dir, size) {
   const saved = [];
@@ -356,6 +368,7 @@ function makeRoom(dir, size) {
       // Gone since it was listed, or not to be removed: not this output's loss.
     }
   }
+  if (size === null) return 0;
   saved.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1));
   let count = saved.length;
   let bytes = saved.reduce((sum, file) => sum + file.bytes, 0);
@@ -375,29 +388,52 @@ function makeRoom(dir, size) {
   return removed;
 }
 
+/** The homes whose kept outputs this process has already swept. */
+const swept = new Set();
+
+/**
+ * Every folder of kept outputs under sumo's home — the chat's (`logs/output`) and each job's (`jobs/<id>/output`) —
+ * rid of what is a week old, once a process, when it first learns where outputs go (`contextFor`, src/loop.mjs: a
+ * chat's first turn, a job's run). A folder is otherwise tidied only when it gets another output, and a job that has closed
+ * never gets one: its outputs would stay for good. A folder left empty goes too. Never a reason to fail what called it.
+ */
+export function sweepKept() {
+  const { home, logs, jobs } = paths();
+  if (swept.has(home)) return;
+  swept.add(home);
+  let ids = [];
+  try {
+    ids = readdirSync(jobs);
+  } catch {
+    // No job has been made here yet.
+  }
+  for (const dir of [join(logs, 'output'), ...ids.map((id) => join(jobs, id, 'output'))]) {
+    if (!realFolder(dir)) continue;
+    try {
+      makeRoom(dir, null);
+      // Only when nothing is left in it: a folder with anything in it stays (ENOTEMPTY).
+      rmdirSync(dir);
+    } catch {
+      // Still in use, or not to be listed: the next process looks again.
+    }
+  }
+}
+
 /**
  * An output too long to show, written whole where the model can search it or read a range of it instead of running
  * the command again: the job's folder, or the logs — places the sandboxed shell reads and cannot write, and files sumo
  * never reads back. `whole` is the output as `runCommand` held it: all of it, or past `KEPT_WHOLE` its start and its
- * end, and then the file says how much was between them. Without its secrets, like everything that leaves a command;
- * for its owner alone; made new, never through a link at its name; the folder kept within its bounds (`makeRoom`).
- * Returns the file, the lines in it, what was not kept and how many older files went — or null with nowhere to write
- * it, and the cut then says to narrow the command.
+ * end, and then the file says how much was between them. Without its secrets, like everything that leaves a command —
+ * taken out a bounded piece at a time (`redactLong`), since this runs on the thread the chat runs on; for its owner
+ * alone; made new, never through a link at its name, in a folder that is a folder and not a link to one; the folder
+ * kept within its bounds (`makeRoom`). Returns the file, the lines in it, what was not kept and how many older files
+ * went — or null with nowhere to write it, and the cut then says to narrow the command.
  */
-function keepOutput(dir, whole) {
+function keepOutput(dir, { head, tail, omitted }) {
   try {
-    const clean = ({ head, tail, omitted }) => redact(`${head}${omitted > 0 ? `\n[… ${omitted} characters between here and the end were not kept …]\n` : ''}${tail}`.trimEnd()).text.toWellFormed();
-    let from = whole;
-    let text;
-    try {
-      text = clean(from);
-    } catch {
-      // One unbroken run of megabytes — a bundle, a blob — is more than the patterns take in one piece: its two ends, then.
-      from = endsOf(whole);
-      text = clean(from);
-    }
-    const { omitted } = from;
+    const text = redactLong(`${head}${omitted > 0 ? `\n[… ${omitted} characters between here and the end were not kept …]\n` : ''}${tail}`.trimEnd()).text.toWellFormed();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!realFolder(dir)) return null;
     const removed = makeRoom(dir, Buffer.byteLength(text));
     const file = join(dir, `${Date.now()}-${process.pid}-${spilled++}.txt`);
     const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -406,17 +442,10 @@ function keepOutput(dir, whole) {
     } finally {
       closeSync(fd);
     }
-    return { file, lines: text.split('\n').length, first: from.head.length, unkept: omitted, removed };
+    return { file, lines: text.split('\n').length, first: head.length, unkept: omitted, removed };
   } catch {
     return null;
   }
-}
-
-/** The first and last KEPT_EACH_END characters of an output held for its file, and everything between them counted as not kept. */
-function endsOf({ head, tail, omitted }) {
-  if (omitted > 0) return { head: head.slice(0, KEPT_EACH_END), tail, omitted: omitted + Math.max(0, head.length - KEPT_EACH_END) };
-  const all = head + tail;
-  return { head: all.slice(0, KEPT_EACH_END), tail: all.slice(KEPT_EACH_END).slice(-KEPT_EACH_END), omitted: Math.max(0, all.length - 2 * KEPT_EACH_END) };
 }
 
 /**

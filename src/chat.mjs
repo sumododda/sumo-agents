@@ -1258,7 +1258,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
    */
   async function wake() {
     if (waiting() === 0) return null;
-    woken++;
+    // A turn that only tells of a stall is a look at a job, not a job reporting: it does not count toward the turns after which new work waits for the user.
+    if (reports.some((report) => !report.stall)) woken++;
     return say(reports.splice(0).map((r) => r.text).join('\n\n'), '', [], { automated: true });
   }
 
@@ -1834,7 +1835,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     get params() {
       return params;
     },
-    /** The check a job at work is waiting on, as a line (`checks: make check (3m12s)`), or null: the job's row says it. */
     /** What a job at work here is doing right now, and where it stands against its limits (`stateOf`); null when nothing says. */
     jobState(id) {
       // Asked at every draw of the job's row: a job that cannot be read is a row that says less, never a screen that fails.
