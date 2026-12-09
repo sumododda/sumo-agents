@@ -520,7 +520,7 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
     async circles(turns, results, signal) {
       // Not at none: the Cursor lane counts a request when it ends, and its first results come while the count is still 0.
       if (circling && turns > 0 && turns % circling.every === 0 && recent.length > 0) {
-        const why = await within(Promise.resolve().then(() => circling.ask([...recent])), circling.ms, signal);
+        const why = await within(Promise.resolve().then(() => circling.ask([...recent], signal)), circling.ms, signal);
         if (typeof why === 'string' && why.trim()) results[results.length - 1] = { ...results.at(-1), content: `${results.at(-1).content}${inCircles(recent.length, why.trim())}` };
       }
     },
@@ -947,7 +947,7 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     // A job that outgrows the context is summarized and goes on; its brief is on disk for whatever the summary left out, and what code
     // recorded of its work is said after the summary.
     const compact = { at: COMPACT_AT, instructions: COMPACT_INSTRUCTIONS, brief: `Your brief, whole, is printed by: sumo job brief ${id}`, state: () => jobWork(db, id, ctx.cwd) };
-    const circling = { ...CIRCLES, ask: (calls) => circlingWhy(db, calls, id) };
+    const circling = { ...CIRCLES, ask: (calls, signal) => circlingWhy(db, calls, id, signal) };
     // The job's plan — the latest checklist among its notes — is put back in front of it every so often, as the notes have it then.
     const remind = (turns) => {
       const plan = turns % PLAN_EVERY === 0 ? planOf(id) : null;
@@ -1078,11 +1078,13 @@ function jobWork(db, id, root) {
 }
 
 /** Why the sorting model finds a job's last calls going round in circles, or null: when it does not, answers outside its shape, or cannot be asked. */
-async function circlingWhy(db, calls, jobId) {
+async function circlingWhy(db, calls, jobId, signal = null) {
   const model = pickedModel(db, 'route.model');
   if (model === null) return null;
-  // Given up on as the turn gives up on it: a question still open when the cap is reached would hold the process after the job is over.
-  const result = await callModel(db, { system: CIRCLES_SYSTEM, prompt: calls.join('\n'), schema: CIRCLES_SCHEMA, model, kind: 'circles', timeoutMs: CIRCLES.ms });
+  // One request, cancelled a moment before the turn gives up on it (`CIRCLES.ms`) and when the run is stopped: a question
+  // left open, or sent again, ran on behind the job, held the process after it was over and lost its row to a closed database.
+  const cap = AbortSignal.timeout(Math.max(1, CIRCLES.ms - Math.min(1000, CIRCLES.ms / 4)));
+  const result = await callModel(db, { system: CIRCLES_SYSTEM, prompt: calls.join('\n'), schema: CIRCLES_SCHEMA, model, kind: 'circles', timeoutMs: CIRCLES.ms, retries: 0, signal: signal ? AbortSignal.any([signal, cap]) : cap });
   logRun(db, { kind: 'circles', model, result, note: result.ok ? 'ok' : result.error, now: new Date().toISOString(), jobId });
   const { stuck, why } = result.ok ? (result.data ?? {}) : {};
   return stuck === true && typeof why === 'string' && why.trim() ? why.replace(/\s+/g, ' ').trim() : null;

@@ -48,8 +48,9 @@ export function shouldRun(db, { now }) {
  * Starts `sumo <args>` and lets go of it, so the session that asked goes on at once.
  * SUMO_AGENTS_SPAWN_LOG records the request instead of acting on it, which is
  * how the tests check *that* a run was asked for without racing a real one.
+ * `env` is the environment it starts in: the caller's own, unless the caller has a reason to hand on less.
  */
-export function spawnDetached(args) {
+export function spawnDetached(args, env = process.env) {
   if (process.env.SUMO_AGENTS_SPAWN_LOG) {
     appendFileSync(process.env.SUMO_AGENTS_SPAWN_LOG, `${args.join(' ')}\n`);
     return;
@@ -57,7 +58,7 @@ export function spawnDetached(args) {
   const child = spawn(SELF[0], [...SELF.slice(1), ...args], {
     detached: true,
     stdio: 'ignore',
-    env: process.env,
+    env,
   });
   // A run that cannot be started is that run's loss: left unheard, the failure would end the process that asked for it.
   child.on('error', () => {});

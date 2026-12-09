@@ -161,10 +161,12 @@ export function costReport(db, { days, project } = {}) {
        WHERE (? IS NULL OR ts >= ?)
          AND (? IS NULL
               OR job_id IN (SELECT id FROM jobs WHERE project = ?)
-              OR (job_id IS NULL AND session_id IN (SELECT session_id FROM session_injections WHERE slug = ?)))
+              OR (job_id IS NULL AND session_id IN (SELECT session_id FROM session_injections WHERE slug = ?))
+              -- The sorting that routed one of the project's jobs: asked before the job was there, and kept under its stand-in session.
+              OR (job_id IS NULL AND session_id IN (SELECT 'job:j' || id FROM jobs WHERE project = ?)))
        ORDER BY ts, id`,
     )
-    .all(since, since, slug, slug, slug);
+    .all(since, since, slug, slug, slug, slug);
   return { project: slug, days: days ?? null, since: rows[0]?.ts ?? null, requests: rows.length, ...(rows.length > 0 ? breakdown(rows) : {}) };
 }
 

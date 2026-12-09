@@ -22,7 +22,7 @@ import { openInBrowser, servePage } from './page.mjs';
 import { getProject, projectAt, scratchDir } from './projects.mjs';
 import { redact } from './redact.mjs';
 import { chooseChatRoute, EFFORTS } from './route.mjs';
-import { refreshScorecard, scorecardNews, scorecardReport, scorecardStanding, unaskedLine, WRITING_MS } from './scorecard.mjs';
+import { refreshScorecard, scorecardAtStart, scorecardNews, scorecardReport, unaskedLine, WRITING_MS } from './scorecard.mjs';
 import { verifyCommands } from './scan.mjs';
 import { spawnDetached } from './scribe.mjs';
 import { passLines, runMemoryPass } from './keeper.mjs';
@@ -1665,12 +1665,15 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     const say = (text) => watch({ type: 'note', text });
     const news = scorecardNews(db);
     if (news) say(news);
-    const standing = scorecardStanding(db, now());
+    const standing = scorecardAtStart(db, now());
     if (standing.line && !news) say(standing.line);
     // A stand-in marks a hermetic run: nothing there is to reach the API by itself.
     const starts = standing.write && !env.SUMO_AGENTS_MODEL_CMD;
     if (starts) {
-      spawnDetached(['scorecard', 'write', '--unasked']);
+      // This chat is on a terminal, so it is the user's — whatever its shell inherited. The sumo it starts has no terminal, and
+      // with CLAUDECODE=1 passed on would take itself for Claude Code's model at a shell, and refuse the writing just announced.
+      const { CLAUDECODE: _harness, ...own } = process.env;
+      spawnDetached(['scorecard', 'write', '--unasked'], own);
       say(unaskedLine(db));
     }
     if (!starts && !standing.writing) return;

@@ -131,7 +131,9 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   The sorting model sorts the work; code picks the cheapest model and effort, Claude's or Cursor's, that scores high enough, at the
   effort the work's size asks for. Harder, larger or risky work never gets a lower-scoring route than easier work of its kind, and a
   retry climbs above the route that failed, by a margin. A route is priced by what the benchmarks say a task on it costs, scaled
-  to what your own finished jobs cost; one they do not price, by its own jobs. A route your project's last five jobs of that kind went badly on is passed over
+  to what your own finished jobs cost; an effort they do not price is held between the efforts of its model they do, so more thought
+  never costs less. Work the sorter could not sort — it is an API call, and may be down — is routed all the same, as routine work in a
+  few files, and says so; a job routed that way is reviewed. A route your project's last five jobs of that kind went badly on is passed over
   while another clears the bar. `sumo models` shows the scores and every route says why; `sumo route explain <kind> <surface> [--risky]`
   prints the route code would pick for work sorted so, with no router asked and no job made; `/scorecard` shows each search, page and write as it
   happens, then the table. Without a scorecard the router picks Claude's models by its old rule, and the route's reason and `sumo models` say so —
@@ -190,7 +192,7 @@ first. Piped, with a key (`sumo config jobs.review`) or `--json`, `sumo config` 
 | Jobs › Review (`jobs.review`) | `risky` | Which verified work gets a reviewer without asking: `risky`, `all` or `off`. |
 | Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what lasts itself). Every pass is a paid call. |
 | Projects › New ones go in (`projects.home`) | `~` | Where new projects are created. |
-| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema. |
+| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema — nor can a Claude model the API does not list as holding one. |
 | Routing › Scorecard (`route.scorecard`) | `on` | With no scorecard to read, a chat has one written in the background and says what it cost. `off`: only when you ask. |
 | Shell › Network (`shell.network`) | `on` | `off` keeps the sandboxed shell to this machine. |
 | Shell › Sandbox (`shell.sandbox`) | `on` | The agent's shell in the macOS sandbox. Read when a chat or job starts. |

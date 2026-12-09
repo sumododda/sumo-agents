@@ -328,7 +328,7 @@ export async function doctor() {
     }
     // Sorting for routing and filing memory are paid calls to one model each: which, and a pick that is not in force said beside it.
     for (const { key, stored: picked, inUse, why } of stored.pickers) {
-      const aside = picked === inUse ? '' : picked === CHEAPEST ? ', the cheapest that is on' : `: ${picked}, as stored, is ${picked === 'local' ? 'gone with the local model' : why}, so the cheapest that is on`;
+      const aside = picked === inUse ? '' : picked === CHEAPEST ? ', the cheapest that is on' : `: ${picked}, as stored, is ${picked === 'local' ? 'gone with the local model' : why === 'no schema' ? 'not known to hold an answer to a schema' : why}, so the cheapest that is on`;
       check(inUse !== null, inUse === 'off' ? `${key} is off: nothing is filed by itself` : inUse === null ? `${key} runs on no model` : `${key} runs on ${inUse}${aside}`, NONE_ASKABLE);
     }
   }
@@ -698,6 +698,7 @@ export function config(key, value) {
         const takes = [CHEAPEST, ...(key === 'memory.model' ? ['off'] : []), ...askableModels(db)].join(', ');
         if (!allModels(db).includes(value)) throw new UsageError(`no such model "${value}" — one of: ${takes}`);
         if (unaskable(db, value) === 'Cursor') throw new UsageError(`${value} runs through Cursor, which holds an answer to no schema: ${PICKERS[key]} is one of Claude's — one of: ${takes}`);
+        if (unaskable(db, value) === 'no schema') throw new UsageError(`${value} is not known to hold an answer to a schema — API models › Discover, on the settings page (sumo config), asks the API which models do — one of: ${takes}`);
         assertOn(db, value);
       }
       setMeta(db, `config.${key}`, value);

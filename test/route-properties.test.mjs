@@ -8,10 +8,9 @@ import { allModels, effortOn, effortsOf, ladderRank, modelId, setModel, usableJo
 import { openDb, setMeta } from '../src/db.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
-import { chooseRoute, EFFORTS, jobModels, pickRoute } from '../src/route.mjs';
+import { chooseRoute, EFFORTS, jobModels, pickRoute, routePrices } from '../src/route.mjs';
 import { activeScorecard, routeScore } from '../src/scorecard.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
-import { sorterOn } from './helpers.mjs';
 
 /** Models of every shape beside the six: no xhigh, nothing above high, nothing above medium, no effort at all. */
 const LISTED = {
@@ -181,8 +180,6 @@ async function world(seedFrom, fn, more = []) {
       setMeta(db, 'models.listed', JSON.stringify({ ...LISTED, cursor: [...LISTED.cursor, ...more] }));
       setMeta(db, 'models.prices', JSON.stringify({ ...LIST_PRICES, ...Object.fromEntries(more.map((m) => [`cursor/${m.id}`, { input: 4, output: 20, cacheRead: 0.1 }])) }));
       const all = allModels(db);
-      // Beside them, never among them: a model that sorts and is no route, so a round with only Cursor's models on can still be sorted.
-      sorterOn(db);
       const { project } = addProject(db, root, { slug: 'properties', now: '2026-11-18T12:00:00.000Z' });
       let seed = seedFrom;
       const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
@@ -324,4 +321,117 @@ test('every route chooseRoute returns — a first attempt, a retry, a reviewer; 
     }
     assert.equal(routes, 15);
   }, [{ id: 'big', label: 'Big', base: [], efforts: ['xhigh', 'max'], at: {} }]);
+});
+
+test('a route is priced in one unit, and more thought never costs less: with a ledger, an effort the benchmarks do not price is never priced by its own jobs under a lower effort they do price — from either side', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const db = openDb();
+    try {
+      const entry = (model, effort, score, cost = null) => ({ model, id: modelId(model), effort, score, cost });
+      const write = (entries) => {
+        writeFileSync(paths().scorecard, JSON.stringify({ at: '2026-11-18T10:00:00.000Z', by: 'fable/max', sources: { bench: { name: 'bench', url: 'https://example.com', entries } } }));
+        return activeScorecard(db);
+      };
+      const own = (rows) => ({ own: new Map(rows.map(([route, cost]) => [route, { cost, jobs: 3 }])), typical: { input: 30_000, cached: 24_000, written: 0, output: 1500 }, requests: 3 });
+      const priceOf = (prices, route) => prices.find((p) => `${p.model}/${p.effort}` === route).price.cost;
+
+      // The board prices sonnet at high only; the ledger has sonnet's own jobs at low and at high.
+      const above = write([entry('haiku', 'low', 10, 0.1), entry('sonnet', 'low', 40), entry('sonnet', 'medium', 45), entry('sonnet', 'high', 50, 1), entry('opus', 'high', 90, 3)]);
+      const ledger = own([['sonnet/low', 0.3], ['sonnet/high', 0.6], ['haiku/low', 0.02], ['opus/high', 0.6]]);
+      const pick = pickRoute({ card: above, usable: ['sonnet'], kind: 'mechanical', surface: 'one spot', ledger });
+      assert.equal(`${pick.model}/${pick.effort}`, 'sonnet/low', `the least thought that will do, as before the benchmarks came first: ${pick.why}`);
+      const prices = routePrices({ card: above, usable: ['sonnet'], ledger });
+      assert.ok(priceOf(prices, 'sonnet/low') <= priceOf(prices, 'sonnet/medium') && priceOf(prices, 'sonnet/medium') <= priceOf(prices, 'sonnet/high'), JSON.stringify(prices));
+      assert.match(pick.why, /sonnet\/low scores \d\.\d\d at \$0\.20 a job, from the benchmarks scaled to the ledger's \(×0\.20\) at most \(what high costs\)/, 'priced in the benchmarks\' unit, as a bound');
+
+      // From the other side: the board prices sonnet at low and medium; its own jobs at high came cheap.
+      const below = write([entry('haiku', 'low', 10, 0.1), entry('sonnet', 'low', 40, 0.4), entry('sonnet', 'medium', 45, 0.6), entry('sonnet', 'high', 50), entry('opus', 'high', 90, 3)]);
+      const cheapTop = own([['sonnet/high', 0.01], ['haiku/low', 0.02], ['opus/high', 0.6]]);
+      const up = routePrices({ card: below, usable: ['sonnet'], ledger: cheapTop });
+      assert.ok(priceOf(up, 'sonnet/high') >= priceOf(up, 'sonnet/medium'), `sonnet at high is not cheaper than at medium for two small jobs: ${JSON.stringify(up)}`);
+      const large = pickRoute({ card: below, usable: ['sonnet'], kind: 'mechanical', surface: 'one spot', ledger: cheapTop });
+      assert.equal(`${large.model}/${large.effort}`, 'sonnet/low', large.why);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('over seeded random scorecards and random ledgers, within a model a higher effort is never priced below a lower one, every price is in one unit, and larger or risky work still never gets a lower-scoring route', async () => {
+  await withHome(freshHome(), { CURSOR_API_KEY: 'stand-in' }, async () => {
+    const db = openDb();
+    try {
+      setMeta(db, 'models.listed', JSON.stringify(LISTED));
+      setMeta(db, 'models.prices', JSON.stringify(LIST_PRICES));
+      const all = allModels(db);
+      let seed = 20261209;
+      const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+      let compared = 0;
+      let picks = 0;
+      for (let round = 0; round < 80; round += 1) {
+        for (const m of all) setModel(db, m, random() < 0.7);
+        // One or two sources; a cost on most rows, and no promise that it rises with effort.
+        const sources = {};
+        for (let s = 0; s < 1 + Math.floor(random() * 2); s += 1) {
+          const entries = [];
+          for (const m of all) {
+            let score = Math.round(random() * 80);
+            for (const effort of effortsOf(m) ?? ['*']) {
+              score += Math.round(random() * 6);
+              entries.push({ model: m, id: modelId(m), effort, score, cost: random() < 0.6 ? Math.round(random() * 500) / 100 + 0.01 : null });
+            }
+          }
+          sources[`s${s}`] = { name: `s${s}`, url: 'https://example.com', entries };
+        }
+        writeFileSync(paths().scorecard, JSON.stringify({ at: '2026-11-18T10:00:00.000Z', by: 'fable/max', sources }));
+        const card = activeScorecard(db);
+        const usable = usableJobModels(db);
+        // A ledger of some runs' own jobs, at any price: a handful of jobs says nothing of what a route costs.
+        const runs = [...new Set(all.flatMap((m) => (effortsOf(m) ?? ['low']).map((e) => runOf(m, e))))].filter(() => random() < 0.4);
+        const ledger = round % 8 === 7 ? null : { own: new Map(runs.map((run) => [run, { cost: Math.round(random() * 400) / 100 + 0.01, jobs: 1 + Math.floor(random() * 5) }])), typical: { input: 30_000, cached: 24_000, written: 0, output: 1500 }, requests: 3 };
+        const scoreOf = (r) => routeScore(card, r.model, r.effort, EFFORTS).score;
+        for (const highest of [null, 'high']) {
+          const prices = routePrices({ card, usable, ledger, highest });
+          const units = new Set(prices.filter((p) => p.price).map((p) => (/^a task/.test(p.price.per) ? 'task' : 'job')));
+          assert.ok(units.size <= 1, `round ${round}: prices in two units — ${[...units].join(', ')}`);
+          for (const model of usable) {
+            const mine = prices.filter((p) => p.model === model).sort((a, b) => EFFORTS.indexOf(a.effort) - EFFORTS.indexOf(b.effort));
+            for (let i = 1; i < mine.length; i += 1) {
+              const [lower, higher] = [mine[i - 1], mine[i]];
+              // Priced or not goes one way too: where the higher effort has a price, so has the lower.
+              assert.ok(!higher.price || lower.price, `round ${round}, highest ${highest}: ${model}/${higher.effort} has a price and ${lower.effort} has none`);
+              if (!lower.price || !higher.price) continue;
+              compared += 1;
+              assert.ok(higher.price.cost >= lower.price.cost - 1e-12, `round ${round}, highest ${highest}, ${ledger ? 'with a ledger' : 'no ledger'}: ${model}/${higher.effort} at $${higher.price.cost.toFixed(4)} (${higher.price.per}) is priced under ${lower.effort} at $${lower.price.cost.toFixed(4)} (${lower.price.per})`);
+            }
+          }
+          for (const kind of KINDS) {
+            const got = {};
+            for (const risky of [false, true]) {
+              for (const [at, surface] of SURFACES.entries()) {
+                const pick = pickRoute({ card, usable, kind, surface, risky, highest, ledger });
+                if (usable.length === 0) continue;
+                assert.ok(pick, `round ${round}: no route`);
+                picks += 1;
+                assert.doesNotMatch(pick.why, /NaN|undefined|null/, pick.why);
+                const turned = pickRoute({ card, usable: [...usable].reverse(), kind, surface, risky, highest, ledger });
+                assert.equal(`${turned.model}/${turned.effort}`, `${pick.model}/${pick.effort}`, `round ${round}: the order of the models moved the pick`);
+                got[`${risky}/${at}`] = pick;
+              }
+            }
+            const harder = [];
+            for (const risky of [false, true]) for (const at of [1, 2]) harder.push([got[`${risky}/${at - 1}`], got[`${risky}/${at}`]]);
+            for (const at of [0, 1, 2]) harder.push([got[`false/${at}`], got[`true/${at}`]]);
+            for (const [smaller, larger] of harder) {
+              if (!smaller || !larger) continue;
+              assert.ok(scoreOf(larger) >= scoreOf(smaller) - 1e-12, `round ${round}, ${kind}, highest ${highest}: the harder ask got ${larger.model}/${larger.effort} at ${scoreOf(larger).toFixed(2)}, under ${smaller.model}/${smaller.effort} at ${scoreOf(smaller).toFixed(2)} — ${larger.why}`);
+            }
+          }
+        }
+      }
+      assert.ok(compared > 1500 && picks > 2000, `${compared} pairs of efforts compared, ${picks} picks`);
+    } finally {
+      db.close();
+    }
+  });
 });

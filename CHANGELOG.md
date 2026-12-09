@@ -74,8 +74,15 @@ What each release changed for you. The commit of each version has the full detai
   also tidies memory and judges look-alikes, which only the local model did before. One of Cursor's models is shown
   there and cannot be picked: it holds an answer to no schema. These calls cost money, a fraction of a cent each, and
   `sumo cost` shows them under their own names: `router`, `circling check`, `memory pass`. A pick you made that is
-  switched off since, and the `local` an earlier Sumo stored, read as cheapest. With no Claude model on there is nobody
-  to sort: a job or a turn on auto is refused saying so.
+  switched off since, and the `local` an earlier Sumo stored, read as cheapest. Only a model known to hold an answer to
+  a schema is offered — Claude's four, and any other the API's own listing says so of at Discover; one that is on and not
+  known to is shown `(no schema)` and passed over.
+- **A sorter that is down stops nothing.** Sorting is an API call now, so it can be overloaded, rate-limited, slow, or
+  have no model on to ask. It is asked once and waited on for fifteen seconds at most; then the work is routed all the
+  same: taken as routine, in a few files, by the scorecard or the rule as usual, with a reason that says it was not
+  sorted and why. A job routed so is marked risky, so that it is reviewed. A chat on auto that already has a route
+  stays on it (`kept: not sorted`). Only an answer the schema does not allow still refuses. The look for a job going
+  round in circles is one request too, cancelled at its cap, never sent again behind the job.
 - **What the local model left is yours to delete.** `sumo doctor` and `sumo setup` say that `~/.sumo-agents/models` is
   no longer used, how big it is, and the `rm -r` that frees it; Sumo removes nothing there. A llama-server an earlier
   Sumo left running is stopped once. `sumo setup --no-model` is still taken, and does nothing; `model.url` is no
@@ -84,8 +91,10 @@ What each release changed for you. The commit of each version has the full detai
   in a chat; nothing else wrote one, so with none every job went by the router's old rule over Claude's models. Now a
   chat that starts with no scorecard to read has one written in the background — by a sumo of its own, so it finishes
   even if you close the chat — and says so, then says once how it ended and what it cost. One is written at a time; a
-  writing that fails is not tried again for six hours, and the chat says why and when; a scorecard over 30 days old is
-  said, never rewritten unasked. **Routing › Scorecard** (`route.scorecard`) turns this off. `sumo scorecard` shows
+  writing that fails is not tried again for six hours, and the chat says why and when; after two such failures in a row
+  Sumo starts no more by itself and says so once — `sumo scorecard write` or `/scorecard` tries again, and a writing that
+  succeeds clears it. A scorecard over 30 days old is said, never rewritten unasked, and one that is there and cannot be
+  read — a hand's edit with a slip in it — is never written over unasked: the chat says how to mend or rewrite it. **Routing › Scorecard** (`route.scorecard`) turns this off. `sumo scorecard` shows
   the scorecard outside a chat and `sumo scorecard write` writes it again.
 - **Routine work stops landing on Opus at high effort.** With a scorecard, a route's price came first from that
   route's own finished jobs. Those are whatever work happened to be sent there: on one ledger five small fixes on Opus
@@ -93,7 +102,10 @@ What each release changed for you. The commit of each version has the full detai
   under Opus at medium, so routine work in many parts — and hard work in a few files — went to Opus at high as "the
   cheapest". A route the benchmarks price is now priced by them, scaled to what your jobs cost: they ran every route
   on the same tasks, so a dearer model or effort stays dearer. Your ledger says how big your jobs are, never which
-  route is cheaper; a route the benchmarks do not price is still priced by its own jobs.
+  route is cheaper. An effort the benchmarks do not price takes its price from the efforts of the same model they do:
+  at most what a higher one costs, at least what a lower one costs — so more thought never costs less, and a route's
+  own handful of jobs never makes the higher effort the cheaper one. Only a model the benchmarks price nowhere is
+  priced by its own jobs. `sumo cost --project` now counts the sorting of a project's jobs and turns with it.
 - **A job on a Cursor model is not checked for circling at its first call.** Cursor counts a request when it ends, and
   the check ran while the count was still none — on every such job.
 
