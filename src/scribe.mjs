@@ -314,7 +314,7 @@ const failedTimes = (db, sessionId, version, batch) =>
  * times alone comes back with `quarantine`, to be set aside so the turns after it are read.
  */
 function nextBatch(db, sessionId, version) {
-  // Read under any extractor is read: only a rebuild reads a conversation again under this one.
+  // Read under any extractor is read: a conversation is read once.
   const waiting = turnsAwaitingExtraction(db, sessionId);
   if (waiting.length === 0) return null;
   let batch = naturalBatch(unitsOf(sessionJournal(db, sessionId), new Set(waiting.map((t) => t.id))));

@@ -75,8 +75,9 @@ test('the upgrade carries every memory over and loses none: a preference is a ru
 
     // What only served the pair judge and the eval is gone, and nothing else of meta.
     assert.deepEqual(after.prepare(`SELECT name FROM sqlite_master WHERE name IN ('notices', 'memory_pairs', 'search_misses')`).all(), []);
-    assert.deepEqual(after.prepare(`SELECT key FROM meta WHERE key LIKE 'notice.%' OR key LIKE '%.claude' OR key IN ('dream.repeats_cursor', 'memory.eval')`).all(), []);
-    assert.equal(after.prepare(`SELECT value FROM meta WHERE key = 'dream.keys_cursor'`).get().value, '12');
+    assert.deepEqual(after.prepare(`SELECT key FROM meta WHERE key LIKE 'notice.%' OR key LIKE '%.claude' OR key IN ('dream.repeats_cursor', 'dream.keys_cursor', 'memory.eval')`).all(), []);
+    // One memory to a topic is the table's own line from here on.
+    assert.equal(after.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND name = 'memories_one_topic'`).get().n, 1);
     assert.deepEqual(after.prepare('PRAGMA foreign_key_check').all(), []);
   });
 

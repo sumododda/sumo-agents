@@ -4,7 +4,7 @@ import { topicOf } from './apply.mjs';
 import { NONE_ASKABLE } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { memoryModel } from './ledger.mjs';
-import { archiveUnused, FACT_UNUSED_DAYS, storedKeys } from './memory.mjs';
+import { archiveUnused, FACT_UNUSED_DAYS, label, storedKeys, unlabelled } from './memory.mjs';
 import { callModel, failure, logRun } from './model.mjs';
 import { REPO_ROOT } from './paths.mjs';
 import { JOURNAL_DAYS, pruneJournal } from './sessions.mjs';
@@ -26,21 +26,18 @@ const KEYS_PER_CALL = 20;
  * twenty memories a week, and after ten weeks 104 of 127 had no search terms.
  */
 const CATCH_UP_CALLS = 5;
-const KEYS_CURSOR = 'dream.keys_cursor';
 const LAST_TIDY = 'dream.last_tidy';
 const NO_USAGE = { inputTokens: 0, outputTokens: 0, costUsd: 0, cacheReadTokens: null, cacheCreationTokens: null };
 
 /**
  * Whether memory from before there were rules and facts still waits for `sumo memory adopt` (the migration says so, the
- * adoption clears it). While it does, nothing is put away for its age and the journal is not pruned: the first prune
+ * adoption clears it). While it does, nothing is put away for its age, the journal is not pruned and the model is asked
+ * nothing about it: the first prune
  * of an old home takes months of history, and that is shown and counted in the plan before the user's yes.
  */
 const ADOPT = 'memory.adopt';
 export const adoptDue = (db) => getMeta(db, ADOPT) === 'due';
 export const noteAdopted = (db, now) => setMeta(db, ADOPT, now);
-
-/** The memories the model step reads: in force, the user's rather than read off a repository, and not workflows. */
-const tidyable = (db) => db.prepare(`SELECT * FROM memories WHERE state = 'active' AND scan_key IS NULL AND type != 'procedure' ORDER BY id`).all();
 
 const KEYS_SCHEMA = {
   type: 'object',
@@ -63,18 +60,16 @@ const added = (x, y) => ({ ...x, inputTokens: x.inputTokens + y.inputTokens, out
 
 /**
  * A topic and search terms for memories that have none, so a search in other words finds them and a later statement
- * on the same matter takes their place: the next batch from where the last call stopped, leaving out those this tidy
- * has asked about already (`asked`, a Set of ids it adds to) — a memory the model gave nothing for is not asked again
- * until next week. Each term passes the same check as the filing pass's (`storedKeys`), a topic the same as its
- * (`topicOf`); a bad one is dropped, never stored. What a memory already has is never replaced.
+ * on the same matter takes their place: the oldest batch nobody has asked about. Each term passes the same check as
+ * the filing pass's (`storedKeys`), a topic the same as its (`topicOf`) and goes through the one door a topic is set
+ * by (`label`): one another memory of the scope and kind holds is left empty — the memory stays findable by its
+ * terms — and what a memory already has is never replaced. Every memory of a batch the model answered is asked about
+ * once, whatever it was given: one it had nothing for is not put to it again next week, and the week after.
  */
-async function fillKeys(db, { now, asked: before }) {
+async function fillKeys(db, { now }) {
   const out = { applied: [], dropped: [], usage: NO_USAGE, calls: 0, error: null, stop: false };
-  const lacking = tidyable(db).filter((m) => (m.keys === null || m.topic === null) && !before.has(m.id));
-  const from = Number(getMeta(db, KEYS_CURSOR) ?? 0);
-  const batch = [...lacking.filter((m) => m.id > from), ...lacking.filter((m) => m.id <= from)].slice(0, KEYS_PER_CALL);
+  const batch = unlabelled(db).slice(0, KEYS_PER_CALL);
   if (batch.length === 0) return out;
-  for (const m of batch) before.add(m.id);
   const system = readFileSync(join(REPO_ROOT, 'prompts', 'dream.md'), 'utf8').trim();
   const prompt = ['A topic and search terms for each memory:', ...batch.map((m) => `[m${m.id}] ${clip(m.body, 300)}`)].join('\n');
   const model = memoryModel(db);
@@ -83,38 +78,32 @@ async function fillKeys(db, { now, asked: before }) {
   const log = (note) => logRun(db, { kind: 'dream', model: model ?? 'none', result, note, now });
   out.calls = 1;
   out.usage = result.usage;
+  // A model that could not be asked leaves them unasked: the tidy stays owed.
   if (!result.ok) {
     out.error = result.error;
     log(result.error);
     return out;
   }
   const answers = Array.isArray(result.data?.memories) ? result.data.memories : null;
+  const given = new Map();
+  for (const answer of answers ?? []) {
+    if (batch.some((m) => m.id === Number(answer?.id))) given.set(Number(answer.id), answer);
+    else out.dropped.push(`search terms for m${JSON.stringify(answer?.id)}: not one of the memories asked`);
+  }
+  const named = [];
+  tx(db, () => {
+    for (const m of batch) {
+      const answer = given.get(m.id);
+      if (label(db, m.id, { topic: topicOf(answer?.topic), keys: storedKeys(answer?.keys ?? [], m.body), now })) named.push(`m${m.id}`);
+    }
+  });
   if (!answers) {
     out.dropped.push('search terms: the answer had no list of memories');
     log('the answer had no list of memories');
-    setMeta(db, KEYS_CURSOR, batch.at(-1).id);
     return { ...out, stop: true };
   }
-  const waiting = new Map(batch.map((m) => [m.id, m]));
-  const given = [];
-  tx(db, () => {
-    for (const answer of answers) {
-      const m = waiting.get(Number(answer?.id));
-      if (!m) {
-        out.dropped.push(`search terms for m${JSON.stringify(answer?.id)}: not one of the memories asked`);
-        continue;
-      }
-      const topic = m.topic === null ? topicOf(answer.topic) : null;
-      const keys = m.keys === null ? storedKeys(answer.keys, m.body) : null;
-      if (!topic && !keys) continue;
-      db.prepare('UPDATE memories SET topic = COALESCE(topic, ?), keys = COALESCE(keys, ?) WHERE id = ?').run(topic, keys, m.id);
-      waiting.delete(m.id);
-      given.push(`m${m.id}`);
-    }
-  });
-  setMeta(db, KEYS_CURSOR, batch.at(-1).id);
-  if (given.length > 0) out.applied.push(`a topic and search terms for ${given.length} memor${given.length === 1 ? 'y' : 'ies'}: ${given.join(', ')}`);
-  log(`search terms for ${given.length} of ${batch.length}`);
+  if (named.length > 0) out.applied.push(`a topic and search terms for ${named.length} memor${named.length === 1 ? 'y' : 'ies'}: ${named.join(', ')}`);
+  log(`search terms for ${named.length} of ${batch.length}`);
   return out;
 }
 
@@ -126,7 +115,7 @@ async function fillKeys(db, { now, asked: before }) {
 function keepSmall(db, now) {
   if (adoptDue(db)) {
     const old = pruneJournal(db, { now, dry: true });
-    return old.turns + old.replies > 0 ? ['memory from before waits to be adopted: until then nothing is archived for its age and the journal is not pruned — sumo memory adopt shows the plan'] : [];
+    return old.turns + old.replies > 0 ? ['memory from before waits to be adopted: until then nothing is archived for its age, the journal is not pruned and no topics are filled in — sumo memory adopt shows the plan'] : [];
   }
   const lines = [];
   const unused = archiveUnused(db, now);
@@ -158,10 +147,11 @@ export function tidyDue(db, now = new Date().toISOString()) {
 export async function runDream(db, { now = new Date().toISOString() } = {}) {
   const kept = keepSmall(db, now);
   const tidy = { applied: [...kept], dropped: [], usage: NO_USAGE, calls: 0, error: null };
-  const off = memoryModel(db) === 'off';
-  const asked = new Set();
+  // Nor is the model asked about memory a plan is still to sort: a topic given now would be on what adoption may drop
+  // or reword, and would make a plan the user is reading out of date.
+  const off = memoryModel(db) === 'off' || adoptDue(db);
   while (!off && tidy.calls < CATCH_UP_CALLS) {
-    const out = await fillKeys(db, { now, asked });
+    const out = await fillKeys(db, { now });
     if (out.calls === 0) break;
     tidy.calls += out.calls;
     tidy.applied.push(...out.applied);
@@ -172,7 +162,7 @@ export async function runDream(db, { now = new Date().toISOString() } = {}) {
   }
   if (!tidy.error) setMeta(db, LAST_TIDY, now);
   // Nothing put away and nobody asked is nothing to say; a call that was paid for is said, whatever it gave.
-  if (tidy.calls === 0 && kept.length === 0) return { skipped: off ? 'memory.model is off' : 'memory has nothing to tidy' };
+  if (tidy.calls === 0 && kept.length === 0) return { skipped: memoryModel(db) === 'off' ? 'memory.model is off' : 'memory has nothing to tidy' };
   if (tidy.error && tidy.applied.length === 0) return { ok: false, error: tidy.error, applied: [], dropped: tidy.dropped, usage: tidy.usage };
   return { ok: true, error: null, applied: tidy.applied, dropped: tidy.dropped, usage: tidy.usage };
 }

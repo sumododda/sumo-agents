@@ -44,8 +44,8 @@ export function extractorVersion(db) {
 
 /**
  * Of the memories this extractor derived, the share the user then threw out within 30 days — forgot, rejected, or
- * replaced by hand — read from `memory_events`; null under ten derived. A memory a rebuild retired is not the user's
- * verdict, one the pass itself replaced with a newer statement was right when it was filed, and one the user reworded
+ * replaced by hand — read from `memory_events`; null under ten derived. A memory
+ * the pass itself replaced with a newer statement was right when it was filed, and one the user reworded
  * on the page (`edited`) they kept.
  */
 function junkRate(db, version) {
@@ -58,7 +58,7 @@ function junkRate(db, version) {
   if (derived.length < JUNK_MIN_DERIVED) return null;
   const thrownOut = db.prepare(
     `SELECT MIN(ts) AS at FROM memory_events
-     WHERE memory_id = ? AND COALESCE(reason, '') != 'rebuilt'
+     WHERE memory_id = ?
        AND (op IN ('forgotten', 'rejected', 'purged') OR (op = 'superseded' AND actor IN ('user', 'model-shell')))`,
   );
   const junk = derived.filter((d) => {

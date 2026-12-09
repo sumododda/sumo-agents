@@ -36,22 +36,25 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 
 - Just talk. Name the project you mean; the first time, Sumo confirms its path and registers it. Started inside a
   registered project, the chat works there from the start.
-- Say how you like things done. "Always run the linter before you commit" becomes a **rule**: one clean sentence,
-  kept with your exact words as the evidence for it, and loaded at the start of every session — every rule, whole.
+- Say how you like things done. "Always run the linter before you commit" becomes a **rule**: one clean sentence
+  the filing model writes, bounded by your words and kept with them — the quote is yours, exact — and loaded at the
+  start of every session, every rule, whole.
   Something true to know ("the staging database is on port 5433") becomes a **fact**: never loaded, found by
   `sumo search` when a question would otherwise be asked. Only what you plainly state to last is filed, and
-  nothing is kept as a guess: a sentence whose quote is not in what you typed is dropped. `sumo show <id>` shows
-  the sentence, your words, the turn and the day.
+  nothing is kept as a guess: a sentence whose quote is not in what you typed is dropped, and so is one that says a
+  word or a number your turn does not, turns a "never" round, asks, or orders work. That bounds a sentence; it does
+  not prove it says what you meant, so `sumo show <id>` shows the sentence beside your words, the turn and the day.
 - What waits for you is put to you on the screen, whole, the moment it is held (`y` keeps it as yours, `n`
   rejects it): what the model saved without your saying it, what a job learned while reading the web or an MCP
   server, a new statement on a matter one of your own memories settles (shown with it: `Replace this memory?`),
   and a memory whose scope is full of your own. Left unanswered it is asked in sessions about that project, for
   two weeks, then waits on the memory page (`/memory`).
 - Memory has a size. A scope — everything, or one project — holds 30 rules and 50 facts; a new statement on a
-  topic takes the place of the memory the pass derived on it; a fact nobody was shown in 60 days is archived, and
-  so is the least used derived one when a full scope takes another. Archived is not deleted: `sumo search
-  --archived` finds it and `sumo confirm <id>` brings it back. Nothing you wrote, confirmed or pinned is ever put
-  away to make room. The journal of what was said is kept 30 days (`sumo search --turns`).
+  topic takes the place of the one memory the pass derived on it; a fact the pass derived that nobody was shown
+  in 60 days is archived, and so is the least used derived one when a full scope takes another. Archived is not
+  deleted: `sumo search --archived` finds it and `sumo confirm <id>` brings it back. Nothing you wrote, confirmed
+  or pinned is ever put away — for its age, or to make room. A job is handed, with its brief, the project's facts
+  its task calls up. The journal of what was said is kept 30 days (`sumo search --turns`).
 - Memory looks after itself, in one background pass on the model you pick: when a conversation is over it files
   what you stated; once a week it archives, prunes the journal and fills in topics and search terms. A project's
   facts are read again when its files change. `sumo memory status` says how it is doing, `sumo memory check`
@@ -129,7 +132,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 - `sumo completion zsh` prints a zsh completion for every command, its subcommands and options:
   `sumo completion zsh > ~/.zfunc/_sumo` (with `~/.zfunc` on `$fpath`), or `source <(sumo completion zsh)` in `~/.zshrc`.
 - `!command` in the chat runs a command yourself; one that fails is shown red with its exit code, and the model reads it.
-- Only your words become memory. Web pages, files and tool output are never filed as yours.
+- Nothing becomes memory without your own words behind it: the quote kept with each memory is yours, exact; the
+  sentence over it is a model's, held to that quote. Web pages, files and tool output are never filed as yours.
 - Sumo has no local model any more. Two small jobs it did are now calls to a model of yours, each picked on the settings
   page from the models that are on, and each the cheapest that is on until you pick: **Routing › Sorted by** sorts a job or a
   turn on auto (its kind, its size, whether it is risky), and **Memory › Filed by** files what you say and tidies memory.

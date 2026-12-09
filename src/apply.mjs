@@ -2,19 +2,21 @@ import { tx } from './db.mjs';
 import * as memory from './memory.mjs';
 import { line } from './render.mjs';
 import { addCheckpoint, currentProject, outsideReadsOf } from './sessions.mjs';
-import { asks, asksForWork, LINE_ENDS, LONG_TURN_CHARS, LONG_TURN_OWN, midLongTurn, paragraphsOf, PASTED_LINES, spaced, standsAlone } from './text.mjs';
+import { asks, asksForWork, distance, LINE_ENDS, LONG_TURN_CHARS, LONG_TURN_OWN, midLongTurn, paragraphsOf, PASTED_LINES, spaced, standsAlone, stem, STOPWORDS } from './text.mjs';
 
 /**
  * The only door through which a model's suggestion becomes a memory.
  *
  * A model proposes; this code decides. A memory is one sentence the filing model wrote, kept with the evidence for
- * it: the user's exact words, and the turn they were typed in. The sentence is the model's, so the evidence is
- * checked here and never taken on its word — the quote must be in the turn it names, letter for letter, on a line
- * the user typed themselves — and a sentence with no quote that checks out is dropped with its reason, never kept as
- * a guess for the user to settle. One bad operation is dropped and logged; it never takes the good ones down with it.
+ * it: the user's exact words, and the turn they were typed in. The quote is the user's, exact: it must be in the turn
+ * it names, letter for letter, on a line they typed themselves. The sentence is the model's, and is held to the quote
+ * as far as code cheaply can (`boundTo`): its words come from the line quoted or the turn around it, its numbers
+ * exactly, its no where theirs is — and it neither asks nor orders. That bounds what a sentence can say; it does not
+ * prove it says what was meant, which is why the quote is kept beside it. A sentence that fails is dropped with its
+ * reason, never kept as a guess for the user to settle. One bad operation is dropped and logged; it never takes the good ones down with it.
  *
- * One memory to a matter: each carries a short topic, and a new statement on the topic of a memory the pass itself
- * derived, in the same scope, takes that memory's place — its history kept, one memory left. What the user wrote,
+ * One memory to a matter: each carries a short topic, one memory in force to a topic in a scope and of a kind, and a
+ * new statement on the topic of a memory the pass itself derived takes that memory's place — its history kept. What the user wrote,
  * confirmed or pinned is never the pass's to rewrite: the new statement is held, and they are asked with both.
  */
 
@@ -165,7 +167,50 @@ function evidence(db, op, turns) {
   if (asksForWork(said) || asksForWork(judged)) throw new Rejected('the quote is from a sentence that asks for work or an answer; it states nothing that lasts');
   // Nor is agreeing: "ok that plan sounds good" is the user's, and the plan was the assistant's.
   if (!standsAlone(judged)) throw new Rejected('the line agrees or points at something said elsewhere, and says nothing by itself');
-  return { turn, quote: op.quote.trim() };
+  return { turn, quote: op.quote.trim(), line: place.line };
+}
+
+/**
+ * How a sentence opens when it asks without its mark: a verb that asks, then who or what it asks about ("Should the
+ * editor be helix or vim"), or a question word and such a verb ("Why is the build red"). Not what a rule opens with:
+ * "Do not push to main", "When deploying, run the tests first", "Have a reviewer look".
+ */
+const SENTENCE_ASKS = /^(?:(?:do|does|did|is|are|am|was|were|should|shall|can|could|would|will|has)\b(?!\s+not\b|n['’]t)|(?:what|why|how|when|where|who|which)\s+(?:do|does|did|is|are|was|were|should|shall|can|could|would|will|have|has)\b)/i;
+
+/** Words a sentence may add to the user's own to make it stand by itself: who wants it, and that it is wanted. Closed, and short. */
+const CONNECTING = new Set(['user', 'prefer', 'want', 'need', 'should', 'must', 'use', 'keep', 'make', 'project', 'here', 'now', 'only', 'also', 'than', 'all', 'any', 'each', 'every', 'before', 'after', 'while', 'can', 'may'].map(stem));
+/** What says no: the words, and the n't a verb carries. A sentence and the words it rests on agree on whether one is there. */
+const SAYS_NO = /^(?:never|not|no|none|nothing|nobody|without|cannot|dont|doesnt|didnt|wont|cant|isnt|arent|shouldnt|mustnt|\p{L}+n['’]t)$/u;
+/** A word is a typo of another when it is this near it and long enough for that to mean something. */
+const TYPO_MIN = 6;
+const TYPO_AWAY = 2;
+/** A text's words, lowercased: "don't" is one word, and "user's" is "user". */
+const tokens = (text) => (text.toLowerCase().match(/[\p{L}\p{N}_]+(?:['’]\p{L}+)?/gu) ?? []).map((w) => w.replace(/['’]s$/, ''));
+const noes = (text) => tokens(text).filter((w) => SAYS_NO.test(w)).length;
+
+/**
+ * Holds a model's sentence to the user's words, as far as code cheaply can — or throws why it is not kept. Every word
+ * of it that carries meaning comes from the line the quote is on or, failing that, the turn that line is in: by its
+ * stem, a long word also when a typo away, a word with a digit in it exactly. A no is where theirs is: the sentence
+ * says no as often as the quote does ("never force-push" is not "always force-push", and "don't push without asking"
+ * is not "push without asking") — a rewording that folds two into one is dropped too, which costs a memory said
+ * again and never a wrong one kept. And it is a statement: it neither asks, with or without its mark, nor orders work.
+ */
+function boundTo(sentence, { quote, line: own, turn }) {
+  if (SENTENCE_ASKS.test(sentence)) throw new Rejected('the sentence asks; a memory states');
+  if (asksForWork(sentence)) throw new Rejected('the sentence asks for work or an answer; a memory states what lasts');
+  const [said, theirs] = [noes(sentence), noes(quote)];
+  if (said < theirs) throw new Rejected("the user's words say no where the sentence does not");
+  if (said > theirs) throw new Rejected("the sentence says no where the user's words do not");
+  const typed = tokens(`${own} ${turn}`);
+  const exact = new Set(typed);
+  const stems = new Set(typed.map(stem));
+  const long = typed.filter((w) => w.length >= TYPO_MIN && !/\d/.test(w));
+  for (const word of tokens(sentence)) {
+    if (exact.has(word)) continue;
+    const from = !/\d/.test(word) && (STOPWORDS.has(word) || SAYS_NO.test(word) || CONNECTING.has(stem(word)) || stems.has(stem(word)) || (word.length >= TYPO_MIN && long.some((w) => distance(w, word) <= TYPO_AWAY)));
+    if (!from) throw new Rejected(`the sentence says "${word}", which the user did not type in that turn`);
+  }
 }
 
 /**
@@ -195,6 +240,17 @@ const statementOf = (text) => text.replace(/[‘’]/g, "'").replace(/[“”]/g
 /** Whether two quotes are the same words: one holds the other. */
 const sameWords = (a, b) => Boolean(a) && Boolean(b) && (normalize(a).includes(normalize(b)) || normalize(b).includes(normalize(a)));
 /**
+ * Whether two quotes of one turn are one stretch of it: where they stand in the turn, they run into each other — "from
+ * now on always squash" and "always squash merge on github", of "from now on always squash merge on github". One that
+ * is not found there as typed (the chat saved the message whole, with a word of its own) is held by its words.
+ */
+function sameStretch(text, a, b) {
+  if (!a || !b) return false;
+  const [whole, x, y] = [text, a, b].map(normalize);
+  const [i, j] = [whole.indexOf(x), whole.indexOf(y)];
+  return i === -1 || j === -1 ? sameWords(a, b) : i < j + y.length && j < i + x.length;
+}
+/**
  * The user's words a memory drawn from a turn rests on: its quote — or, saved from that turn by the chat, which keeps
  * no quote, its body: their whole message, as typed.
  */
@@ -202,11 +258,12 @@ const wordsOf = (m) => m.source_quote ?? m.body;
 
 /**
  * A memory the user let go — forgot or rejected — after the turn in hand was said, that this statement would bring
- * back: one drawn from the same words of this very turn, one on the same topic, or the same sentence. In every scope:
+ * back: one drawn from the same stretch of this very turn (`sameStretch`), or the same sentence. Never one that only shares its topic:
+ * "we moved to pnpm, forget the npm rule" lets the npm rule go and states the pnpm one, on one topic. In every scope:
  * let go under one, it does not come back under another. Reading a conversation again must not return what they threw
  * out; said again later, it is theirs again. Only the user's letting go counts, never a migration's or the tidy's.
  */
-function letGo(db, { sentence, topic, turn, quote }) {
+function letGo(db, { sentence, turn, quote }) {
   // A turn handed in without its time cannot be placed before or after anything.
   if (typeof turn.ts !== 'string') return null;
   return (
@@ -218,7 +275,7 @@ function letGo(db, { sentence, topic, turn, quote }) {
       )
       .all()
       .filter((m) => m.let_go_at !== null && m.let_go_at >= turn.ts)
-      .find((m) => (m.source_turn === turn.id && sameWords(wordsOf(m), quote)) || (m.topic !== null && m.topic === topic) || statementOf(m.body) === statementOf(sentence)) ?? null
+      .find((m) => (m.source_turn === turn.id && sameStretch(turn.text, wordsOf(m), quote)) || statementOf(m.body) === statementOf(sentence)) ?? null
   );
 }
 
@@ -235,34 +292,35 @@ const HANDLERS = {
    */
   add(db, op, ctx) {
     if (!memory.KINDS.includes(op.kind)) throw new Rejected(`kind "${op.kind}" is not one a pass files — one of: ${memory.KINDS.join(', ')}`);
-    const { turn, quote } = evidence(db, op, ctx.turns);
+    const { turn, quote, line: own } = evidence(db, op, ctx.turns);
     const sentence = sentenceOf(op.sentence);
+    boundTo(sentence, { quote, line: own, turn: turn.text });
     const topic = topicOf(op.topic);
     if (topic === null) throw new Rejected('no topic given: a memory names the one matter it is about, in a few words');
     // No scope given: what was said in the middle of work on a project belongs to that project.
     const focus = op.scope === undefined ? currentProject(db, turn.session_id) : null;
     const { scope, project } = resolveScope(db, focus ? `project:${focus}` : op.scope);
 
-    const gone = letGo(db, { sentence, topic, turn, quote });
+    const gone = letGo(db, { sentence, turn, quote });
     if (gone) throw new Rejected(`the user let this go (m${gone.id})`);
     const inScope = db.prepare(`SELECT * FROM memories WHERE scope = ? AND type != 'procedure' AND scan_key IS NULL AND state IN ('active', 'unconfirmed', 'superseded', 'archived') ORDER BY id`).all(scope);
     // The same words of the same turn, proposed again — by a retry, or after the chat saved them directly.
-    const again = inScope.find((m) => m.source_turn === turn.id && (sameWords(wordsOf(m), quote) || statementOf(m.body) === statementOf(sentence)));
+    const again = inScope.find((m) => m.source_turn === turn.id && (sameStretch(turn.text, wordsOf(m), quote) || statementOf(m.body) === statementOf(sentence)));
     if (again) throw new Rejected(`already saved from this turn as m${again.id}`);
     const known = inScope.find((m) => m.state === 'active' && statementOf(m.body) === statementOf(sentence));
     if (known) throw new Rejected(`already known as m${known.id}`);
-    // Asked about once, and about what was said last: a statement the pass already holds for the user on this topic
-    // gives way to the newer one, which waits in its place — two questions on one matter would be answered in either order.
-    const waiting = inScope.filter((m) => m.state === 'unconfirmed' && m.topic === topic && m.derived_by !== null && ['own', 'full'].includes(m.held_for));
-    for (const m of waiting) memory.forget(db, m.id, { now: ctx.now, actor: ctx.source, runId: ctx.runId, op: 'restated', reason: 'the user said it anew before answering' });
-
-    const onTopic = inScope.filter((m) => m.state === 'active' && m.topic === topic);
+    // One memory to a topic, in a scope and of a kind: the one in force that this statement is about, if any.
+    const held = inScope.find((m) => m.state === 'active' && m.type === op.kind && m.topic === topic) ?? null;
     // Read late, an old turn's statement meets the memory of a later one on its topic: it never rewrites what was said after it.
-    const later = onTopic.find((m) => saidLater(m, turn));
-    if (later) throw new Rejected(`said before m${later.id}, which holds what the user said after it`);
-    const own = onTopic.find(memory.theirs);
-    // A rewrite too wide to take (`tooWide`) leaves what is there standing: the statement is filed beside it.
-    const rewritten = own || ctx.refused ? [] : onTopic;
+    if (held && saidLater(held, turn)) throw new Rejected(`said before m${held.id}, which holds what the user said after it`);
+    const theirs = held && memory.theirs(held) ? held : null;
+    // A rewrite too wide to take (`tooWide`) leaves what is there standing: the statement is filed beside it, without the topic.
+    const rewritten = held && !theirs && !ctx.refused ? held : null;
+    // Asked about once, and about what was said last: a statement the pass already holds for the user on this topic
+    // gives way to this one, which waits in its place. Only here, where this one is in fact filed: dropped above, it
+    // would have taken a question that waited with it.
+    const waiting = inScope.filter((m) => m.state === 'unconfirmed' && m.type === op.kind && m.topic === topic && m.derived_by !== null && ['own', 'full'].includes(m.held_for));
+    for (const m of waiting) memory.forget(db, m.id, { now: ctx.now, actor: ctx.source, runId: ctx.runId, op: 'restated', reason: 'the user said it anew before answering' });
 
     const saved = memory.add(db, {
       type: op.kind,
@@ -272,8 +330,8 @@ const HANDLERS = {
       // Search terms only, checked where they are stored: a bad one is dropped there, never the memory.
       keys: Array.isArray(op.keys) ? op.keys : [],
       provenance: 'stated',
-      heldFor: own ? 'own' : undefined,
-      supersedes: own?.id ?? rewritten[0]?.id,
+      heldFor: theirs ? 'own' : undefined,
+      supersedes: theirs?.id ?? rewritten?.id,
       writtenBy: ctx.source,
       derivedBy: ctx.derivedBy ?? ctx.source,
       runId: ctx.runId,
@@ -283,15 +341,12 @@ const HANDLERS = {
       saidAt: typeof turn.ts === 'string' ? turn.ts : undefined,
       now: ctx.now,
     });
-    const id = saved.memory.id;
-    // Two derived memories on one topic are one matter said twice: the statement takes the place of both.
-    for (const m of rewritten.slice(1)) memory.supersede(db, m.id, id, ctx.now, { actor: ctx.source, runId: ctx.runId });
-    if (own) return `held for the user ${line(saved.memory)} — m${own.id} is their own on this topic, and a pass does not rewrite what they wrote: they are asked with both`;
+    if (theirs) return `held for the user ${line(saved.memory)} — m${theirs.id} is their own on this topic, and a pass does not rewrite what they wrote: they are asked with both`;
     if (saved.full) return `held for the user ${line(saved.memory)} — ${project ?? 'global memory'} already holds ${memory.capOf(op.kind)}, each one theirs`;
     const said = [
-      rewritten.length > 0 ? `it rewrites ${rewritten.map((m) => `m${m.id}`).join(' and ')}` : '',
+      rewritten ? `it rewrites m${rewritten.id}` : '',
       saved.archived ? `m${saved.archived} was archived to make room (${memory.capOf(op.kind)} to a scope)` : '',
-      ctx.refused && onTopic.length > 0 ? `m${onTopic[0].id} is left as it is: ${ctx.refused}` : '',
+      ctx.refused && held ? `m${held.id} is left as it is: ${ctx.refused}` : '',
     ].filter(Boolean);
     return `saved ${line(saved.memory)}${said.length > 0 ? ` — ${said.join('; ')}` : ''}`;
   },

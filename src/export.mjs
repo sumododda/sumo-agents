@@ -191,8 +191,8 @@ export function restoreLines(copy, live, now = new Date()) {
 }
 
 /**
- * Every copy this machine keeps of the database — the weekly backups, and what was set aside beside it before a
- * migration or by a restore — put through `erase(db, has)`, which says how much it took out: a copy it changed is
+ * Every copy this machine keeps of the database — the weekly backups, what was set aside beside it before a
+ * migration or by a restore, and the copies an adoption made — put through `erase(db, has)`, which says how much it took out: a copy it changed is
  * rewritten whole, indexes and pages, so nothing of what went is left in it. All of it or none: a copy that cannot be
  * cleaned whole is left as it was, and named. `{ cleaned, failed }`.
  */
@@ -200,7 +200,8 @@ function cleanBackups(erase) {
   const { backups, db: live } = paths();
   const within = (dir, keep) => (existsSync(dir) ? readdirSync(dir).filter(keep).map((f) => join(dir, f)) : []);
   const aside = (f) => f.startsWith(`${basename(live)}.`) && (/\.pre-v\d+\.bak$/.test(f) || /\.(?:damaged|replaced)-[^/]*$/.test(f)) && !/-(?:wal|shm)$/.test(f);
-  const files = [...within(backups, (f) => /^memory-.*\.db$/.test(f)), ...within(dirname(live), aside)];
+  // And the copies `sumo memory adopt` makes beside its plans.
+  const files = [...within(backups, (f) => /^memory-.*\.db$/.test(f)), ...within(dirname(live), aside), ...within(paths().adopt, (f) => /^memory-before-.*\.db$/.test(f))];
   const failed = [];
   let cleaned = 0;
   for (const file of files) {
