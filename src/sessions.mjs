@@ -454,7 +454,7 @@ const inK = (tokens) => `${Math.round(tokens / 1000)}k`;
 export function contextNudge(band, focus) {
   if (band !== 'act') return 'context: large — every request reads all of it again. Hand heavy reading and searching to sub-agents, and keep decisions and open job ids in a note. This is for you alone: the screen shows the user the size, so do not mention it and do not suggest a fresh session.';
   const hint = `hint: focus on ${focus}; keep decisions and open job ids in a note; drop tool output and file contents.`;
-  return `context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that /handoff carries the work into a fresh session (/new starts bare). Say it this once: never in a later reply. ${hint}`;
+  return `context: very large — note where you are (the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that /handoff carries the work into a fresh session (/new starts bare). Say it this once: never in a later reply. ${hint}`;
 }
 
 /**

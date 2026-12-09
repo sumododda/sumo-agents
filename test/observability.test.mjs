@@ -200,6 +200,7 @@ test('past 150k the chat ends one reply with one line about /handoff, and is tol
   const said = contextNudge('act', 'the parser');
   assert.match(said, /end this reply with one line telling the user that \/handoff carries the work into a fresh session \(\/new starts bare\)\. Say it this once: never in a later reply\./);
   assert.match(said, /hint: focus on the parser;/);
+  assert.match(said, /note where you are \(the end of the turn records "Left off"\)/, "no command its shell cannot run: `sumo job note` writes sumo's memory, and the chat has no job");
   assert.doesNotMatch(contextNudge('watch', 'the parser'), /handoff/);
 });
 
