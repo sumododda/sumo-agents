@@ -22,10 +22,10 @@ import { openInBrowser, servePage } from './page.mjs';
 import { getProject, projectAt, scratchDir } from './projects.mjs';
 import { redact } from './redact.mjs';
 import { chooseChatRoute, EFFORTS } from './route.mjs';
+import { ADOPT_NOTE, adoptDue } from './dream.mjs';
 import { refreshScorecard, scorecardAtStart, scorecardNews, scorecardReport, unaskedLine, WRITING_MS } from './scorecard.mjs';
 import { verifyCommands } from './scan.mjs';
 import { spawnDetached } from './scribe.mjs';
-import { passLines, runMemoryPass } from './keeper.mjs';
 import { currentProject, describeSaved, findSaved, loadState, lockFile, noteSessionOutside, saveState, savedSessions, sessionLine, shortId, withoutThinking } from './sessions.mjs';
 import { ASK_TOOL, backgrounded, BASH_TOOL, cap, capKept, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, JOB_TOOL, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
@@ -126,8 +126,6 @@ function commandList(db, { effortNow = () => null, inUse = () => ({}), saved = (
 
 /** A job is run with `delegate`, never from the shell: there it would be an agent in a shell of its own, holding no credential. */
 const JOB_RUN = /(?:^|[\n;&|(`]|\$\()\s*(?:\w+=\S*\s+|nohup\s+|exec\s+)*sumo\s+job\s+(run|new)\b/;
-/** The memory pass the model asks for: run here too, since the shell it would start in holds no credential. */
-const PASS_RUN = /^\s*sumo\s+memory\s+run(\s+--tidy)?\s*$/;
 
 /**
  * Operator text for the model, placed so the cached prefix is untouched: a
@@ -656,11 +654,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     if (tampersMarker(command)) return { content: TAMPER_REFUSED, isError: true };
     const gate = event('pre-tool', { tool_name: 'bash', tool_input: { command } });
     if (gate) return { content: JSON.parse(gate).deny, isError: true };
-    const pass = PASS_RUN.exec(command);
-    if (pass) {
-      activity(pass[1] ? 'tidying memory…' : 'running the memory pass…');
-      return { content: passLines(await runMemoryPass(db, { tidy: Boolean(pass[1]) }), { asked: Boolean(pass[1]) }).join('\n') };
-    }
     const job = JOB_RUN.exec(command);
     if (job) return { content: `jobs are not ${job[1] === 'new' ? 'made' : 'run'} from the shell: use the delegate tool${job[1] === 'run' ? ' (only `job` for one already made)' : ''}`, isError: true };
     return null;
@@ -1822,6 +1815,11 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
    * how it ended, with what it cost — looked for every `lookMs` until then, and no longer than a writing may take; or why
    * none is being written.
    */
+  /** As the chat opens on a home that waits to be adopted: said once, as a note, with the command. */
+  function adoptUnasked() {
+    if (adoptDue(db)) watch({ type: 'note', text: ADOPT_NOTE });
+  }
+
   function scorecardUnasked({ lookMs = CARD_LOOK_MS } = {}) {
     const say = (text) => watch({ type: 'note', text });
     const news = scorecardNews(db);
@@ -1937,6 +1935,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     shellRun,
     scorecard,
     scorecardUnasked,
+    adoptUnasked,
     expand,
     memoryPage,
     mcp,
@@ -2007,7 +2006,10 @@ async function screen(db, { model, effort, resume }) {
   events.on('newListener', function listening(name) {
     if (name !== 'note') return;
     events.off('newListener', listening);
-    setImmediate(() => session.scorecardUnasked());
+    setImmediate(() => {
+      session.scorecardUnasked();
+      session.adoptUnasked();
+    });
   });
   try {
     await runUi({ session, events, resume, notify: configured(db, 'chat.notify') !== 'off', motion: configured(db, 'chat.screen') === 'full', plain: configured(db, 'chat.screen') === 'plain' }).waitUntilExit();

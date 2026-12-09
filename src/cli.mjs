@@ -14,6 +14,7 @@ import { NeedsCredential, Refusal, UsageError } from './memory.mjs';
 import { prime } from './prime.mjs';
 import * as projects from './projects.mjs';
 import { detail, foundLine, historyLine, line, saidDetail, saidLine, scopeLabel } from './render.mjs';
+import { adoptDue } from './dream.mjs';
 import { passLines as memoryPassLines, runMemoryPass } from './keeper.mjs';
 import { buildBundle, outcomeLines } from './scribe.mjs';
 import { searchAll } from './search.mjs';
@@ -690,6 +691,11 @@ function runAddAs(db, type, text, flags) {
   }
   const stays = saved.waitsToReplace ? [`m${saved.waitsToReplace} stays as it is: a memory that waits replaces nothing until the user says yes (sumo confirm m${saved.memory.id})`] : [];
   // Its scope is full of what only the user may let go: it waits, and the line says how to choose.
+  // On a home that waits to be adopted the scope may hold more than its cap, and what makes room is the adoption.
+  if (saved.full && adoptDue(db)) {
+    const holds = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE scope = ? AND type = ? AND state = 'active' AND scan_key IS NULL`).get(saved.memory.scope, type).n;
+    return savedLines(saved).concat(`held: ${scopeLabel(saved.memory.scope)} holds ${holds} ${type}s, over the ${memory.capOf(type).split(' ')[0]} a scope holds, each one the user's own — this home waits to be adopted: sumo memory adopt sorts them and makes room (or they let one go: sumo forget <id>), then sumo confirm m${saved.memory.id}`);
+  }
   if (saved.full) return savedLines(saved).concat(`held: ${scopeLabel(saved.memory.scope)} already holds ${memory.capOf(type)}, each one the user's own, and nothing of theirs is put away by code — they let one go (sumo forget <id>, or the memory page: sumo memory), then sumo confirm m${saved.memory.id}`);
   return savedLines(saved).concat(held ? [HELD(saved.memory.id), ...(fromClaudeCode() ? [] : [AS_TYPED])] : [], stays);
 }
@@ -1308,7 +1314,9 @@ async function runMemoryCommand(db, { args, flags }) {
   if (args[0] === 'run') {
     // A job writes no memory, and a pass files it; a tidy lets memories go and raises questions, which is the user's to start.
     if (fromJob()) throw new Refusal(jobWrites());
-    if (flags.tidy === true && fromTool()) throw new Refusal(`tidying memory is the user's to start: they run sumo memory run --tidy themselves. sumo memory run files what was said`);
+    // Each batch it reads is a paid call on memory.model, and a tidy puts memories away: not what a model starts
+    // unasked. A session starts its own (--auto) as the user's, with no mark of a model's shell on it.
+    if (fromTool()) throw new Refusal(`the memory pass is a paid call, and the user's to start: it runs by itself when a conversation is over, and they run sumo memory run${flags.tidy === true ? ' --tidy' : ''} themselves`);
     const pass = await runMemoryPass(db, { tidy: flags.tidy === true, auto: flags.auto === true });
     // Turned away by another pass holding the lock, it read nothing: a script must not take that for done.
     return pass.filed.locked ? Object.assign(memoryPassLines(pass), { exitCode: 1 }) : memoryPassLines(pass, { asked: flags.tidy === true });
@@ -1316,7 +1324,16 @@ async function runMemoryCommand(db, { args, flags }) {
   if (args[0] === 'adopt') {
     // It spends on the model, and applied it rewrites memory whole: the user's to start, and theirs to say yes to.
     if (fromTool()) throw new Refusal("adopting memory is the user's to do: they run sumo memory adopt themselves, read the plan it writes, and apply it");
-    const { applyPlan, makePlan, planLines, planQuestion, readPlan } = await import('./adopt.mjs');
+    const { adoptEmpty, applyPlan, emptyHome, makePlan, planLines, planQuestion, readPlan } = await import('./adopt.mjs');
+    // Nothing in force to sort: no model, no plan. On a home that waits, the yes is the adoption all the same.
+    const empty = flags.apply === undefined ? emptyHome(db) : null;
+    if (empty && !empty.waits) return [empty.says];
+    if (empty) {
+      const asked = flags.yes === true || (process.stdin.isTTY && process.stdout.isTTY);
+      if (!asked) return [...empty.says, 'nothing has been changed. to take it: sumo memory adopt --yes'];
+      if (!(await confirmed(flags, 'adopting prunes the journal', `${empty.says.join('\n')}\nType yes to adopt: `, ['yes']))) return Object.assign(['nothing was changed'], { exitCode: 1 });
+      return adoptEmpty(db);
+    }
     if (flags.apply === undefined) {
       // Said before the first call is made, not with the plan after it.
       return planLines(await makePlan(db, { say: (text) => process.stdout.write(`${text}\n`) }));

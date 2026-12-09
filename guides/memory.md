@@ -28,6 +28,6 @@ there are held, retirements refused — settled by the user at a terminal or in 
 **Upkeep**
 - `sumo memory status` — if the block warns memory is failing: tell the user, run it.
 - `sumo memory check` — tests the indexes and the backup.
-- `sumo memory adopt` — the user's: sorts an older Sumo's memory into a plan they apply.
-- `sumo memory run --tidy` when asked to tidy. While `memory.model` is `off`,
-  save what the user states to last yourself with `sumo add`.
+- `sumo memory adopt` (sorts an older Sumo's memory) and `sumo memory run [--tidy]` are the
+  user's to run, never yours. While `memory.model` is `off`, save what the user states to last
+  yourself with `sumo add`.

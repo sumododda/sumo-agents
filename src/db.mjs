@@ -571,9 +571,17 @@ const MIGRATIONS = [
       END;
     `);
     db.exec(ONE_TOPIC);
-    // A home that holds anything from before waits for `sumo memory adopt`: until the user has seen and taken its plan,
-    // nothing is put away for its age and no turn is pruned — months of history do not go on an upgrade alone.
-    const old = db.prepare(`SELECT (SELECT COUNT(*) FROM memories WHERE scan_key IS NULL AND type != 'procedure') + (SELECT COUNT(*) FROM user_turns) AS n`).get().n;
+    // A home with something an adoption would act on waits for `sumo memory adopt`: rules and facts in force to sort,
+    // or a journal reaching past the thirty days it is kept (sessions.mjs). Until the user has seen and taken its plan,
+    // nothing is put away for its age and no turn is pruned — months of history do not go on an upgrade alone. A home
+    // with neither waits for nothing: marked all the same, it could never have been adopted, and never tidied.
+    const kept = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const old = db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM memories WHERE scan_key IS NULL AND type != 'procedure' AND state = 'active')
+              + (SELECT COUNT(*) FROM user_turns WHERE ts < ?1) + (SELECT COUNT(*) FROM replies WHERE ts < ?1) AS n`,
+      )
+      .get(kept).n;
     if (old > 0) db.prepare(`INSERT INTO meta (key, value) VALUES ('memory.adopt', 'due') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
   },
 ];

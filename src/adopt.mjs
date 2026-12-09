@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { sentenceOf, topicOf } from './apply.mjs';
 import { NONE_ASKABLE } from './catalog.mjs';
 import { tx } from './db.mjs';
-import { noteAdopted } from './dream.mjs';
+import { adoptDue, adoptKnown, noteAdopted } from './dream.mjs';
 import { exportMarkdown } from './export.mjs';
 import { memoryModel } from './ledger.mjs';
 import * as memory from './memory.mjs';
@@ -430,6 +430,41 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
 }
 
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * A home with no rule or fact in force, or null when there is something to sort: `{ waits, says }`. Where it waits to
+ * be adopted (a journal from before, and nothing else) `says` is what adopting it would do — there is no model to ask
+ * and no plan to write, and the adoption is the journal's first prune and the mark cleared, on the same yes. Refused
+ * as "nothing to adopt", such a home waited for ever: never pruned, never tidied.
+ */
+export function emptyHome(db, now = new Date().toISOString()) {
+  if (candidates(db).length > 0) return null;
+  if (!adoptDue(db)) return { waits: false, says: `nothing to adopt: memory holds no rule or fact in force${adoptKnown(db) ? ', and this home is adopted already' : ' yet'}` };
+  const old = pruneJournal(db, { now, dry: true });
+  return {
+    waits: true,
+    says: [
+      'nothing to sort: memory holds no rule or fact in force, so no model is asked and no plan is written',
+      `adopting this home prunes its journal to ${JOURNAL_DAYS} days — ${count(old.turns, 'turn')} and ${count(old.replies, 'reply', 'replies')} older than that would go${old.unread > 0 ? ` (${old.unread} of the turns no pass had read)` : ''} — and from then on the weekly tidy keeps it so`,
+    ],
+  };
+}
+
+/** The adoption of such a home: a copy first, then the journal pruned and the mark cleared, in one transaction. */
+export function adoptEmpty(db, now = new Date().toISOString()) {
+  const { dir, stamp } = adoptDir(now);
+  const copy = copyAside(db, dir, stamp);
+  const pruned = tx(db, () => {
+    const gone = pruneJournal(db, { now });
+    noteAdopted(db, now);
+    return gone;
+  });
+  return [
+    `a copy of the database as it was: ${copy} — to undo this: sumo backup restore ${copy}`,
+    'adopted: nothing to sort',
+    `journal: ${count(pruned.turns, 'turn')} and ${count(pruned.replies, 'reply', 'replies')} older than ${JOURNAL_DAYS} days pruned; from here the weekly tidy keeps it so`,
+  ];
+}
 
 /** The dry run as a person reads it, in two minutes: the counts, every drop and merge with its reason, and where the rest is. */
 export function planLines(plan) {

@@ -65,7 +65,15 @@ What each release changed for you. The commit of each version has the full detai
   kind and topic — unless you move a suggestion under "Yours, changed" yourself, and then the question says each
   change in full. Until you adopt, the tidy asks the model nothing about old memories. With `memory.model` off the
   plan keeps every memory and only the journal is pruned: nothing is put away unjudged, so a scope over its cap
-  stays so until a model has sorted it.
+  stays so until a model has sorted it. A home with a journal and no rule or fact in force is adopted by
+  `sumo memory adopt` itself — it says what the prune would take, and on a typed yes (or `--yes`) prunes and
+  clears the mark — and the upgrade marks a home as waiting only when there is something to sort or a journal past
+  thirty days. While a home waits, the chat says so once as it opens, the block says so, the block and a job's
+  brief load thirty rules a scope (pinned, then the latest) and count the rest, and a rule held for a full scope
+  names `sumo memory adopt`.
+- **The memory pass is the user's to start.** It is a paid call on `memory.model` now, so `sumo memory run` is
+  refused from the model's shell, as `--tidy`, `adopt` and `scorecard write` are; the pass a session starts by
+  itself when a conversation is over is unchanged.
 - **A project's card, and a job's brief, carry its rules and no longer its facts.** The card that arrives when a
   project comes up says every rule of that project, whole — it used to cut them to fit and point at a search —
   then what was read off its files, where it was left and its workflows. Its facts and the traps jobs learned are
@@ -80,7 +88,8 @@ What each release changed for you. The commit of each version has the full detai
   `sumo help hooks` are gone, with the spool that kept what a hook could not write, the "last heard from Claude
   Code" row and failure in `sumo memory status`, `check` and `sumo doctor`, the warning in the memory block, and the
   line a memory command printed inside a Claude Code that was not heard. The journal takes your turns from sumo's
-  chat alone. What Claude Code's hooks wrote before stays in the journal and in search, as it is.
+  chat alone. What Claude Code's hooks wrote before is still in the journal (`sumo search --turns`) until the journal's
+  thirty days prune it — at your adoption, or the weekly tidy after it — and is no longer read by the memory pass.
   **If you added the hook lines to Claude Code's settings, take them out**: the four `sumo hook …` commands under
   `"hooks"` in `~/.claude/settings.json`, or in a project's `.claude/settings.json`. Left in, they break nothing:
   `sumo hook` now exits 0, prints nothing on stdout, reads and keeps nothing, and says on stderr that it was

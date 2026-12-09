@@ -1230,7 +1230,7 @@ test('what the user runs themselves is theirs to see in full, and reaches the mo
   });
 });
 
-test('the commands of the menu work from inside a project: the guide comes with the command, and the memory pass the model asks for runs here, where the credential is', async () => {
+test('the commands of the menu work from inside a project: the guide comes with the command, and a memory pass the model asks for is refused: it is a paid call, started by the user alone', async () => {
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log'), PATH: '/usr/bin:/bin' }, async () => {
     const db = openDb();
     try {
@@ -1243,8 +1243,7 @@ test('the commands of the menu work from inside a project: the guide comes with 
       assert.equal(session.expand('/toString').error, 'no command /toString — one of: /fix /feature /review /model /memory /mcp /resume /copy /undo /diff /stop /context /scorecard /export /thinking /config /help /handoff /new /exit');
 
       await session.say('tidy my memory');
-      // The tidy has work of its own now: this test's clock is months back, so its one turn is past the journal's thirty days.
-      assert.match(seen[1].messages.at(-1).content[0].content, /^(?:tidy: )?(?:nothing to do — |read \d+ sessions|went over memory)/m, 'the pass ran in this process, and tidied when asked');
+      assert.match(seen[1].messages.at(-1).content[0].content, /the memory pass is a paid call, and the user's to start: it runs by itself when a conversation is over, and they run sumo memory run --tidy themselves/);
     } finally {
       db.close();
     }
