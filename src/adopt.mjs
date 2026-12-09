@@ -31,24 +31,45 @@ import { clip, estimateTokens, localDay, overlap, spaced } from './text.mjs';
  */
 
 /**
- * What a memory costs in the answer, in tokens: its entry — a sentence, a topic, a reason — and the thinking before
- * it. Measured on the owner's 127 memories with the cheapest model (Dec 9 2026): 11,612 tokens for the 54 that were
- * answered, 215 each. Forty to a call did not fit an answer's limit, and 73 of the 127 got no proposal.
+ * What a memory costs in the answer, in tokens — its entry, and the thinking before it, which is billed as answer and
+ * counts toward the limit. Measured on the owner's 127 memories with the cheapest model (Dec 9 2026), the answers
+ * read off the wire: an entry is some 60 tokens, and the thinking was the rest — 6,539 of one answer's 8,167 for 19
+ * memories, 430 a memory, and 44,345 for the run. Twice a run on that database left memories without a proposal:
+ * forty to a call, then nineteen, did not fit. So the thinking is turned down (`EFFORT`), an entry carries only what
+ * its action needs (`SCHEMA`), and a call is sized by the worst that was measured, not the mean. At the lowest effort
+ * a first answer is rarely thought about — 25 to 55 tokens a memory — and one asked again with what was wrong is:
+ * 5,670 tokens for 11 memories at the worst, 520 a memory.
  */
-const ANSWER_TOKENS_EACH = 220;
+const ANSWER_TOKENS_EACH = 520;
+/** What a memory costs in the answer over a whole run, the answers asked again included: what "likely about" is reckoned from. */
+const ANSWER_TOKENS_LIKELY = 200;
 /** How much of an answer's limit a call plans to fill: the rest is room for a model that writes more than was measured. */
-const ANSWER_FILL = 0.6;
+const ANSWER_FILL = 0.7;
 /** The most memories one call reads: what fills that share of an answer. */
 const BATCH = Math.floor((MAX_API_ANSWER_TOKENS * ANSWER_FILL) / ANSWER_TOKENS_EACH);
+/**
+ * The limit a call of n memories is sent with: room to think, and more than a memory was ever measured to cost. Its
+ * own, not the most any answer gets — a call of one memory that could spend 8,192 tokens would make the bound said
+ * before the first call five times what it is.
+ */
+const answerLimit = (n) => Math.min(MAX_API_ANSWER_TOKENS, 1536 + 640 * n);
+/**
+ * The length a sentence is asked for at, under the 200 that may be stored (apply.mjs): a model does not count
+ * characters, and asked for "under 200" it wrote 210 to 260 — six answers of one live run were refused for it.
+ */
+const SENTENCE_ASKED = 160;
+/** Sorting needs little thought, and every model takes an effort (catalog.mjs lists none that does not). */
+const EFFORT = 'low';
 /** Two memories this near in words may say one thing: where a scope is read in several calls they are kept in one. */
 const NEAR = 0.9;
-/** How often a batch is asked again with what was wrong with its answer, before it is refused. */
+/** How often a call is asked again with what was wrong with its answer, before its memories are asked for in halves. */
 const TRIES = 2;
 /**
- * The calls a run may make beyond those it planned — to ask again an answer that was wrong, or in halves one that was
- * cut off: as many again, and four at least. It is what makes the price said before the first call a bound.
+ * Every call a batch of n memories can come to: itself, and — should each answer be cut off or wrong — its halves,
+ * and theirs, down to the one memory. The sizes of those calls; each may be asked TRIES times. This is what makes
+ * the halving always able to finish, and the price said before the first call a bound all the same.
  */
-const extraCalls = (planned) => Math.max(4, planned);
+const halvings = (n) => (n <= 1 ? [n] : [n, ...halvings(Math.ceil(n / 2)), ...halvings(Math.floor(n / 2))]);
 /** How much of what was wrong with an answer is sent back with the request to mend it: the bound's input counts it. */
 const PROBLEMS_MAX = 1500;
 /** Characters to a token, reckoned low, so that a prompt's tokens are never under-counted in the price said beforehand. */
@@ -79,12 +100,13 @@ const SCHEMA = {
         properties: {
           id: { type: 'integer' },
           action: { type: 'string', enum: ['rule', 'fact', 'merge', 'drop'] },
-          sentence: { type: 'string', description: 'for rule and fact: the memory as one clean sentence; else ""' },
-          topic: { type: 'string', description: 'for rule and fact: the one matter it is about, two or three lowercase words joined by hyphens; else ""' },
-          into: { type: ['integer', 'null'], description: 'for merge: the id of the memory in this list, of the same kind, that says it; else null' },
-          reason: { type: 'string', description: 'for drop and merge: why, in a few words; else ""' },
+          topic: { type: 'string', description: 'rule and fact only: the one matter it is about, two or three lowercase words joined by hyphens' },
+          sentence: { type: 'string', description: `rule and fact only, and only when the memory is not already one clean sentence: it, reworded, under ${SENTENCE_ASKED} characters` },
+          into: { type: 'integer', description: 'merge only: the id of the memory in this list, of the same kind, that says it' },
+          reason: { type: 'string', description: 'drop only: why, under 60 characters' },
         },
-        required: ['id', 'action', 'sentence', 'topic', 'into', 'reason'],
+        // Nothing an entry does not need is written, or paid for: a kept memory that reads well as it is is an id, an action and a topic.
+        required: ['id', 'action'],
         additionalProperties: false,
       },
     },
@@ -93,7 +115,16 @@ const SCHEMA = {
   additionalProperties: false,
 };
 
-const shownTo = (m) => `[m${m.id}] (${memory.theirs(m) ? 'theirs' : 'derived'} · ${m.type} · said ${m.valid_from.slice(0, 10)} · ${m.hits === 0 ? 'never used' : `used ${m.hits}×`}) ${m.body.replace(/\s+/g, ' ').trim()}`;
+/** Why a memory's words are no sentence to keep as they stand — too long, over a line, a question — or null: code's to tell, not a model's to count. */
+function noSentence(m) {
+  try {
+    sentenceOf(m.body);
+    return null;
+  } catch (cause) {
+    return cause.message;
+  }
+}
+const shownTo = (m) => `[m${m.id}] (${memory.theirs(m) ? 'theirs' : 'derived'} · ${m.type} · said ${m.valid_from.slice(0, 10)} · ${m.hits === 0 ? 'never used' : `used ${m.hits}×`}${noSentence(m) ? ' · needs a sentence' : ''}) ${m.body.replace(/\s+/g, ' ').trim()}`;
 const promptFor = (batch, problems) =>
   [
     `Memories of ${batch[0].scope === 'global' ? 'the user, holding everywhere' : `the project "${scopeLabel(batch[0].scope)}"`} — propose one entry for each:`,
@@ -123,12 +154,18 @@ function readProposals(batch, answer) {
   for (const [id, raw] of entries) {
     if (raw.action === 'rule' || raw.action === 'fact') {
       const topic = topicOf(raw.topic);
-      let sentence = null;
-      try {
-        sentence = sentenceOf(raw.sentence);
-      } catch (cause) {
-        problems.push(`m${id}: ${cause.message}`);
-      }
+      // No sentence given: the memory keeps its words, letter for letter — and so it does when the one given cannot be
+      // stored. Only a memory whose own words are no sentence to keep (it was shown as needing one) must be given one.
+      const needs = noSentence(byId.get(id));
+      let sentence = byId.get(id).body;
+      if (typeof raw.sentence === 'string' && raw.sentence.trim() !== '') {
+        try {
+          sentence = sentenceOf(raw.sentence);
+        } catch (cause) {
+          // Told how long it was: "over 200" alone was answered with another sentence over 200, three times in a live run.
+          if (needs) problems.push(`m${id}: ${cause.message}${raw.sentence.trim().length > SENTENCE_ASKED ? ` (it was ${spaced(raw.sentence.trim()).length}: say it in twenty-five words)` : ''}`);
+        }
+      } else if (needs) problems.push(`m${id} is kept without a sentence, and as it stands ${needs}: give its sentence`);
       const held = `${raw.action} ${topic}`;
       if (topic === null) problems.push(`m${id}: "${clip(String(raw.topic ?? ''), 40)}" is no topic — two or three lowercase words joined by hyphens`);
       else if (topics.has(held)) problems.push(`m${id} and m${topics.get(held)} share the topic ${topic}: merge one into the other, or name what tells them apart`);
@@ -196,18 +233,24 @@ function batchesOf(rows) {
 /**
  * What asking the model may cost, reckoned before anything is spent: `{ calls, most, likely, atMost }` in dollars,
  * the two prices null for a model with none. `likely` is the calls planned at what an answer was measured to cost.
- * `atMost` is the bound the user is told: every call the run may make (`most`: those planned and the extra allowed),
- * each sending the largest prompt with the most that is ever sent back to mend an answer, its tokens counted high,
- * and each answered to the limit.
+ * `atMost` is the bound the user is told: every call the run can come to (`most`: each batch, its halves and theirs
+ * down to one memory, each asked TRIES times), each sending the system prompt, as many of the batch's longest line
+ * as it has memories and the most that is ever sent back to mend an answer, its tokens counted high, and each
+ * answered to its limit.
  */
 function estimate(model, batches, system) {
   const price = priceOf(model);
-  const most = batches.length + extraCalls(batches.length);
+  const trees = batches.map(({ batch }) => ({ batch, sizes: halvings(batch.length) }));
+  const most = TRIES * trees.reduce((n, t) => n + t.sizes.length, 0);
   if (!price) return { calls: batches.length, most, likely: null, atMost: null };
   const high = (text) => Math.ceil(text.length / CHARS_PER_TOKEN_LOW);
-  const largest = Math.max(...batches.map(({ batch }) => high(system) + high(promptFor(batch, [])))) + high('x'.repeat(PROBLEMS_MAX + 100));
-  const likely = batches.reduce((n, { batch }) => n + (estimateTokens(system) + estimateTokens(promptFor(batch, []))) * price.input + batch.length * ANSWER_TOKENS_EACH * price.output, 0) / 1_000_000;
-  return { calls: batches.length, most, likely, atMost: (most * (largest * price.input + MAX_API_ANSWER_TOKENS * price.output)) / 1_000_000 };
+  const around = high(system) + high('x'.repeat(PROBLEMS_MAX + 300));
+  const atMost = trees.reduce((usd, { batch, sizes }) => {
+    const line = Math.max(...batch.map((m) => high(shownTo(m)) + 1));
+    return usd + sizes.reduce((sum, n) => sum + TRIES * ((around + n * line) * price.input + answerLimit(n) * price.output), 0);
+  }, 0);
+  const likely = batches.reduce((n, { batch }) => n + (estimateTokens(system) + estimateTokens(promptFor(batch, []))) * price.input + batch.length * ANSWER_TOKENS_LIKELY * price.output, 0);
+  return { calls: batches.length, most, likely: likely / 1_000_000, atMost: atMost / 1_000_000 };
 }
 /** A price as it is said: never rounded below what it is. */
 const dollars = (usd) => `$${(Math.ceil(usd * 100 - 1e-9) / 100).toFixed(2)}`;
@@ -339,20 +382,19 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
   const entries = [];
   const suggestions = [];
   const refused = [];
+  const failed = new Map();
   const unjudged = new Set();
   let usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   const cost = estimate(model, batches, system);
   // What the user is told before a call is made is their consent to it: the most the run can spend, not a guess at it.
   if (asks) {
-    const price = cost.atMost === null ? '' : ` — likely about ${dollars(cost.likely)}, at most ${dollars(cost.atMost)} (up to ${cost.most} calls, should answers have to be asked again)`;
+    const price = cost.atMost === null ? '' : ` — likely about ${dollars(cost.likely)}, at most ${dollars(cost.atMost)} (up to ${cost.most} calls, were every answer to be asked again, in halves, down to one memory)`;
     say(`asking ${model} to read ${all.length} memories in ${cost.calls} call${cost.calls === 1 ? '' : 's'}${price}; nothing is changed by this`);
   } else say(`${model === 'off' ? 'the memory pass is off (memory.model)' : NONE_ASKABLE}: no model is asked, and the plan keeps every memory as it is — only the journal's ${JOURNAL_DAYS} days apply; a scope over its cap stays so, since nothing is put away unjudged`);
 
-  let calls = 0;
   /** One call: `{ read }` when the answer held, else `{ error, cutOff }`. Paid for and in the ledger whatever came back. */
   const ask = async (batch, problems) => {
-    calls++;
-    const result = await callModel(db, { system, prompt: promptFor(batch, problems), schema: SCHEMA, model, kind: 'adopt' });
+    const result = await callModel(db, { system, prompt: promptFor(batch, problems), schema: SCHEMA, model, kind: 'adopt', effort: EFFORT, maxTokens: answerLimit(batch.length) });
     usage = { inputTokens: usage.inputTokens + result.usage.inputTokens, outputTokens: usage.outputTokens + result.usage.outputTokens, costUsd: usage.costUsd + result.usage.costUsd };
     const read = result.ok ? readProposals(batch, result.data) : null;
     const wrong = read && read.problems.length > 0;
@@ -360,32 +402,33 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
     return result.ok ? { read } : { error: result.error, cutOff: result.cutOff === true };
   };
   /**
-   * A batch sorted, as far as the calls allowed go: `[{ batch, entries }]`, or `{ batch, why }` for what got no
-   * proposal. An answer with something wrong in it is asked again once, with what was wrong. One cut off at the limit
-   * is asked again in halves, down to the one memory: fewer memories are a shorter answer.
+   * A batch sorted: `[{ batch, entries }]`, or `{ batch, why }` for what got no proposal. An answer with something
+   * wrong in it is asked again once, with what was wrong. One still wrong, or cut off at its limit, is asked again in
+   * halves, and those in theirs, down to the one memory — fewer memories are a shorter answer, and one bad entry no
+   * longer costs its neighbours their proposals. The halving is never given up: `estimate` counted all of it. Only a
+   * memory that fails alone gets none, and a batch the model could not be asked about at all (no network, no key).
    */
   const sort = async (batch) => {
-    const used = () => calls >= cost.most;
-    let last = { error: 'the calls this run may make were used up' };
-    for (let tries = 0; tries < TRIES && !used(); tries++) {
+    let last = null;
+    for (let tries = 0; tries < TRIES; tries++) {
       last = await ask(batch, tries === 0 ? [] : last.read.problems);
       if (last.error || last.read.problems.length === 0) break;
     }
     if (last.read && last.read.problems.length === 0) return [{ batch, entries: last.read.entries }];
-    if (last.cutOff && batch.length > 1 && !used()) {
+    const answered = last.cutOff || Boolean(last.read);
+    if (answered && batch.length > 1) {
       const half = Math.ceil(batch.length / 2);
       return [...(await sort(batch.slice(0, half))), ...(await sort(batch.slice(half)))];
     }
     const why = last.read ? `the answer was refused: ${last.read.problems.slice(0, 3).join('; ')}${last.read.problems.length > 3 ? `; and ${last.read.problems.length - 3} more` : ''}` : last.error;
-    return [{ batch, why: last.cutOff && batch.length > 1 ? `${why}, and the calls this run may make were used up` : why }];
+    return [{ batch, why: answered ? `alone, ${why}` : why }];
   };
 
   for (const { batch } of batches) {
     for (const part of asks ? await sort(batch) : [{ batch, why: null }]) {
       if (part.entries === undefined) {
-        // On one line, whatever the model's failure printed: a note in the plan that ran on would be read as its lines.
-        const ids = part.batch.map((m) => m.id).sort((a, b) => a - b);
-        if (part.why !== null) refused.push(`${part.batch.length} memor${part.batch.length === 1 ? 'y' : 'ies'} of ${scopeLabel(part.batch[0].scope)} (m${ids[0]}${ids.length > 1 ? `…m${ids.at(-1)}` : ''}), kept as ${ids.length === 1 ? 'it is' : 'they are'} — ${clip(spaced(part.why), 300)}`);
+        // Said once for a scope and a reason, however many calls it was: fifty memories that each failed alone are one line.
+        if (part.why !== null) failed.set(`${part.batch[0].scope}\n${part.why}`, [...(failed.get(`${part.batch[0].scope}\n${part.why}`) ?? []), ...part.batch]);
         for (const m of part.batch) unjudged.add(m.id);
         entries.push(...part.batch.map(asItIs));
         continue;
@@ -404,6 +447,11 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
         if (e.action === 'drop') suggestions.push({ id: m.id, line: `drop m${m.id} | ${e.reason}` });
       }
     }
+  }
+  for (const [key, batch] of failed) {
+    // On one line, whatever the model's failure printed: a note in the plan that ran on would be read as its lines.
+    const ids = batch.map((m) => m.id).sort((a, b) => a - b);
+    refused.push(`${ids.length} memor${ids.length === 1 ? 'y' : 'ies'} of ${scopeLabel(batch[0].scope)} (m${ids[0]}${ids.length > 1 ? `…m${ids.at(-1)}` : ''}), kept as ${ids.length === 1 ? 'it is' : 'they are'} — ${clip(spaced(key.slice(key.indexOf('\n') + 1)), 300)}`);
   }
   // A scope read in several calls: said in the plan, since a merge is only ever proposed within one.
   const parted = asks ? [...new Map(batches.filter((b) => b.of > 1).map(({ batch, of }) => [batch[0].scope, of]))].map(([scope, of]) => `${scopeLabel(scope)} was read in ${of} calls, those nearest in words together: two that say one thing in different words may have been read apart — merge them here by hand`) : [];

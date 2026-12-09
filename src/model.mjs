@@ -12,8 +12,10 @@ const MAX_RETRIES = 1;
 // limit too: 8k holds both, ends well inside the call's three minutes, and is far below the 21,333 the SDK sends without
 // streaming. An answer longer than this is the model rambling, not remembering.
 export const MAX_API_ANSWER_TOKENS = 8192;
-/** What a call says when its answer stopped at that limit — `cutOff` on the result tells a caller that can ask for less. */
-const CUT_OFF = `the answer was cut off at ${MAX_API_ANSWER_TOKENS} tokens`;
+/** What a call says when its answer stopped at its limit — `cutOff` on the result tells a caller that can ask for less. */
+const cutOffAt = (limit) => `the answer was cut off at ${limit} tokens`;
+/** The limit a call is sent with: what its caller asked for, never past the most any answer gets. */
+const limitOf = (maxTokens) => Math.min(MAX_API_ANSWER_TOKENS, Math.max(1, Math.floor(maxTokens ?? MAX_API_ANSWER_TOKENS)));
 
 /** What writing to the cache costs relative to input: the five-minute cache every request here writes. */
 export const CACHE_WRITE = 1.25;
@@ -49,14 +51,18 @@ function outputFormat(schema) {
   return { type: 'json_schema', schema: { ...schema } };
 }
 
-/** The request one cheap-model call sends: a frozen system prompt, the bundle as the one user turn, the answer shape enforced by the API. */
-export function requestFor({ system, prompt, schema, model }) {
+/**
+ * The request one cheap-model call sends: a frozen system prompt, the bundle as the one user turn, the answer shape
+ * enforced by the API. `effort` is for a caller whose question needs little thought: every model thinks before it
+ * answers unless told how hard to, and the thinking is billed as answer and counts toward `max_tokens`.
+ */
+export function requestFor({ system, prompt, schema, model, effort = null, maxTokens = null }) {
   return {
     model: modelId(model),
-    max_tokens: MAX_API_ANSWER_TOKENS,
+    max_tokens: limitOf(maxTokens),
     system,
     messages: [{ role: 'user', content: prompt }],
-    output_config: { format: outputFormat(schema) },
+    output_config: { format: outputFormat(schema), ...(effort ? { effort } : {}) },
   };
 }
 
@@ -74,7 +80,7 @@ export function usageOf(model, usage) {
 }
 
 /** The stand-in's JSON envelope (the shape Claude Code printed, kept so recorded answers still replay), turned into a result. */
-function envelopeToResult(run, command) {
+function envelopeToResult(run, command, limit) {
   if (run.error) return failure(`could not run ${command}: ${run.error.message}`);
   let envelope;
   try {
@@ -86,7 +92,7 @@ function envelopeToResult(run, command) {
   const usage = { ...usageOf(null, envelope.usage), costUsd: envelope.total_cost_usd ?? 0 };
   if (envelope.is_error) return { ...failure(`model call failed: ${String(envelope.result ?? envelope.subtype).slice(0, 300)}`), usage };
   // Stopped at the limit, as the API says it: paid for, and no answer.
-  if (envelope.stop_reason === 'max_tokens') return { ...failure(CUT_OFF), usage, cutOff: true };
+  if (envelope.stop_reason === 'max_tokens') return { ...failure(cutOffAt(limit)), usage, cutOff: true };
 
   let data = envelope.structured_output;
   if (data === undefined || data === null) {
@@ -104,8 +110,9 @@ function envelopeToResult(run, command) {
  *
  * It goes straight to the Messages API with an API key or Claude Code OAuth token: a
  * system prompt, one user turn, and a JSON schema the API itself enforces on
- * the answer. No tools, no thinking, nothing loaded from disk — so it costs the
- * prompt and the answer, and nothing else.
+ * the answer. No tools, nothing loaded from disk — so it costs the prompt and
+ * the answer, the thinking before it included: `effort` turns that down, and
+ * `maxTokens` asks for less than the most an answer gets.
  *
  * Every call is paid for, and its caller writes its row of the ledger under
  * its own kind (`logRun`): the router's `route`, the circling look's `circles`,
@@ -120,17 +127,17 @@ function envelopeToResult(run, command) {
  * request, with the `kind` of who is asking, and prints a recorded envelope;
  * the tests use it to replay answers without spending anything.
  */
-export async function callModel(_db, { system, prompt, schema, model, kind, timeoutMs = TIMEOUT_MS, retries = MAX_RETRIES, signal = null }) {
+export async function callModel(_db, { system, prompt, schema, model, kind, effort = null, maxTokens = null, timeoutMs = TIMEOUT_MS, retries = MAX_RETRIES, signal = null }) {
   if (signal?.aborted) return failure('cancelled before it was sent');
   const standIn = process.env.SUMO_AGENTS_MODEL_CMD;
   if (standIn) {
     const run = spawnSync(standIn, [], {
-      input: JSON.stringify({ system, prompt, schema, model, kind, max_tokens: MAX_API_ANSWER_TOKENS }),
+      input: JSON.stringify({ system, prompt, schema, model, kind, max_tokens: limitOf(maxTokens), ...(effort ? { effort } : {}) }),
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
     });
-    return envelopeToResult(run, standIn);
+    return envelopeToResult(run, standIn, limitOf(maxTokens));
   }
 
   try {
@@ -138,7 +145,7 @@ export async function callModel(_db, { system, prompt, schema, model, kind, time
     if (!credential) return failure('no Anthropic credential — export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the shell that runs sumo');
     await loadSdk();
     const client = anthropicClient({ timeout: timeoutMs, maxRetries: retries }, credential);
-    const request = authenticatedRequest(requestFor({ system, prompt, schema, model }), credential);
+    const request = authenticatedRequest(requestFor({ system, prompt, schema, model, effort, maxTokens }), credential);
     // Not the SDK's parse(): it throws on an answer that is not JSON before the stop reason or the usage can be read,
     // so a cut-off or refused answer would be misnamed and what it spent never logged. The answer is parsed below instead.
     // A Claude Code login goes through the beta API, which carries its betas; structured output itself needs none.
@@ -146,7 +153,7 @@ export async function callModel(_db, { system, prompt, schema, model, kind, time
     const response = credential?.type === 'oauth' ? await client.beta.messages.create(request, options) : await client.messages.create(request, options);
     const usage = usageOf(model, response.usage);
     if (response.stop_reason === 'refusal') return { ...failure(`the model declined to answer (${response.stop_details?.category ?? 'no category'})`), usage };
-    if (response.stop_reason === 'max_tokens') return { ...failure(CUT_OFF), usage, cutOff: true };
+    if (response.stop_reason === 'max_tokens') return { ...failure(cutOffAt(limitOf(maxTokens))), usage, cutOff: true };
     let data = null;
     try {
       data = JSON.parse(response.content.find((b) => b.type === 'text')?.text ?? '');
