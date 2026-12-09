@@ -501,7 +501,7 @@ test('a session that has grown big says so once per band, the second with what a
   grownTo(file, 155_000);
   assert.equal(
     say(s, 'one more thing', session).out,
-    'context: very large — note where you are (sumo job note; the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that ' +
+    'context: very large — note where you are (the end of the turn records "Left off"), do what was asked, and end this reply with one line telling the user that ' +
       '/handoff carries the work into a fresh session (/new starts bare). Say it this once: never in a later reply. ' +
       'hint: focus on migrate to pnpm; keep decisions and open job ids in a note; drop tool output and file contents.',
   );

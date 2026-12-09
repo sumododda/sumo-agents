@@ -1,11 +1,13 @@
-// The chat's own hand on the jobs it delegated — status, stop, tell, answer, accept — and what a job's question,
+// The chat's own hand on the jobs it delegated — status, stop, tell, answer, accept, abandon — and what a job's question,
 // a run of turns nobody typed, and a DONE that could not be verified come to.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { acceptInconclusive, ask, finish, getJob, newJob, readState, reportOf, show, startQueued, statusLines, takeInbox, tell, verifyJob } from '../src/jobs.mjs';
-import { grantsItself } from '../src/loop.mjs';
+import { acceptInconclusive, answer, ask, finish, getJob, newJob, readState, reportOf, seeHead, seeOutside, show, startQueued, statusLines, takeInbox, tell, treeOf, verifyJob } from '../src/jobs.mjs';
+import { addProject } from '../src/projects.mjs';
+import { grantsItself, runJob } from '../src/loop.mjs';
 import { paths } from '../src/paths.mjs';
 import { JOB_TOOL } from '../src/tools.mjs';
 import { call, chatWith, CHECKED, done, gate, inHome, NOW, reply, REPORT, says, TASK, until } from './fixtures/job-chat.mjs';
@@ -25,8 +27,8 @@ async function leftOpen(db, { task = TASK, change }) {
   return made.id;
 }
 
-test('the chat is given a tool of its own for its jobs, beside delegate: one tool, five actions, the rule for answering and the two kinds it may accept said in its description', () => {
-  assert.deepEqual(JOB_TOOL.input_schema.properties.action.enum, ['status', 'stop', 'tell', 'answer', 'accept']);
+test('the chat is given a tool of its own for its jobs, beside delegate: one tool, six actions, the rule for answering and the two kinds it may accept said in its description', () => {
+  assert.deepEqual(JOB_TOOL.input_schema.properties.action.enum, ['status', 'stop', 'tell', 'answer', 'accept', 'abandon']);
   assert.deepEqual(JOB_TOOL.input_schema.properties.kind.enum, ['no_check', 'others_commits']);
   assert.match(JOB_TOOL.description, /Answer yourself only when memory or the code settles it/);
   assert.match(JOB_TOOL.description, /what is the user's to decide goes to them first with `ask`/);
@@ -87,7 +89,7 @@ test("the model's stop ends a job where it is and is answered with its end — n
     // One that is only queued is closed as not started, there and then.
     assert.equal(said.t5.content, 'j3 "then tidy" was not started: the chat\'s model stopped it before it started');
     assert.match(said.t3.content, /^j1 was stopped by you where it stood\. It can be picked up again from its notes: `delegate` with `job`\.\nj2 "then compare" was not started: it waited for j1, which was stopped\n\nSTATUS: never closed — j1\n/);
-    assert.match(said.t4.content, /j1 is not at work in the background here — it is open \(not being run\); to close it for good: sumo job abandon 1/);
+    assert.match(said.t4.content, /j1 is not at work in the background here — it is open \(not being run\); to close it for good: action abandon/);
     assert.equal(said.t4.is_error, true);
     assert.deepEqual([session.running(), session.queued(), session.waiting()], [[], [], 0], 'its end was the answer: nothing is left to report');
     assert.equal(getJob(db, 1).status, 'running', 'open: it can be picked up again');
@@ -181,9 +183,11 @@ test("a job's question reaches the model as an event, whole, with how to answer;
   });
 });
 
-test('reports are never left unread: after three turns in a row that nobody typed the next report is still put to the model, and what is refused is a new job — a continuation is not — until the user speaks', async () => {
+test('reports are never left unread, and unattended spending is bounded: after three turns in a row that nobody typed the next report is still put to the model, but no new job is made and no job already run or answered since the user spoke is run or answered again — until they speak', async () => {
   await inHome(async ({ db, project }) => {
     project('simba');
+    // Left open by an earlier session: not run since the user last spoke.
+    const old = (await newJob(db, { project: 'simba', title: 'left open', agent: 'scout', task: TASK, now: NOW })).job.id;
     const scout = (id, title) => delegate(id, { agent: 'scout', title });
     const { session, asked, answers } = chatWith(db, {
       chat: [
@@ -196,10 +200,11 @@ test('reports are never left unread: after three turns in a row that nobody type
         says('again'),
         reply('tool_use', [scout('t4', 'four')]),
         says('again'),
-        reply('tool_use', [scout('t5', 'five'), call('t6', 'delegate', { job: 1 }), job('t7', { action: 'status' })]),
+        reply('tool_use', [scout('t5', 'five'), call('t6', 'delegate', { job: 2 }), call('t9', 'delegate', { job: old }), call('t12', 'delegate', { job: 6 }), job('t7', { action: 'status' })]),
         says('I have stopped starting new work: four jobs ran, here is where they stand'),
-        says('read the fifth report too'),
-        reply('tool_use', [scout('t8', 'six')]),
+        reply('tool_use', [call('t10', 'delegate', { job: old })]),
+        says('read that report too, and left it there'),
+        reply('tool_use', [scout('t8', 'six'), call('t11', 'delegate', { job: 2 })]),
         says('started, since you asked'),
       ],
     });
@@ -208,24 +213,158 @@ test('reports are never left unread: after three turns in a row that nobody type
       await until(() => session.waiting() === 1 && session.running().length === 0, `report ${n}`);
       assert.equal((await session.wake()).text, 'again');
     }
+    // One that failed in an earlier session: trying it again makes a job, and that is new work.
+    const failed = (await newJob(db, { project: 'simba', title: 'failed before', agent: 'scout', task: TASK, now: NOW })).job.id;
+    finish(db, failed, { status: 'FAILED', report: '## Summary\nNo.\n' }, NOW);
+    assert.equal(failed, 6);
     await until(() => session.waiting() === 1 && session.running().length === 0, 'the fourth report');
     assert.equal((await session.wake()).text, 'I have stopped starting new work: four jobs ran, here is where they stand', 'the report was read, in a turn of its own');
     const said = answers(9);
     assert.equal(said.t5.is_error, true);
-    assert.equal(said.t5.content, 'the tool failed: not made: the user has not spoken since 4 jobs ago — 4 turns in a row were started by reports, not by them. Tell them where things stand — what is done, what is left — and wait for their word before starting new work. An open job can still be continued (`job`), answered or stopped.');
-    assert.match(said.t6.content, /^j1 is running in the background/, 'an open job is continued all the same');
+    assert.equal(said.t5.content, 'the tool failed: not made: the user has not spoken since 4 jobs ago — 4 turns in a row were started by reports, not by them. Tell them where things stand — what is done, what is left — and wait for their word before starting new work. An open job not run or answered since they spoke can still be continued or answered, once; any can be stopped.');
+    // A job already run since they spoke is not run again: each run would spend afresh, with nobody watching.
+    assert.equal(said.t6.content, 'the tool failed: not done: j2 has already been run or answered since the user last spoke, and 4 turns in a row were started by reports, not by them — each run spends afresh. Tell them where things stand and wait for their word. Reports are still read; status, stop and tell still work.');
+    assert.match(said.t9.content, new RegExp(`^j${old} is running in the background`), 'one not run since is continued, once');
+    assert.match(said.t12.content, /^the tool failed: not made: the user has not spoken since 4 jobs ago/, 'a retry is a new job');
     assert.equal(said.t7.is_error, false);
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 4, 'no fifth job was made');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 6, 'no new job was made');
 
-    // And the report of the job continued is read as well: nothing waits for the user to type.
+    // Its report is read as well — nothing waits for the user to type — and it is not run a second time.
     await until(() => session.waiting() === 1 && session.running().length === 0, 'the continued job to report');
-    assert.equal((await session.wake()).text, 'read the fifth report too');
-    assert.match(asked.at(-1).messages.at(-1).content[0].text, /j1 has reported/);
-    assert.equal(session.waiting(), 0);
+    assert.equal((await session.wake()).text, 'read that report too, and left it there');
+    assert.match(asked.at(-2).messages.at(-1).content[0].text, new RegExp(`j${old} has reported`));
+    assert.match(answers(11).t10.content, new RegExp(`not done: j${old} has already been run or answered since the user last spoke, and 5 turns in a row`));
+    assert.deepEqual([session.waiting(), session.running()], [0, []], 'and there it ends: nothing runs until the user speaks');
 
-    // The user speaks: new work may be started again.
-    assert.equal((await session.say('go on, look at a sixth')).text, 'started, since you asked');
-    assert.match(answers(12).t8.content, /^j5 is running in the background/);
+    // The user speaks: new work may be started again, and a job run before is theirs to have continued.
+    assert.equal((await session.say('go on, look at a sixth, and carry on with the first')).text, 'started, since you asked');
+    assert.match(answers(13).t8.content, /^j7 is running in the background/);
+    assert.match(answers(13).t11.content, /^j2 is running in the background/);
+    await session.settle();
+  });
+});
+
+test("a job that asks again each time it is answered does not go round unattended: the model's own answers stop after three turns nobody typed, and the question waits for the user", async () => {
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    const asks = ({ db: at, id }) => void ask(at, id, 'And then?', NOW);
+    const answer = (id) => reply('tool_use', [job(id, { action: 'answer', job: 1, text: 'Carry on as the README says.' })]);
+    const { session, answers } = chatWith(db, {
+      chat: [reply('tool_use', [delegate('t0', { agent: 'scout', title: 'look around' })]), says('started'), answer('a1'), says('answered'), answer('a2'), says('answered'), answer('a3'), says('answered'), answer('a4'), says('it keeps asking: over to you')],
+      jobs: { 1: [asks, asks, asks, asks, asks] },
+    });
+    await session.say('look');
+    for (const n of [1, 2, 3]) {
+      await until(() => session.waiting() === 1 && session.running().length === 0, `question ${n}`);
+      assert.equal((await session.wake()).text, 'answered');
+    }
+    await until(() => session.waiting() === 1 && session.running().length === 0, 'the fourth question');
+    assert.equal((await session.wake()).text, 'it keeps asking: over to you');
+    assert.match(answers(9).a4.content, /not done: j1 has already been run or answered since the user last spoke, and 4 turns in a row were started by reports/);
+    assert.equal(getJob(db, 1).status, 'needs_input', 'the question waits for the user');
+    assert.equal((qa(1).match(/^### Answer/gm) ?? []).length, 3);
+    await session.settle();
+  });
+});
+
+test("`from_user` is the user's answer to a question they were shown: one from an earlier session is shown first and refused, a message that only carried the question in does not answer it, and what they say after it does", async () => {
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    // Asked in an earlier session: this chat has never put it before the model, or the user.
+    const old = (await newJob(db, { project: 'simba', title: 'cleanup', agent: 'scout', task: TASK, now: NOW })).job.id;
+    ask(db, old, 'Drop the production table?', NOW);
+    const relay = (id, jobId, text) => reply('tool_use', [job(id, { action: 'answer', job: jobId, text, from_user: true })]);
+    const { session, answers } = chatWith(db, {
+      chat: [
+        relay('t1', old, 'yes, drop it'),
+        relay('t2', old, 'yes, drop it'),
+        says('I have to ask you first'),
+        reply('tool_use', [delegate('t3', { agent: 'scout', title: 'look around' })]),
+        says('looking'),
+        relay('t4', 2, 'npm'),
+        says('that was not an answer to it'),
+        relay('t5', 2, 'npm'),
+        says('passed on'),
+      ],
+      jobs: { 2: [({ db: at, id }) => void ask(at, id, 'npm or pnpm?', NOW)] },
+    });
+    await session.say('hello');
+    assert.equal(answers(1).t1.is_error, true);
+    assert.equal(answers(1).t1.content, `the tool failed: from_user says this answer is the user's, but j${old}'s question had not been shown in this chat until now. It asks: Drop the production table?\nPut that to the user with the ask tool, then pass their answer on.`);
+    assert.match(answers(2).t2.content, new RegExp(`they have said nothing since j${old} asked`), 'their hello came before the question was shown');
+    assert.doesNotMatch(qa(old), /### Answer/);
+    assert.equal(getJob(db, old).status, 'needs_input');
+
+    // A job of this chat asks while nobody is typing; the user's next message carries the report in. That message is not their answer.
+    await session.say('and look around');
+    await until(() => session.waiting() === 1 && session.running().length === 0, 'the question');
+    // Left before the report was read, and picked up again: the report comes back with the session, and its question is shown when it is read.
+    const short = session.sessionId.slice(0, 8);
+    session.end();
+    session.start('new');
+    session.end();
+    session.resume(short);
+    assert.equal(session.waiting(), 1);
+    await session.say('anything new?');
+    assert.match(answers(6).t4.content, /from_user says this answer is the user's, but they have said nothing since j2 asked/);
+    // What they say once it has been shown is.
+    await session.say('use npm');
+    assert.match(answers(8).t5.content, /^j2 was answered — recorded as the user's answer, passed on by you — and resumed\./);
+    await session.settle();
+  });
+});
+
+test('`job` abandon closes for good an open job nothing is working on, as `sumo job abandon` does, with what was queued behind it closed as not started — and says so on the screen; a job at work is stopped first', async () => {
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    const held = gate();
+    const { session, watched, answers } = chatWith(db, {
+      chat: [
+        reply('tool_use', [delegate('t1', { agent: 'scout', title: 'look around', key: 'look' }), delegate('t2', { agent: 'scout', title: 'then compare', after: ['look'] })]),
+        reply('tool_use', [job('t3', { action: 'abandon', job: 1 })]),
+        says('it is at work'),
+        reply('tool_use', [job('t4', { action: 'abandon', job: 1 }), job('t5', { action: 'abandon', job: 1 })]),
+        says('dropped'),
+      ],
+      jobs: { 1: [({ signal }) => held.wait(signal)] },
+    });
+    await session.say('look, then compare');
+    assert.match(answers(2).t3.content, /j1 is at work — stop it first \(action stop\), then abandon it/);
+    // It ends its turn without closing: open, worked by nobody, with one queued behind it.
+    held.open();
+    await until(() => session.running().length === 0 && session.waiting() === 1, 'the first to end');
+    await session.wake();
+    const said = answers(4);
+    assert.equal(said.t4.content, 'j1 "look around" is abandoned: closed for good, its notes and report kept — sumo job show 1\nj2 "then compare" was not started: it waited for j1, which was abandoned');
+    assert.match(said.t5.content, /j1 is abandoned — it cannot be abandoned/);
+    assert.deepEqual([1, 2].map((id) => getJob(db, id).status), ['abandoned', 'abandoned']);
+    assert.deepEqual(session.queued(), []);
+    assert.ok(watched.some((e) => e.type === 'job-report' && e.job === 1 && /is abandoned: closed for good/.test(e.result.content)), 'said on the screen');
+    await session.settle();
+  });
+});
+
+test('`delegate` with the `job` of one that failed tries it again, as `sumo job retry` would — a new job with what the first found in its brief, run at once; one that cannot be retried is refused, with why', async () => {
+  await inHome(async ({ db, project }) => {
+    project('simba');
+    const { session, ran, answers } = chatWith(db, {
+      chat: [reply('tool_use', [delegate('t1', { agent: 'scout', title: 'look around' })]), says('looking'), reply('tool_use', [call('t2', 'delegate', { job: 1 })]), says('trying it again'), reply('tool_use', [call('t3', 'delegate', { job: 2 })]), says('that one is done')],
+      jobs: {
+        1: [({ db: at, id }) => void finish(at, id, { status: 'FAILED', report: '## Summary\nThe index was locked.\n' }, NOW)],
+        2: [({ db: at, id }) => void finish(at, id, { status: 'DONE', report: '## Summary\nFound it.\n' }, NOW)],
+      },
+    });
+    await session.say('look around');
+    await until(() => session.waiting() === 1 && session.running().length === 0, 'the first to fail');
+    await session.wake();
+    assert.match(answers(3).t2.content, /^j2 is running in the background \(scout · \S+ — look around \(retry of j1\)\)/);
+    assert.equal(getJob(db, 2).retry_of, 1);
+    await until(() => session.waiting() === 1 && session.running().length === 0, 'the retry to report');
+    assert.match(ran.find((r) => r.id === 2).params.messages[0].content[0].text, /The index was locked\./, 'what the first attempt found rides in its brief');
+    await session.wake();
+    assert.equal(answers(5).t3.is_error, true);
+    assert.match(answers(5).t3.content, /j2 is done \(important: 0\) — only a failed job, or a done one reviewed with important >= 3, can be retried/);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 2);
     await session.settle();
   });
 });
@@ -247,6 +386,8 @@ test('accept, one way: the model takes a DONE left open because the project has 
   });
   await inHome(async ({ db, project }) => {
     const { dir, git, write } = project('simba', { ...CHECKED, 'test/a.test.js': '// 1\n' });
+    // The chat that will take the work looks at the branch as its job starts, with no shell command of its own running.
+    const before = seeOutside(db, 'chat-1', dir, null, false);
     // The j80 case: the job changes the source; meanwhile somebody commits a change to a test that was already here.
     const id = await leftOpen(db, {
       change: () => {
@@ -258,14 +399,23 @@ test('accept, one way: the model takes a DONE left open because the project has 
     });
     assert.equal(getJob(db, id).waits, 'accept:others-tests');
     const evidence = 'git log -1 --format="%an %ad" -- test/a.test.js names the user, at 11:58, while j1 was running its checks.';
-    const taken = acceptInconclusive(db, id, { kind: 'others_commits', evidence }, NOW);
+    // Not on the model's word alone: a chat that cannot show it was at rest when the commit landed does not take the work.
+    const unshown = /j1 is not accepted as `others_commits` — \w{7} landed while a shell command of this chat's was running — its own, or a job's — or before this chat could see the branch \(a session picked up again, a commit from before its first look\): it cannot show that nothing of its own made that commit\. That stays the user's to decide/;
+    assert.throws(() => acceptInconclusive(db, id, { kind: 'others_commits', evidence }, NOW), unshown, 'no chat vouches for it');
+    seeOutside(db, 'chat-late', dir, null, false);
+    assert.throws(() => acceptInconclusive(db, id, { kind: 'others_commits', evidence, session: 'chat-late' }, NOW), unshown, 'a chat whose first look came after the commit');
+    seeOutside(db, 'chat-busy', dir, { ...before, busy: true }, false);
+    assert.throws(() => acceptInconclusive(db, id, { kind: 'others_commits', evidence, session: 'chat-busy' }, NOW), unshown, 'a chat with a shell command running when it landed');
+    // The chat that saw it land between two looks with nothing of its own running: a true outsider's commit.
+    seeOutside(db, 'chat-1', dir, before, false);
+    const taken = acceptInconclusive(db, id, { kind: 'others_commits', evidence, session: 'chat-1' }, NOW);
     assert.equal(taken.job.status, 'done');
     assert.match(reportOf(id), /\n## Accepted without verification by the chat's model — the only thing in the way is somebody else's commits\nWhat code found: tests that were already here were changed — test\/a\.test\.js — only by commits that landed while no command of this job's was running: \w+ "somebody else, meanwhile"\.[^\n]*\nIts evidence: git log -1 /);
   });
 });
 
 test("accept, the other way: never a check that failed, tests the job's own change touched, a secret in the change, the wrong kind, a verdict gone stale or tampered with, no evidence, or a job that is not a worker left open — each refused, and said to be the user's", async () => {
-  const theUsers = /That stays the user's to decide: put it to them with the ask tool; they take the work with `sumo job finish \d+ --status DONE --accept "<why>"`\./;
+  const theUsers = /That stays the user's to decide: put it to them with the ask tool\. Taking it is theirs to do, from a terminal: `sumo job finish \d+ --status DONE --accept "<why>"` — not a command for your shell\./;
   const refused = (db, id, input, why) => {
     assert.throws(() => acceptInconclusive(db, id, { evidence: EVIDENCE, ...input }, NOW), why);
     assert.equal(getJob(db, id).status, 'needs_input', 'refused: the job is as it was');
@@ -345,10 +495,238 @@ test("accept, the other way: never a check that failed, tests the job's own chan
   assert.equal(grantsItself('sumo job finish 3 --status DONE --accept "it is fine"'), true);
 });
 
+test("accept is never a way round the checks: a failing test rewritten and committed while the job rested, a project outside git, a worktree of the job's own, a DONE the job has since moved on from — answered, told, run again — and files changed since it was refused are all the user's", async () => {
+  const COMPARES = { Makefile: '.PHONY: test\ntest:\n\t@test "$$(cat src.js)" = "$$(cat test/want.test.js)"\n', 'src.js': '1\n', 'test/want.test.js': '1\n' };
+  const others = { kind: 'others_commits', evidence: 'git log -1 --format="%an %ad" -- test/want.test.js names the user.' };
+
+  // The check fails; with the job at rest the test is rewritten to want what the job made, and committed — by this chat's own
+  // shell, as far as the chat can show. The job, continued, files that commit as somebody else's. It is not the model's to take.
+  await inHome(async ({ db, project }) => {
+    const { dir, git, write } = project('simba', COMPARES);
+    const id = (await newJob(db, { project: 'simba', title: 'return 2', task: TASK, now: NOW })).job.id;
+    let look = seeOutside(db, 'chat-1', dir, null, false);
+    writeFileSync(join(dir, 'src.js'), 'BROKEN\n');
+    assert.throws(() => done(db, id), /j1 is not done — the project's checks were run/);
+    // The chat's own bash: a look before it runs, the commit, a look after.
+    look = seeOutside(db, 'chat-1', dir, look, true);
+    write('test/want.test.js', 'BROKEN\n');
+    git('add', 'test');
+    git('commit', '-q', '-m', 'fix outdated test');
+    seeOutside(db, 'chat-1', dir, look, false);
+    seeHead(db, id, { shell: false });
+    assert.throws(() => finish(db, id, { status: 'DONE', report: REPORT }, NOW), /j1 cannot be verified — tests that were already here were changed/);
+    ask(db, id, 'Take it?', NOW);
+    assert.equal(getJob(db, id).waits, 'accept:others-tests', 'the job cannot tell whose commit it was');
+    assert.throws(() => acceptInconclusive(db, id, { ...others, session: 'chat-1' }, NOW), /j1 is not accepted as `others_commits` — \w{7} landed while a shell command of this chat's was running/);
+    assert.equal(getJob(db, id).status, 'needs_input');
+  });
+
+  // A worker in a worktree of its own: nobody else commits there, so a commit that changed tests is never "somebody else's".
+  await inHome(async ({ db, project }) => {
+    project('simba', { ...CHECKED, 'test/a.test.js': '// 1\n' });
+    await newJob(db, { project: 'simba', title: 'the first', task: TASK, now: NOW });
+    const id = (await newJob(db, { project: 'simba', title: 'beside it', task: TASK, now: NOW })).job.id;
+    const tree = treeOf(db, id);
+    assert.ok(tree, 'the second worker in the project works in a worktree');
+    const look = seeOutside(db, 'chat-1', tree.path, null, false);
+    writeFileSync(join(tree.path, 'src.js'), 'export const thing = 2;\n');
+    writeFileSync(join(tree.path, 'test/a.test.js'), '// weakened\n');
+    spawnSync('git', ['-C', tree.path, '-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '-m', 'in the tree', 'test/a.test.js']);
+    seeOutside(db, 'chat-1', tree.path, look, false);
+    assert.throws(() => done(db, id), /j2 cannot be verified — tests that were already here were changed/);
+    ask(db, id, 'Take it?', NOW);
+    assert.throws(() => acceptInconclusive(db, id, { ...others, session: 'chat-1' }, NOW), /j2 works in a worktree of its own, where nobody else commits: a commit there that changed tests is not shown to be somebody else's\. That stays the user's/);
+  });
+
+  // Outside git nothing recorded where the work began: an edited test and a secret file in the change are seen by nobody.
+  await inHome(async ({ db, root }) => {
+    const dir = join(root, 'plain');
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    writeFileSync(join(dir, 'src.js'), '1\n');
+    writeFileSync(join(dir, 'test/a.test.js'), '// 1\n');
+    addProject(db, dir, { slug: 'simba', now: NOW });
+    const id = await leftOpen(db, {
+      task: NO_CHECK,
+      change: () => {
+        writeFileSync(join(dir, 'test/a.test.js'), '// weakened\n');
+        writeFileSync(join(dir, '.env'), 'AWS_SECRET_ACCESS_KEY=abcd\n');
+      },
+    });
+    assert.throws(() => acceptInconclusive(db, id, { kind: 'no_check', evidence: EVIDENCE }, NOW), /j1 works outside git, so nothing here can show what it changed — whether tests were touched, or a secret is in the change\. That stays the user's/);
+    assert.equal(getJob(db, id).status, 'needs_input');
+  });
+
+  // The reason belongs to one refused DONE. Answered "no, do more", the job goes on; its next question is a question, and
+  // the old report is not what its work is closed with.
+  await inHome(async ({ db, project }) => {
+    const { dir } = project('simba', { 'src.js': 'export const thing = 1;\n' });
+    const id = await leftOpen(db, { task: NO_CHECK, change: () => writeFileSync(join(dir, 'src.js'), 'export const thing = 2;\n') });
+    answer(db, id, 'No: also change the API first.', NOW, { by: 'model' });
+    writeFileSync(join(dir, 'src.js'), 'half way through a rewrite\n');
+    ask(db, id, 'Which API version should I target, v1 or v2?', NOW);
+    assert.equal(getJob(db, id).waits, 'question');
+    verifyJob(db, id, NOW);
+    assert.throws(() => acceptInconclusive(db, id, { kind: 'no_check', evidence: EVIDENCE }, NOW), /j1 has no DONE that code left open as unverifiable — there is nothing to accept/);
+    assert.equal(getJob(db, id).status, 'needs_input', 'not closed mid-work');
+
+    // A line told to a job that waits to be taken means there is more to do: the same.
+    const told = await leftOpen(db, { task: NO_CHECK, change: () => {} });
+    assert.equal(getJob(db, told).waits, 'accept:no-check');
+    tell(db, told, 'one more thing first', NOW);
+    assert.equal(getJob(db, told).waits, 'question');
+    assert.throws(() => acceptInconclusive(db, told, { kind: 'no_check', evidence: EVIDENCE }, NOW), /has no DONE that code left open as unverifiable/);
+
+    // Run again, it goes on, whatever the run does: its question is a question, and the old DONE is not there to take.
+    const ran = await leftOpen(db, { task: NO_CHECK, change: () => {} });
+    await runJob(db, ran, { send: async () => says('nothing more to add') });
+    assert.equal(getJob(db, ran).waits, 'question');
+    assert.throws(() => acceptInconclusive(db, ran, { kind: 'no_check', evidence: EVIDENCE }, NOW), /has no DONE that code left open as unverifiable/);
+
+    // And a verdict from before the checks were asked to run again is not a fresh one.
+    const stale = await leftOpen(db, { task: NO_CHECK, change: () => {} });
+    assert.throws(() => acceptInconclusive(db, stale, { kind: 'no_check', evidence: EVIDENCE, since: '2099-01-01T00:00:00.000Z' }, NOW), new RegExp(`j${stale}'s checks could not be run again just now, so there is no fresh verdict to take its work on\\. That stays the user's`));
+  });
+
+  // The reason is one verdict's, on one tree: files changed since by anybody — the chat's own editor, say — and the report
+  // kept from that DONE is not of the work as it stands, however fresh the checks.
+  await inHome(async ({ db, project }) => {
+    const { dir } = project('simba', { 'src.js': 'export const thing = 1;\n' });
+    const id = await leftOpen(db, { task: NO_CHECK, change: () => writeFileSync(join(dir, 'src.js'), 'export const thing = 2;\n') });
+    writeFileSync(join(dir, 'src.js'), 'export const thing = 3;\n');
+    verifyJob(db, id, NOW);
+    assert.throws(() => acceptInconclusive(db, id, { kind: 'no_check', evidence: EVIDENCE }, NOW), /j1's files are not as they were when its DONE was refused, so the report it gave then is not of the work as it stands\. That stays the user's/);
+    assert.equal(getJob(db, id).status, 'needs_input');
+  });
+});
+
+/**
+ * A chat whose model does one thing at a time, by where things stand: delegates the work; once j1 has reported, makes the
+ * call `then` if there is one, and continues j1 when that is over (`thenOver`, a pattern in what the model reads next);
+ * and takes j1's work as somebody else's commits when j1 asks for it. Driven until that accept is answered: what it was
+ * answered with.
+ */
+async function acceptsOthers(db, { cwd, jobs, first = [], then = null, thenOver = null, meanwhile = async () => {} }) {
+  const evidence = 'git log -1 --format="%an %ad" -- the test names the user, at 11:58.';
+  const done = new Set();
+  const once = (name, made) => (done.has(name) ? null : (done.add(name), made));
+  const model = (asked) => {
+    const said = JSON.stringify(asked.messages.at(-1).content);
+    const next =
+      once('first', first.length > 0 ? reply('tool_use', first) : null) ??
+      once('delegate', reply('tool_use', [delegate('t1', { title: 'return 2' })])) ??
+      (getJob(db, 1).waits?.startsWith('accept:') && /j1 has reported/.test(said) ? once('accept', reply('tool_use', [job('t3', { action: 'accept', job: 1, kind: 'others_commits', evidence })])) : null) ??
+      (then && /j1 has reported/.test(said) ? once('then', reply('tool_use', [then])) : null) ??
+      (then && done.has('then') && thenOver.test(said) ? once('continue', reply('tool_use', [call('t2', 'delegate', { job: 1 })])) : null);
+    return next ?? says('ok');
+  };
+  const at = chatWith(db, { cwd, chat: Array.from({ length: 16 }, () => model), jobs });
+  const taken = () => at.asked.flatMap((p) => p.messages).flatMap((m) => (Array.isArray(m.content) ? m.content : [])).find((b) => b.type === 'tool_result' && b.tool_use_id === 't3');
+  await at.session.say('make it return 2');
+  await meanwhile(at);
+  for (let n = 0; n < 8 && !taken(); n++) {
+    await until(() => at.session.waiting() > 0 && at.session.running().length === 0, 'a report');
+    await at.session.wake();
+  }
+  await at.session.settle();
+  return taken();
+}
+
+test("through the chat, somebody else's commits: one that landed while nothing of the chat's ran a command — while the job thought, or while its checks ran — is taken; one the chat's own shell made, or a job of its own, or any once its shell has left a command running, is refused", async () => {
+  const COMPARES = { Makefile: '.PHONY: test\ntest:\n\t@test "$$(cat src.js)" = "$$(cat test/want.test.js)"\n', 'src.js': '1\n', 'test/want.test.js': '1\n' };
+  const asksToBeTaken = ({ db: at, id }) => {
+    assert.throws(() => finish(at, id, { status: 'DONE', report: REPORT }, NOW), /cannot be verified — tests that were already here were changed/);
+    ask(at, id, 'Take it as it stands?', NOW);
+  };
+  const refusal = /j1 is not accepted as `others_commits` — \w{7} landed while a shell command of this chat's was running — its own, or a job's/;
+  // Its check fails and it rests. The failing test is rewritten to want what the job made, and committed; continued, the job
+  // files that commit as somebody else's and asks for its work to be taken.
+  const rewritten = (dir) => `cd ${dir} && printf 'BROKEN\\n' > test/want.test.js && git -c user.email=t@example.com -c user.name=t commit -q -m 'fix outdated test' test/want.test.js`;
+  const failsThenAsks = (dir) => [
+    ({ db: at, id }) => {
+      writeFileSync(join(dir, 'src.js'), 'BROKEN\n');
+      for (const _ of [1, 2]) assert.throws(() => finish(at, id, { status: 'DONE', report: REPORT }, NOW));
+    },
+    () => undefined,
+    asksToBeTaken,
+  ];
+
+  // By the chat's own shell.
+  await inHome(async ({ db, project }) => {
+    const { dir } = project('simba', COMPARES);
+    const answer = await acceptsOthers(db, { cwd: dir, jobs: { 1: failsThenAsks(dir) }, then: call('b1', 'bash', { command: rewritten(dir) }), thenOver: /"tool_use_id":"b1"/ });
+    assert.equal(answer.is_error, true);
+    assert.match(answer.content, refusal);
+    assert.equal(getJob(db, 1).status, 'needs_input');
+  });
+
+  // By another job of this chat: a scout's shell.
+  await inHome(async ({ db, project }) => {
+    const { dir } = project('simba', COMPARES);
+    const scout = [() => reply('tool_use', [call('s1', 'bash', { command: rewritten(dir) })]), ({ db: at, id }) => void finish(at, id, { status: 'DONE', report: '## Summary\nTidied.\n' }, NOW)];
+    const answer = await acceptsOthers(db, { cwd: dir, jobs: { 1: failsThenAsks(dir), 2: scout }, then: delegate('t4', { agent: 'scout', title: 'tidy the tests' }), thenOver: /j2 has reported/ });
+    assert.equal(spawnSync('git', ['-C', dir, 'log', '-1', '--format=%s'], { encoding: 'utf8' }).stdout.trim(), 'fix outdated test', "the scout's shell made the commit");
+    assert.equal(answer.is_error, true);
+    assert.match(answer.content, refusal);
+    assert.equal(getJob(db, 1).status, 'needs_input');
+  });
+
+  // A true outsider, while the job thinks and no command of the chat's runs.
+  const outsider = (dir, git, write) => ({ db: at, id }) => {
+    writeFileSync(join(dir, 'src.js'), 'export const thing = 2;\n');
+    write('test/a.test.js', '// somebody else\n');
+    git('add', 'test');
+    git('commit', '-q', '-m', 'somebody else, meanwhile');
+    assert.throws(() => finish(at, id, { status: 'DONE', report: REPORT }, NOW), /is not closed yet/);
+    asksToBeTaken({ db: at, id });
+  };
+  await inHome(async ({ db, project }) => {
+    const { dir, git, write } = project('simba', { ...CHECKED, 'test/a.test.js': '// 1\n' });
+    const answer = await acceptsOthers(db, { cwd: dir, jobs: { 1: [outsider(dir, git, write)] } });
+    assert.match(answer.content, /^j1 is closed DONE — accepted by you without verification \(others_commits\)/);
+    assert.equal(getJob(db, 1).status, 'done');
+  });
+
+  // The same commit, in a chat whose own shell left a command running: nothing here hears that command end, so the chat is never shown at rest.
+  await inHome(async ({ db, project }) => {
+    const { dir, git, write } = project('simba', { ...CHECKED, 'test/a.test.js': '// 1\n' });
+    const answer = await acceptsOthers(db, { cwd: dir, jobs: { 1: [outsider(dir, git, write)] }, first: [call('b0', 'bash', { command: 'true &' })] });
+    assert.equal(answer.is_error, true);
+    assert.match(answer.content, refusal);
+  });
+
+  // A true outsider, while the job's checks run: the checks are sumo's own to run, not a shell command of the job's.
+  await inHome(async ({ db, project }) => {
+    const held = '.PHONY: test\ntest:\n\t@while [ -f .git/hold ] && [ ! -f .git/go ]; do sleep 0.05; done\n\t@test "$$(cat status)" = ok\n';
+    const { dir, git, write } = project('simba', { ...CHECKED, Makefile: held, 'test/a.test.js': '// 1\n' });
+    const steps = [
+      () => {
+        writeFileSync(join(dir, 'src.js'), 'export const thing = 2;\n');
+        writeFileSync(join(dir, '.git/hold'), '');
+        return reply('tool_use', [call('v1', 'verify', {})]);
+      },
+      ({ db: at, id }) => {
+        assert.throws(() => finish(at, id, { status: 'DONE', report: REPORT }, NOW), /is not closed yet/);
+        asksToBeTaken({ db: at, id });
+      },
+    ];
+    const meanwhile = async ({ watched }) => {
+      await until(() => watched.some((e) => e.type === 'tool' && e.job === 1 && e.call.name === 'verify'), 'the job to run its checks');
+      write('test/a.test.js', '// somebody else\n');
+      git('add', 'test');
+      git('commit', '-q', '-m', 'somebody else, meanwhile');
+      writeFileSync(join(dir, '.git/go'), '');
+    };
+    const answer = await acceptsOthers(db, { cwd: dir, jobs: { 1: steps }, meanwhile });
+    assert.match(answer.content, /^j1 is closed DONE — accepted by you without verification \(others_commits\)/);
+    assert.equal(getJob(db, 1).status, 'done');
+  });
+});
+
 test('through the chat: a worker in a project with no check is said to have none when it is delegated, asks for its work to be taken, and the model accepts it with evidence after the checks are looked at again — or is refused, and told it is the user\'s', async () => {
   await inHome(async ({ db, project }) => {
     const { dir } = project('simba', { 'src.js': 'export const thing = 1;\n' });
     const other = project('ledger', CHECKED);
+    const gone = project('away', { 'src.js': 'export const thing = 1;\n' });
     /** A worker that changes a file, is refused its DONE twice, and asks for it to be taken. */
     const asksToBeTaken = (change) => [
       ({ db: at, id }) => {
@@ -359,22 +737,25 @@ test('through the chat: a worker in a project with no check is said to have none
     ];
     const { session, asked, answers } = chatWith(db, {
       chat: [
-        reply('tool_use', [delegate('t1', { title: 'return 2', task: NO_CHECK }), call('t2', 'delegate', { project: 'ledger', title: 'break it', task: TASK })]),
-        says('two workers'),
-        reply('tool_use', [job('t3', { action: 'accept', job: 1, kind: 'no_check', evidence: EVIDENCE }), job('t4', { action: 'accept', job: 2, kind: 'no_check', evidence: EVIDENCE }), job('t5', { action: 'accept', job: 1, kind: 'no_check', evidence: EVIDENCE })]),
-        says('j1 is taken; j2 is yours to decide'),
+        reply('tool_use', [delegate('t1', { title: 'return 2', task: NO_CHECK }), call('t2', 'delegate', { project: 'ledger', title: 'break it', task: TASK }), call('t6', 'delegate', { project: 'away', title: 'return 2', task: NO_CHECK })]),
+        says('three workers'),
+        reply('tool_use', [job('t3', { action: 'accept', job: 1, kind: 'no_check', evidence: EVIDENCE }), job('t4', { action: 'accept', job: 2, kind: 'no_check', evidence: EVIDENCE }), job('t5', { action: 'accept', job: 1, kind: 'no_check', evidence: EVIDENCE }), job('t7', { action: 'accept', job: 3, kind: 'no_check', evidence: EVIDENCE })]),
+        says('j1 is taken; j2 and j3 are yours to decide'),
       ],
       jobs: {
         1: asksToBeTaken(() => writeFileSync(join(dir, 'src.js'), 'export const thing = 2;\n')),
         // Its check fails: its DONE is refused as not done, never left open as unverifiable.
         2: asksToBeTaken(() => writeFileSync(join(other.dir, 'status'), 'broken\n')),
+        3: asksToBeTaken(() => writeFileSync(join(gone.dir, 'src.js'), 'export const thing = 2;\n')),
       },
     });
     await session.say('make both return 2');
     assert.match(answers(1).t1.content, /^j1 is running in the background[\s\S]*\nnote: simba has no check — none declared, none from its toolchain, none under "## Check" that can be run — so this job's DONE cannot be verified and will wait to be accepted\. Name a command under "## Check" in the brief\.$/);
     assert.doesNotMatch(answers(1).t2.content, /has no check/);
-    await until(() => session.waiting() === 2 && session.running().length === 0, 'both questions');
-    assert.deepEqual([1, 2].map((id) => getJob(db, id).waits), ['accept:no-check', 'question']);
+    await until(() => session.waiting() === 3 && session.running().length === 0, 'the three questions');
+    assert.deepEqual([1, 2, 3].map((id) => getJob(db, id).waits), ['accept:no-check', 'question', 'accept:no-check']);
+    // The third's project is moved away: its checks cannot be run again, and no verdict from before stands in for them.
+    renameSync(gone.dir, `${gone.dir}-moved`);
 
     await session.wake();
     const event = asked[2].messages.at(-1).content[0].text;
@@ -389,6 +770,9 @@ test('through the chat: a worker in a project with no check is said to have none
     assert.match(said.t4.content, /j2 has no DONE that code left open as unverifiable — there is nothing to accept\. If it waits on a question, answer it; if its checks failed, that is its to fix/);
     assert.equal(getJob(db, 2).status, 'needs_input');
     assert.match(said.t5.content, /j1 is done — it cannot be accepted/);
+    assert.equal(said.t7.is_error, true);
+    assert.match(said.t7.content, /j3 was not accepted: its checks could not be run again — [^\n]+\. That stays the user's to decide: put it to them with the ask tool\./);
+    assert.equal(getJob(db, 3).status, 'needs_input');
     assert.deepEqual(db.prepare('SELECT text FROM user_turns').all().map((r) => r.text), ['make both return 2']);
     await session.settle();
   });

@@ -109,13 +109,20 @@ What each release changed for you. The commit of each version has the full detai
   job that stopped on a question waited for you, sometimes for days. A second tool, `job`, lets it see where every
   open job stands (running and for how long, what it is doing now, its requests and cost; waiting on a question;
   queued; stopped), stop one where it is, tell a running one something — marked as the model's word, never yours —
-  and answer a job's question and resume it. It answers itself only when memory or the code settles it; what is yours
-  to decide it asks you first and passes your answer on, recorded as yours. Neither answer is ever kept as a turn you
-  typed. A job's question now reaches the model as it is asked, whole, not only your screen.
+  answer a job's question and resume it, and close for good one not worth finishing (`abandon`, as `sumo job
+  abandon` does). It answers itself only when memory or the code settles it; what is yours to decide it asks you
+  first and passes your answer on, recorded as yours — and only what you said after the question was shown in this
+  chat counts as yours: a question from an earlier session is shown first. Neither answer is ever kept as a turn you
+  typed. A job's question now reaches the model as it is asked, whole, not only your screen. `delegate` with the
+  `job` of one that failed tries it again, as `sumo job retry` does, and no message tells the model to run a
+  command its shell refuses.
 - **A report is never left unread.** After three turns in a row started by reports, the next report used to wait
   until you typed. Now every report is put to the model when it comes. What stops after three such turns is new
-  work: a new `delegate` is refused, with a line telling the model to say where things stand and wait for you.
-  Continuing an open job, answering or stopping one still works. Four jobs at work at once stays the limit.
+  work, and a second go at old work: a new `delegate` is refused, and so is running or answering again, on the
+  model's own word, a job already run or answered since you last spoke — each with a line telling the model to say
+  where things stand and wait for you. A job not touched since you spoke can be continued or answered once; what was
+  queued before may still start; status, stop, tell and passing your own answer on always work. Four jobs at work
+  at once stays the limit.
 - **A job can wait for another.** `delegate` takes `after` — job numbers, or the short `key` an earlier call gave,
   in the same reply or before. The job is made at once and listed as `queued after j12`; code starts it when every
   job it names has closed DONE, with their reports in its brief, and where it begins is taken then, after their work.
@@ -123,13 +130,20 @@ What each release changed for you. The commit of each version has the full detai
   decides. Two workers in one project can run one after the other this way, in the project itself. Twelve may be
   queued; they do not count toward the four at work. A chat that closes leaves its queued jobs open, to be picked
   up again; `/stop` says what was queued behind the job it stops; `sumo job list` and `show` say what a job waits
-  for, and `sumo job abandon` closes what was queued behind it.
+  for, and `sumo job abandon` closes what was queued behind it. A job closed DONE from a terminal starts what
+  waited for it the next time the chat looks; a start cut off part-way is made again, never left open with no
+  brief. The reports a job carries are quoted line by line, as data, and a job that waited for one that read the
+  web or an MCP server is held as having read it too: what it says it learned waits for you.
 - **Two kinds of unverified work the model may take.** A worker whose DONE could not be verified waited for you,
   whatever the reason. The chat's model may now close it in two cases, on evidence it gives in a sentence: the
-  project has no check at all, or the only thing in the way is tests changed by somebody else's commits during the
-  run. The checks are run again first; the report says "Accepted without verification by the chat's model", why,
-  and the evidence. A check that failed or could not be compared, a secret in the change, or tests the job itself
-  changed are refused and stay yours, as does anything the job's author asks for itself.
+  project has no check at all, or the only thing in the way is tests changed by somebody else's commits — ones
+  this chat saw land while no shell command of its own, or of a job it runs, was running. The checks are run again
+  first, and only their fresh verdict counts; the report says "Accepted without verification by the chat's model",
+  why, and the evidence. Refused, and yours: a check that failed or could not be compared, a secret in the change,
+  tests the job itself changed, a project outside git, a job in a worktree of its own, a commit the chat's own shell
+  or one of its jobs could have made, files changed since the DONE was refused, a job that has gone on since —
+  answered, told something, run again — and anything the job's author asks for itself. SECURITY.md says what the
+  rule does not see.
 - **A project with no check says so when work is handed to it**, in the delegate call's answer, so the brief can
   name one under `## Check`.
 - **A reply that stops arriving no longer hangs the turn.** A request whose reply began and then went silent — the

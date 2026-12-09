@@ -73,7 +73,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   asks you first. Work that needs another job's result is queued behind it: code starts it when that job
   closes DONE, with its report in the brief, and closes it unstarted when that job fails or is stopped.
   `/stop j12` stops a job and says what was queued behind it. After three turns in a row that reports
-  started, no new job is made until you speak.
+  started, no new job is made, and none already run or answered since you spoke is run or answered again,
+  until you speak.
 - `/new` starts a fresh session, and a new task deserves one. `/handoff` has the model write a hand-off of
   the piece in hand first, and the fresh session starts from it. `/resume` picks an old one up. `/help` lists
   the rest, and `?` on an empty box shows the keys you reach for most.

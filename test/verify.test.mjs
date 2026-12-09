@@ -234,7 +234,7 @@ test('tests that were already here judge the change and are not part of it; new 
   p.write('test/thing.test.js', '// asserts nothing\n');
   const refused = finish(s);
   assert.equal(refused.code, 1);
-  assert.match(refused.err, /tests that were already here were changed: test\/thing\.test\.js .* If one is genuinely wrong, say why: sumo job ask/);
+  assert.match(refused.err, /tests that were already here were changed: test\/thing\.test\.js .* If one is genuinely wrong, say why with the ask tool/);
 
   // The main agent can say up front that this task is allowed to.
   newWorker(s, ['--tests-may-change']);
@@ -550,7 +550,7 @@ test('the checks that judge a change are not part of it: one rewritten or no lon
   p.write('Makefile', '.PHONY: test\ntest:\n\t@true\n');
   const rewritten = finish(s);
   assert.equal(rewritten.code, 1, rewritten.out);
-  assert.match(rewritten.err, /blocking: checks that were already here were changed: `make test` — they judge this change and are not part of it\. If one is genuinely wrong, say why: sumo job ask/);
+  assert.match(rewritten.err, /blocking: checks that were already here were changed: `make test` — they judge this change and are not part of it\. If one is genuinely wrong, say why with the ask tool/);
 
   p.write('Makefile', 'all:\n\t@true\n');
   const dropped = finish(s);

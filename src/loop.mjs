@@ -7,7 +7,7 @@ import { describeApiError, effortOn, laneOf, MODEL_IDS, modelId, modelName, offL
 import { converseCursor } from './cursor.mjs';
 import { getMeta, tx } from './db.mjs';
 import { handleEvent } from './hooks.mjs';
-import { ASK_TO_ACCEPT, beat, brief, getJob, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, stallLine, takeInbox, toldToClose, treeOf } from './jobs.mjs';
+import { ASK_TO_ACCEPT, beat, brief, getJob, goesOn, hasBrief, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, stallLine, takeInbox, toldToClose, treeOf } from './jobs.mjs';
 import { isJobTool, jobTools, runJobTool } from './jobtools.mjs';
 import { takeLock } from './lock.mjs';
 import { DECLINED, gateMcp, isMcpTool, mcpReady, runMcpTool, TOOL_SEARCH } from './mcp.mjs';
@@ -960,6 +960,8 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
   const project = getProject(db, job.project);
   const tree = treeOf(db, id);
   if (tree && !existsSync(tree.path)) throw new UsageError(`j${id}'s worktree, ${tree.path}, no longer exists — abandon it and create it again`);
+  // A start that died before its brief was written left a job with nothing to tell it what to do: it is not run on nothing.
+  if (!hasBrief(id)) throw new UsageError(`j${id} has no brief — its start was cut off before one was written, and there is nothing to run it on. Abandon it and delegate the work again (the job tool, action abandon; from a terminal: sumo job abandon ${id})`);
   // Whom this job may ask, by the setting and the switches as they are now: the next model up that is on, or nobody.
   const advisor = (getMeta(db, 'config.jobs.advisor') ?? CONFIG_DEFAULTS['jobs.advisor']) === 'on' ? advisorOf(job.model, usableModels(db)) : null;
   // What this job may spend, by the setting as it is now; shared by both runs, so the second goes on from what the first spent.
@@ -1018,6 +1020,8 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
   }
   let cancelSetup;
   try {
+    // Run again, it goes on: a DONE refused as unverifiable before this run is no longer the work to take (`goesOn`, src/jobs.mjs).
+    goesOn(db, id);
     // The registry is shared by other conversations. Stop waiting for it when this job ends.
     const stopped = new Promise((resolve) => {
       cancelSetup = () => resolve(null);

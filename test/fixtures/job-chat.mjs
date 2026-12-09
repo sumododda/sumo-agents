@@ -117,7 +117,7 @@ function takes(params) {
  * What comes back: the session, every request seen (`asked` the chat's, `ran` the jobs' as `{ id, params }`), what the
  * screen was told (`watched`), and `answers(n)` — the tool results in the chat's nth request, by call id.
  */
-export function chatWith(db, { chat, jobs = {}, background = true, ask = null }) {
+export function chatWith(db, { chat, jobs = {}, background = true, ask = null, cwd = '/' }) {
   const asked = [];
   const ran = [];
   const watched = [];
@@ -135,7 +135,7 @@ export function chatWith(db, { chat, jobs = {}, background = true, ask = null })
     const step = jobs[id]?.shift();
     return (await step?.({ db, id, signal, params })) ?? says(`j${id} ends its turn`);
   };
-  const session = createChat(db, { model: 'opus', effort: 'high', cwd: '/', send, background, ask, watch: (e) => watched.push(e), now: () => NOW });
+  const session = createChat(db, { model: 'opus', effort: 'high', cwd, send, background, ask, watch: (e) => watched.push(e), now: () => NOW });
   session.start('startup');
   const answers = (n) => Object.fromEntries(asked[n].messages.at(-1).content.filter((b) => b.type === 'tool_result').map((b) => [b.tool_use_id, b]));
   return { session, asked, ran, watched, answers };
