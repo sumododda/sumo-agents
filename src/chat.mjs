@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline/promises';
 import { isAdvisorTool } from './advisor.mjs';
 import { getMeta } from './db.mjs';
 import { closeTab, openWatchTab, runHerdr } from './herdr.mjs';
-import { abandon as abandonJob, acceptInconclusive, afterOf, answer as answerJob, appendLive, attemptsSettled, atWork, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, retry as retryJob, runFollowed, seeHead, seeOutside, settle as settleJob, shellOpen, stallLine, standingOf, startLive, startQueued, stateOf, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
+import { abandon as abandonJob, acceptInconclusive, afterOf, answer as answerJob, answeredBefore, appendLive, attemptsSettled, atWork, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, retry as retryJob, runFollowed, seeHead, seeOutside, settle as settleJob, shellOpen, stallLine, standingOf, startLive, startQueued, stateOf, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
 import { runJobTool } from './jobtools.mjs';
 import { handleEvent } from './hooks.mjs';
 import { COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
@@ -159,6 +159,11 @@ const AUTOMATED = 'An automated event, not a message from the user:';
 const HOW_TO_ANSWER = (id) =>
   `To answer: the job tool — action answer, job ${id}, text. Answer yourself only when memory or the code settles it, and say what you looked at (sumo search, the repository). ` +
   "What is the user's to decide goes to them first with the ask tool; pass their answer on with from_user.";
+/** What the model is told of a question a job asks again after it was answered: it is not answered twice by the same hand. */
+const CAME_BACK = (id, before) =>
+  `It was answered before (by ${before.by === 'model' ? 'you' : 'the user'}): ${before.text}\n` +
+  'The same question came back, so another answer of yours settles nothing: put it to the user with the ask tool, saying it came back after that answer, ' +
+  `and pass on what they say with the job tool — action answer, job ${id}, text, from_user. Or stop it: action stop or abandon.`;
 const HOW_TO_ACCEPT = (id, kind) =>
   `Its DONE could not be verified (${kind}), and it asks for the work to be taken as it stands. Yours to take only when no check exists for the project, or the only thing in the way is ` +
   `somebody else's commits that changed tests during its run — and you checked: the job tool — action accept, job ${id}, kind no_check or others_commits, evidence. Anything else is the user's: the ask tool.`;
@@ -1075,6 +1080,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         askedAt.set(id, tick++);
         throw new UsageError(`from_user says this answer is the user's, but j${id}'s question had not been shown in this chat until now. It asks: ${questionOf(db, id)}\nPut that to the user with the ask tool, then pass their answer on.`);
       }
+      // The same question, come back after its answer: the model's word was given once, and a second one is no more to the job.
+      if (!relayed && job.waits === 'repeat') throw new UsageError(`j${id} asks the same question again, after ${answeredBefore(id, questionOf(db, id))?.by === 'model' ? 'your' : "the user's"} answer to it: a second answer of yours is not taken. Put it to the user with the ask tool, saying the question came back, and pass their answer on with from_user — or abandon the job.`);
       // A turn of the model's own may answer once: past the turns nobody typed, a job already run or answered since the user spoke waits for them.
       if (!relayed && woken > UNWATCHED_TURNS && ranUnwatched.has(id)) throw new UsageError(UNWATCHED(id));
       if (relayed && spokeAt < askedAt.get(id)) throw new UsageError(`from_user says this answer is the user's, but they have said nothing since j${id} asked. Put the question to them with the ask tool first — or, if memory or the code settles it, answer without from_user and say what you looked at.`);
@@ -1315,7 +1322,9 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       const { job, turns, totals } = outcome;
       // Stopped on a question: it reaches the model as the job asked it, whole, with how it is answered — not only the user's screen.
       const question = job.status === 'needs_input' ? questionOf(db, id) : '';
-      const asks = question ? [`j${id} asks: ${question}`, job.waits?.startsWith('accept:') ? HOW_TO_ACCEPT(id, job.waits.slice(7)) : HOW_TO_ANSWER(id), ''] : [];
+      const before = question && job.waits === 'repeat' ? answeredBefore(id, question) : null;
+      const how = before ? CAME_BACK(id, before) : job.waits?.startsWith('accept:') ? HOW_TO_ACCEPT(id, job.waits.slice(7)) : HOW_TO_ANSWER(id);
+      const asks = question ? [`j${id} asks${before ? ' again, after it was answered' : ''}: ${question}`, how, ''] : [];
       return {
         content: capRedacted([...asks, ...warnings, ...ended, ...(report ? ['', reportForModel(report, id, REPORT_TOKENS)] : [])].join('\n')),
         job: { id, status: job.status, seconds: Math.round((Date.now() - began) / 1000), turns, toolCalls: totals.toolCalls, costUsd: totals.costUsd, model: job.model, effort: job.effort, report: report ? redact(report).text : '' },

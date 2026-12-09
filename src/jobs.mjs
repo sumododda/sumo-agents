@@ -907,6 +907,16 @@ export function brief(db, id) {
   }
   if (qa) parts.push(`## Questions and answers so far\n${qa}`);
   if (notes) parts.push(`## Progress so far (from an earlier run of this job — continue from here, do not start over)\n${notes}`);
+  // Run again on an answer, it reads all of this from the top — a task that says "ask first" among it — as if for the first time:
+  // where the brief ends it says its question was answered, by whom, and that it goes on from there.
+  const last = asked(id).at(-1);
+  if (job.status === 'running' && last?.by) {
+    const question = asked(id).findLast((entry) => !entry.by);
+    parts.push(
+      `## Your question has been answered — go on from there\n${question ? `You asked: ${question.text}\n` : ''}The answer, ${ANSWER_IS[last.by]}: ${last.text}\n` +
+        'If asking that was a step of your task, that step is done: do not ask it again. Carry on with what comes after it. Ask only if the answer leaves open something you cannot go on without — and then ask that, in other words, saying what is still open.',
+    );
+  }
   if (job.status === 'done' || job.status === 'failed') parts.push(`## This job is already ${job.status}. Do nothing.`);
   return parts.join('\n\n');
 }
@@ -1582,7 +1592,8 @@ export function goesOn(db, id) {
  * What a job that asks now waits on, typed (`jobs.waits`): `accept:<kind>` when this is the first question since its DONE
  * was refused as unverifiable, with no command or edit of its own in between — what it asks is for the work to be taken
  * as it stands; the kind is the verdict's (`no-check`, `others-tests`, …), `mixed` when it gave several. Any other
- * question is `question` — something to decide — and the refused DONE is behind it.
+ * question is `question` — something to decide — and the refused DONE is behind it; one asked before in the same words
+ * and answered since is `repeat` (`ask`).
  */
 const waitsFor = (db, id) => {
   const mark = unverifiedMark(db, id);
@@ -1599,9 +1610,35 @@ const waitsFor = (db, id) => {
 export function ask(db, id, question, now = new Date().toISOString()) {
   requireOpen(getJob(db, id), 'asked about');
   if (!question.trim()) throw new UsageError('the question is empty — put it on stdin');
+  // The same question as one already answered is typed as that (`repeat`): whoever answered it has nothing new to say, so it is the user's.
+  const again = answeredBefore(id, question) !== null;
   append(id, 'qa.md', 'Question', question, now);
   setOpenStatus(db, id, 'needs_input', now);
-  db.prepare(`UPDATE jobs SET waits = ? WHERE id = ? AND status = 'needs_input'`).run(waitsFor(db, id), id);
+  const waits = waitsFor(db, id);
+  db.prepare(`UPDATE jobs SET waits = ? WHERE id = ? AND status = 'needs_input'`).run(waits === 'question' && again ? 'repeat' : waits, id);
+}
+
+/** A job's questions and answers in the order they came: `{ by, text }`, `by` null for a question and whose it is for an answer (`ANSWERED_BY`). */
+function asked(id) {
+  return readOr(fileOf(id, 'qa.md'))
+    .trim()
+    .split(/^### /m)
+    .filter(Boolean)
+    .map((entry) => {
+      const heading = entry.split('\n', 1)[0];
+      const by = heading.startsWith('Question') ? null : (['model', 'relayed'].find((who) => heading.startsWith(`${ANSWERED_BY[who]} — `)) ?? 'user');
+      return { by, text: entry.slice(heading.length).trim() };
+    });
+}
+/** A question by its words alone: case, spacing and punctuation aside. */
+const wordsOf = (question) => question.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+/** The answer a job was already given to this very question — `{ by, text }` — or null: asked before in the same words, and answered since. */
+export function answeredBefore(id, question) {
+  const entries = asked(id);
+  // The question now waiting is itself among them, last: it is not its own earlier asking.
+  const earlier = entries.at(-1)?.by === null && wordsOf(entries.at(-1).text) === wordsOf(question) ? entries.slice(0, -1) : entries;
+  const at = earlier.findIndex((entry) => entry.by === null && wordsOf(entry.text) === wordsOf(question));
+  return at === -1 ? null : (earlier.slice(at + 1).find((entry) => entry.by) ?? null);
 }
 
 /** The last entry of a job's questions and answers, without its heading line. */
@@ -1692,6 +1729,12 @@ const ANSWERED_BY = {
   user: 'Answer',
   model: "Answer — from the chat's model, on what memory or the code shows; not from the user",
   relayed: "Answer — the user's, passed on by the chat's model",
+};
+/** The same, as the job is told of the answer it goes on from: whose it is, and that it may be relied on. */
+const ANSWER_IS = {
+  user: "the user's own",
+  model: "from the chat's model, which looked in memory and the code — rely on it as on your own reading of them, though it is not the user's word",
+  relayed: "the user's own, passed on by the chat's model",
 };
 
 /** Answers a job's waiting question and opens it to be run again. `by` says whose answer it is, and the job's record keeps that: the job reads it with its brief. */
@@ -2099,7 +2142,7 @@ export function statusLines(db, { now = Date.now() } = {}) {
     const at = stateOf(db, job, now);
     const state =
       at.kind === 'question'
-        ? `waiting on a question${job.waits?.startsWith('accept:') ? ` (its DONE could not be verified: ${job.waits.slice(7)})` : ''}: ${oneLine(lastAsked(job.id), 160)}`
+        ? `waiting on a question${job.waits?.startsWith('accept:') ? ` (its DONE could not be verified: ${job.waits.slice(7)})` : job.waits === 'repeat' ? ' (the same one again, after its answer)' : ''}: ${oneLine(lastAsked(job.id), 160)}`
         : AT_WORK.has(at.kind)
           ? `running — ${oneLine(at.line, 200)}`
           : at.line;
@@ -2135,7 +2178,7 @@ export function show(db, id) {
   if (after.length > 0) out.push(`after: ${after.map((dep) => standingOf(db, dep)).map((s) => `j${s.id} (${s.status}${s.by === s.id ? '' : `, retried as j${s.by}`})`).join(', ')}`);
   if (job.important !== null && job.important !== undefined) out.push(`important: ${job.important}`);
   const qa = readOr(fileOf(id, 'qa.md')).trim();
-  if (job.status === 'needs_input' && qa) out.push('', `waiting on this question${job.waits?.startsWith('accept:') ? ' — its DONE could not be verified, and it asks for the work to be taken as it stands' : ''}:`, lastAsked(id));
+  if (job.status === 'needs_input' && qa) out.push('', `waiting on this question${job.waits?.startsWith('accept:') ? ' — its DONE could not be verified, and it asks for the work to be taken as it stands' : job.waits === 'repeat' ? ' — the same one again, after its answer' : ''}:`, lastAsked(id));
   const notes = readOr(fileOf(id, 'notes.md')).trim();
   if (notes) out.push('', 'latest note:', notes.split(/^### /m).filter(Boolean).at(-1).replace(/^[^\n]*\n/, '').trim());
   const report = readOr(fileOf(id, 'report.md')).trim();

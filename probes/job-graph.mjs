@@ -6,7 +6,8 @@
 // job's questions and answers with whose each answer is, and what it cost. Nothing is left behind.
 //   set -a; source ~/.sumo-agents/eval.env; set +a; node probes/job-graph.mjs            → on sonnet (a few cents to a few tens)
 //   node probes/job-graph.mjs --dry                                                       → the project and the two turns, no request made
-// Written Dec 8 2026 without a live run — the owner held paid probes that round: only --dry has been run.
+// First run live Dec 9 2026: the scout, run again on the answer, asked the same question — its brief did not say it had been
+// answered. It now does (`brief`, src/jobs.mjs), and the same question come back is the user's (`repeat`).
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

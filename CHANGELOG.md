@@ -135,7 +135,10 @@ What each release changed for you. The commit of each version has the full detai
   abandon` does). It answers itself only when memory or the code settles it; what is yours to decide it asks you
   first and passes your answer on, recorded as yours — and only what you said after the question was shown in this
   chat counts as yours: a question from an earlier session is shown first. Neither answer is ever kept as a turn you
-  typed. A job's question now reaches the model as it is asked, whole, not only your screen. `delegate` with the
+  typed. A job's question now reaches the model as it is asked, whole, not only your screen. A job run again on an
+  answer is told, where its brief ends, that its question was answered, by whom, and to go on — one whose task said
+  "ask first" used to ask again. And a job that asks the very same question after its answer is not answered twice
+  by the model: that one comes to you, said as a question that came back. `delegate` with the
   `job` of one that failed tries it again, as `sumo job retry` does, and no message tells the model to run a
   command its shell refuses.
 - **A report is never left unread.** After three turns in a row started by reports, the next report used to wait
