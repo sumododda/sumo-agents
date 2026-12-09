@@ -153,5 +153,5 @@ test('the memory pass is a paid call, and the model\'s shell does not start one:
     }
   });
 
-  for (const file of ['AGENTS.md', 'guides/memory.md', 'prompts/agent.md']) assert.doesNotMatch(readFileSync(join(REPO_ROOT, file), 'utf8'), /^- `sumo memory run|run `?sumo memory run|`sumo memory run[^`]*` when asked/m, `${file} tells the model to run the pass`);
+  for (const file of ['AGENTS.md', 'guides/memory.md', 'prompts/agent.md']) assert.doesNotMatch(readFileSync(join(REPO_ROOT, file), 'utf8'), /(?:^- `sumo memory run)|(?:run `?sumo memory run)|(?:`sumo memory run[^`]*` when asked)/m, `${file} tells the model to run the pass`);
 });
