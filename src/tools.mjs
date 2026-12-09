@@ -939,7 +939,7 @@ async function guarded(command, refused, ctx, options) {
 
 /** The line `sumo add` and `sumo learn` end on when what was saved is held for the user, and the two refusals `sumo confirm` gives the model's shell. */
 const HELD_LINE = /^held as unconfirmed: .* sumo confirm m(\d+), or sumo reject m\1$/m;
-const CONFIRM_REFUSED = /\bm(\d+) (?:is a guess, and the user has not said yes to it|came from a conversation that read the web or an MCP server: only the user confirms it)/;
+const CONFIRM_REFUSED = /\bm(\d+) (?:waits for the user's yes, and they have not said it|came from a conversation that read the web or an MCP server: only the user confirms it)/;
 
 /**
  * A memory held for the user, asked about on the screen at the moment it is held: the memory whole, as the database
@@ -964,7 +964,11 @@ async function heldForUser(shown, ctx, env, signal) {
   }
   if (memory?.state !== 'unconfirmed') return null;
   if (waitsToReplace) return replacesForUser(id, memory, waitsToReplace, ctx, sumo, signal);
-  const from = memory.held_for === 'outside' ? 'filed from a conversation that read the web or an MCP server' : 'the model saved it; nothing you typed says it';
+  // One the pass filed is shown with the words of the user's it was drawn from: the sentence is a model's, the quote is theirs.
+  const from =
+    memory.held_for === 'outside' ? 'filed from a conversation that read the web or an MCP server'
+    : memory.source_quote ? `filed from what you said: "${memory.source_quote}"${memory.held_for === 'full' ? ' — its scope is full of your own: a yes needs one of those let go first' : ''}`
+    : 'the model saved it; it is not shown to be your words';
   const text = [memory.title, memory.body].filter(Boolean).join('\n');
   const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
   const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'memory', tool: 'keep', input: {}, memory: { id: Number(id), type: memory.type, text, from }, signal }), stopped]);
@@ -996,7 +1000,9 @@ async function replacesForUser(id, held, replaced, ctx, sumo, signal) {
   const memory = { id: Number(replaced), type: old.type, text: textOf(old) };
   const by = { id: Number(id), type: held.type, text: textOf(held) };
   const command = `sumo confirm m${id}`;
-  const danger = `it keeps a guess of the model's in the place of a memory of your own — m${memory.id} · ${memory.type}: "${memory.text}" — replaced by m${by.id}: "${by.text}"`;
+  // Filed by the pass from the user's own words, it says so with them; saved by the model's shell, it is a guess.
+  const what = held.source_quote ? `it puts what the memory pass filed from your words ("${held.source_quote}")` : "it keeps a guess of the model's";
+  const danger = `${what} in the place of a memory of your own — m${memory.id} · ${memory.type}: "${memory.text}" — replaced by m${by.id}: "${by.text}"`;
   const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
   const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'a guess that replaces a memory of yours', input: { command }, danger, retires: { command, memory, by }, signal }), stopped]);
   if (answer === null || signal?.aborted) return null;

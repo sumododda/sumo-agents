@@ -1,22 +1,21 @@
 #!/usr/bin/env node
-// Measures the local router on labelled tasks: how often it routes above or below what a task needs.
-// It asks the real router through chooseRoute — same prompt, same schema, same llama-server call —
-// in a throwaway home, so the real database and ledger are never written.
+// Measures the router on labelled tasks: how often it routes above or below what a task needs.
+// It asks the real router through chooseRoute — same prompt, same schema, same call to the sorting model —
+// in a throwaway home, so the real database and ledger are never written. Every probe is a paid call to the model
+// that sorts (route.model in the real home, else the cheapest that is on there): cents for the whole run.
 // Run after changing the router's prompt, its history or its model:
-//   node --disable-warning=ExperimentalWarning test/router-probes.mjs     (about two minutes)
+//   set -a; source ~/.sumo-agents/eval.env; set +a; node --disable-warning=ExperimentalWarning test/router-probes.mjs
 // With --scorecard each home fetches today's scorecard first, so the router only sorts and code picks the route:
 //   node --disable-warning=ExperimentalWarning test/router-probes.mjs --scorecard
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getMeta, openDb, setMeta } from '../src/db.mjs';
-import { stopLocalServer } from '../src/local-server.mjs';
 import { paths } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
 import { MODELS } from '../src/catalog.mjs';
-import { chooseRoute, EFFORTS } from '../src/route.mjs';
-import { modelFileOfUrl } from '../src/setup.mjs';
+import { chooseRoute, EFFORTS, sortingModel } from '../src/route.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 
 /** Every route on one scale, cheapest first: haiku/none (from when haiku took no effort), haiku/low … fable/max. */
@@ -74,33 +73,28 @@ const HISTORIES = {
   ],
 };
 
-// The router model and llama-server live in the real home; everything written goes to a throwaway one.
+// Which models are on and which of them sorts is read from the real home; everything written goes to a throwaway one.
 const real = paths();
 if (!existsSync(real.db)) throw new Error(`no database at ${real.db} — run: sumo setup`);
 const realDb = new DatabaseSync(real.db, { readOnly: true });
-const llama = getMeta(realDb, 'llama.path');
-const modelUrl = getMeta(realDb, 'config.model.url');
-const modelFile = modelFileOfUrl(modelUrl ?? undefined);
+const sorter = getMeta(realDb, 'config.route.model');
+const switches = getMeta(realDb, 'models.state');
 realDb.close();
-if (!llama || !existsSync(join(real.models, modelFile))) throw new Error('the router model is not set up — run: sumo setup');
 
 delete process.env.SUMO_AGENTS_MODEL_CMD; // a stand-in would answer instead of the router being measured
 const scored = process.argv.includes('--scorecard');
-console.log(`router: ${modelFile}${scored ? ', routes picked from the scorecard' : ''}`);
 const now = new Date().toISOString();
 // One home per history, so the project keeps the same name and only the history differs between runs.
 for (const [name, jobs] of Object.entries(HISTORIES)) {
   await withHome(freshHome(), {}, async () => {
-    mkdirSync(paths().models, { recursive: true });
-    symlinkSync(join(real.models, modelFile), join(paths().models, modelFile));
     const db = openDb();
     try {
-      setMeta(db, 'llama.path', llama);
-      // Only the file is needed here: the address goes without any token in it.
-      if (modelUrl) setMeta(db, 'config.model.url', `${new URL(modelUrl).origin}${new URL(modelUrl).pathname}`);
+      if (sorter) setMeta(db, 'config.route.model', sorter);
+      if (switches) setMeta(db, 'models.state', switches);
+      console.log(`router: ${sortingModel(db)}${scored ? ', routes picked from the scorecard' : ''}`);
       // The scorecard /scorecard wrote in the real home: writing one here would be a model's work, paid for, every probe.
       if (scored) {
-        if (!existsSync(real.scorecard)) throw new Error(`no scorecard at ${real.scorecard}: run /scorecard in a chat first`);
+        if (!existsSync(real.scorecard)) throw new Error(`no scorecard at ${real.scorecard}: run sumo scorecard write first`);
         copyFileSync(real.scorecard, paths().scorecard);
       }
       const { project } = addProject(db, mkdtempSync(join(tmpdir(), 'sumo-agents-probe-')), { slug: 'probe' });
@@ -119,7 +113,6 @@ for (const [name, jobs] of Object.entries(HISTORIES)) {
       }
       console.log(`  ${PROBES.length} probes: ${tally.ok} ok, ${tally.over} routed too high, ${tally.under} routed too low`);
     } finally {
-      stopLocalServer(db); // the throwaway home's server would otherwise outlive the probe
       db.close();
     }
   });

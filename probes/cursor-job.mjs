@@ -28,7 +28,7 @@ const sumo = (args, stdio = 'pipe') => spawnSync(process.execPath, ['--disable-w
 try {
   const added = sumo(['project', 'add', project, '--slug', 'greet']);
   if (added.status !== 0) throw new Error(`could not add the project: ${added.stderr}`);
-  // `sumo job new` asks the local router, which a throwaway home has not got: the job is made the same way, with the route
+  // `sumo job new` asks the router, a paid call this probe has no use for: the job is made the same way, with the route
   // given — its brief, its rules and its recorded start as any job's — on the model asked for, switched on as Discover would.
   process.env.SUMO_AGENTS_HOME = home;
   const { openDb } = await import('../src/db.mjs');

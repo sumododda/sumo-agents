@@ -141,7 +141,7 @@ test('a job on a Cursor model: Cursor gets Sumo\'s tools only, the brief with th
       assert.equal(outcome.stop, 'end_turn');
       assert.equal(outcome.totals.toolCalls, 3);
       const rows = db.prepare(`SELECT model, input_tokens, cost_usd, ok FROM model_runs WHERE job_id = ? ORDER BY id`).all(id);
-      assert.deepEqual(rows.map((r) => [r.model, r.input_tokens, r.ok]), [['composer-2.5', 4000, 1], ['composer-2.5', 5000, 1], ['composer-2.5', 6000, 1]], 'a row per request');
+      assert.deepEqual(rows.map((r) => [r.model, r.input_tokens, r.ok]), [['composer-2.5', 4000, 1], ['composer-2.5', 5000, 1], ['composer-2.5', 6000, 1]], 'a row per request — and no look for circles before the thirtieth: Cursor counts a request when it ends, and the count starts at none');
       assert.ok(rows.every((r) => r.cost_usd > 0), 'priced at Cursor\'s rates');
       assert.deepEqual(outsideReads(db, id), [], 'given no web search, it is not taken to have read the web');
     } finally {

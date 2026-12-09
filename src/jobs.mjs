@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { applyOps } from './apply.mjs';
-import { card } from './card.mjs';
+import { briefFacts, card, ruleLines } from './card.mjs';
 import { usableModels } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { autoGuides, guideBody, matchGuide, WORKER_GUIDES } from './guides.mjs';
@@ -11,11 +11,10 @@ import { alive, heldBy } from './lock.mjs';
 import { Refusal, UsageError } from './memory.mjs';
 import { callModel, failure, logRun } from './model.mjs';
 import { paths } from './paths.mjs';
-import { preferences } from './prime.mjs';
 import { getProject, isScratch } from './projects.mjs';
 import { redact } from './redact.mjs';
 import { gitMistrust, ownGit } from './sandbox.mjs';
-import { chooseRoute, RETRY_IMPORTANT_THRESHOLD, statsLines, statsRows } from './route.mjs';
+import { chooseRoute, RETRY_IMPORTANT_THRESHOLD, sortingOf, statsLines, statsRows } from './route.mjs';
 import { verifyCommands } from './scan.mjs';
 import { filingState } from './ledger.mjs';
 import { runScribe } from './scribe.mjs';
@@ -31,8 +30,6 @@ const AGENTS = ['scout', 'worker', 'reviewer'];
 /** Work with a written way of doing it: guides/<name>.md, carried into the brief on request. */
 const GUIDES = ['fix', 'feature', 'review'];
 const BRIEF_CARD_BUDGET = 400;
-/** The user's own rules — global preferences and decisions — ride with every brief, the way the memory block opens every chat. */
-const BRIEF_RULES_BUDGET = 400;
 /** Where the project stands as a job begins — branch, what is uncommitted, the top level, the toolchain — heading included. */
 const BRIEF_SITUATION_BUDGET = 150;
 const MAX_LEARNED = 5;
@@ -438,8 +435,9 @@ function furnish(db, job, project, { task, guide, judged, reviews, testsMayChang
   const own = agent === 'worker' && (ownTree || other !== undefined) && hasCommit(project.path);
   let tree = null;
   try {
-    const known = card(db, project.slug, { budget: BRIEF_CARD_BUDGET, now }).split('\n').slice(1, -1).join('\n') || 'Nothing yet.';
-    const rules = preferences(db, BRIEF_RULES_BUDGET).slice(1).join('\n');
+    const known = [...card(db, project.slug, { budget: BRIEF_CARD_BUDGET, now }).split('\n').slice(1, -1), ...briefFacts(db, project.slug, `${job.title}\n${task}`, now)].join('\n') || 'Nothing yet.';
+    // The user's rules ride with every brief, whole, the way the memory block opens every chat: those that hold everywhere here, the project's on its card.
+    const rules = ruleLines(db, 'global', now).join('\n');
     mkdirSync(dirOf(job.id), { recursive: true, mode: 0o700 });
     if (agent === 'reviewer' && reviews !== undefined) recordReviewTarget(job.id, reviews);
     if (own) tree = makeTree(trustedGit(project.path), join(dirOf(job.id), 'tree'));
@@ -500,7 +498,7 @@ function besideLines(project, other, tree) {
  * Creates a job and its brief. The brief carries what memory knows about the
  * project, so the sub-agent starts with its context instead of spending turns
  * finding it — and the main agent's conversation never has to hold it. Its
- * model and effort are the local router's answer under the route policy
+ * model and effort are the router's answer under the route policy
  * (`chooseRoute`, src/route.mjs), asked before the row is written: no answer, no job.
  * A worker that finds another one open in its git project is given a worktree of its
  * own (src/worktree.mjs), as is each of several `attempts` (`ownTree`, the route they
@@ -567,6 +565,8 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
       )
       .run(project.slug, title.trim(), agent, session?.id ?? null, now, now, route.model, route.effort, route.reason, retryOf ?? null, route.risky ? 1 : 0, waits.length > 0 ? JSON.stringify(waits) : null, waits.length > 0 ? 1 : null);
     const id = Number(lastInsertRowid);
+    // The sorting that routed it was asked before it was there: now it is the job's, in the ledger.
+    sortingOf(db, route, id);
     // Asked where the job is written: of two workers made at once, the second always sees the first. A queued one asks when it starts.
     return { job: getJob(db, id), other: agent === 'worker' && waits.length === 0 ? workerBeside(db, project.slug, id, now) : undefined };
   });
@@ -1713,7 +1713,7 @@ function checkAgainstTask(db, job, state) {
 
 /**
  * Closes a job. What the sub-agent learned is filed by code, not by trust: only
- * as gotchas, only in this project, marked as observed, through the same
+ * as facts, only in this project, marked as observed, through the same
  * validator as every other model-written memory.
  */
 /** What a job is told when work cannot be checked here: the user takes it or not, and it has not failed. */
@@ -1800,7 +1800,7 @@ export function finish(db, id, { status, report, accept, acceptedAs = null }, no
   const outside = outsideReads(db, id);
   if (outside.length > 0 && learned.written.length > 0) {
     const held = db
-      .prepare(`UPDATE memories SET state = 'unconfirmed', provenance = 'inferred', held_for = 'outside' WHERE id IN (${learned.written.map(() => '?').join(', ')}) AND type = 'gotcha' AND state = 'active' RETURNING id`)
+      .prepare(`UPDATE memories SET state = 'unconfirmed', provenance = 'inferred', held_for = 'outside' WHERE id IN (${learned.written.map(() => '?').join(', ')}) AND type = 'fact' AND state = 'active' RETURNING id`)
       .all(...learned.written);
     if (held.length > 0) learned.applied = learned.applied.map((said) => `${said} — held for the user to confirm: this run read ${outside.join(', ')}`);
   }

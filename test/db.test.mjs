@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openDb, SCHEMA_VERSION, schemaVersion, tx } from '../src/db.mjs';
-import { CONFIG_DEFAULTS, modelFileOfUrl } from '../src/setup.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 
 const DB = fileURLToPath(new URL('../src/db.mjs', import.meta.url));
@@ -211,11 +210,11 @@ test('settings made one carry over in every combination: plain wins the screen, 
         const url = Object.keys(old).length === 0 ? undefined : `${s ?? 'https://huggingface.co'}/${r ?? 'Qwen/Qwen3-4B-GGUF'}/resolve/main/${f ?? 'Qwen3-4B-Q4_K_M.gguf'}`;
         const after = upgraded(old);
         assert.deepEqual(after, some([['model.url', url]]), JSON.stringify(old));
-        assert.equal(modelFileOfUrl(after['model.url']), f ?? modelFileOfUrl(), 'the same file is kept and fetched');
       }
     }
   }
-  assert.equal(upgraded({ 'model.source': 'https://huggingface.co' })['model.url'], CONFIG_DEFAULTS['model.url'], 'the old defaults make the new default');
+  // That step's own doing, kept as it was: the address is no setting any more (`sumo config model.url` says so), and nothing reads it.
+  assert.equal(upgraded({ 'model.source': 'https://huggingface.co' })['model.url'], 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf', 'the old defaults made the default of the time');
 
   assert.deepEqual(
     upgraded({ 'prime.budget': '1200', 'scratch.days': '30', 'jobs.escalate': 'off', 'guides.auto': 'off', 'chat.effort': 'high', 'jobs.review': 'all' }),
@@ -257,7 +256,8 @@ test('a database made by 0.4.0, with real rows in it, upgrades whole: every row 
     assert.deepEqual(meta, { 'config.memory.model': 'off', 'config.chat.effort': 'high' });
     // What later versions added is there, empty for old rows.
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memories WHERE held_for IS NOT NULL').get().n, 0);
-    assert.equal(count('memory_pairs'), 0);
+    // Two kinds now (schema 20): every row is a rule or a fact, none lost.
+    assert.deepEqual(db.prepare('SELECT DISTINCT type FROM memories ORDER BY type').all().map((r) => r.type).filter((t) => !['rule', 'fact', 'procedure'].includes(t)), []);
   } finally {
     db.close();
   }
@@ -313,7 +313,7 @@ test('a database at schema 15, with rows in every state, becomes the layered mem
   const before = Date.now();
   const db = openDb(file);
   try {
-    assert.equal(schemaVersion(db), 19);
+    assert.equal(schemaVersion(db), SCHEMA_VERSION);
     const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => `${c.name} ${c.type}`);
     assert.deepEqual(columns('user_turns').slice(-3), ['project TEXT', 'full_len INTEGER', 'sha TEXT']);
     assert.equal(columns('memories').at(-1), 'derived_by TEXT');
@@ -350,10 +350,12 @@ test('a database at schema 15, with rows in every state, becomes the layered mem
     assert.equal(memories[11].invalid_at, null);
     for (const id of [4]) assert.ok(Date.parse(memories[id].invalid_at) >= before - 1000 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(memories[id].invalid_at), `m${id} says when, as every other time is written`);
     assert.equal(memories[8].invalid_at, day(3), 'one rejected before keeps its own time');
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM notices').get().n, 1, 'notices are left alone');
+    // 16 left the notices alone; they went later, with the pair judge that raised them (schema 20).
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'notices'`).get().n, 0);
 
     // History starts from what the rows say.
-    const events = db.prepare('SELECT ts, memory_id, op, actor, run_id, reason FROM memory_events ORDER BY id').all();
+    // Without what schema 20 wrote on the way here: the kind each memory had.
+    const events = db.prepare(`SELECT ts, memory_id, op, actor, run_id, reason FROM memory_events WHERE op != 'retyped' ORDER BY id`).all();
     const told = (id) => events.filter((e) => e.memory_id === id).map((e) => `${e.op} by ${e.actor} at ${e.ts.slice(0, 10)}: ${e.reason}`);
     assert.equal(events.filter((e) => e.op === 'added' && e.reason === 'backfilled').length, 11, 'every memory came once');
     assert.deepEqual(told(1), ['added by user at 2026-10-01: backfilled']);
@@ -391,7 +393,10 @@ test('a database at schema 15, with rows in every state, becomes the layered mem
   lowered.close();
   const again = openDb(file);
   try {
-    assert.equal(again.prepare('SELECT COUNT(*) AS n FROM memory_events').get().n, 18);
+    assert.equal(again.prepare(`SELECT COUNT(*) AS n FROM memory_events WHERE op != 'retyped'`).get().n, 18);
+    // Nor is a memory sorted twice: a rule is not read as a kind nobody knows and made a fact.
+    assert.deepEqual(again.prepare(`SELECT id, type FROM memories WHERE id IN (3, 9) ORDER BY id`).all().map((m) => `m${m.id} ${m.type}`), ['m3 rule', 'm9 fact']);
+    assert.equal(again.prepare(`SELECT COUNT(*) AS n FROM memory_events WHERE op = 'retyped' AND memory_id = 3`).get().n, 1);
     assert.equal(again.prepare('SELECT COUNT(*) AS n FROM extractions').get().n, 3);
     assert.deepEqual({ ...again.prepare('SELECT state, held_for FROM memories WHERE id = 11').get() }, { state: 'unconfirmed', held_for: 'shell' });
   } finally {
@@ -419,7 +424,7 @@ test('a database that ran migration 16 as it first shipped is mended by 17: what
 
   const db = openDb(file);
   try {
-    assert.equal(schemaVersion(db), 19);
+    assert.equal(schemaVersion(db), SCHEMA_VERSION);
     const memories = db.prepare('SELECT id, type, state, held_for, invalid_at FROM memories ORDER BY id').all();
     assert.deepEqual(memories.map((m) => `m${m.id} ${m.state} ${m.held_for}`), [
       'm1 active null',
@@ -431,7 +436,7 @@ test('a database that ran migration 16 as it first shipped is mended by 17: what
       'm7 rejected null', // rejected before the migration, by the user: theirs to have refused
     ]);
     assert.deepEqual(memories.filter((m) => m.held_for === 'shell').map((m) => m.invalid_at), [null, null]);
-    const told = (id) => db.prepare('SELECT op, actor, reason FROM memory_events WHERE memory_id = ? ORDER BY id').all(id).map((e) => `${e.op} by ${e.actor}`);
+    const told = (id) => db.prepare(`SELECT op, actor, reason FROM memory_events WHERE memory_id = ? AND op != 'retyped' ORDER BY id`).all(id).map((e) => `${e.op} by ${e.actor}`);
     assert.deepEqual(told(5), ['added by chat-model', 'rejected by migration', 'held by migration']);
     assert.deepEqual(told(2), ['added by scribe', 'rejected by migration']);
     assert.deepEqual(told(7), ['added by chat-model', 'rejected by unknown']);
@@ -458,7 +463,7 @@ test('a new database is made at the current schema, with nothing for migration 1
   await withHome(freshHome(), {}, async () => {
     const db = openDb();
     try {
-      assert.equal(schemaVersion(db), 19);
+      assert.equal(schemaVersion(db), 20);
       assert.deepEqual(['memories', 'memory_events', 'extractions'].map((table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n), [0, 0, 0]);
     } finally {
       db.close();

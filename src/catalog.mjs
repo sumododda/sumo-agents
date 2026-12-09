@@ -286,6 +286,53 @@ export function onModels(db, env = process.env) {
   return allModels(db).filter((name) => states[name].on && (laneOf(name) === 'claude' || cursorKeyIn(env)));
 }
 
+/**
+ * Whether a Claude model is known to hold an answer to a schema (structured output): the four Sumo names, which every
+ * such call has run on, on an API key and a Claude Code login alike (probes/oauth-features.mjs); any other, when the API's
+ * own listing said so at Discover (`claudeEntry`). Not known is no: a model the listing says nothing of — an older one
+ * switched on by hand, one listed before Discover kept this — is not asked a question it may answer with a 400.
+ */
+function holdsSchema(name) {
+  return MODELS.includes(name) || entryOf(name)?.schema === true;
+}
+
+/**
+ * The models that can take a question with a schema'd answer outside any conversation (`callModel`), cheapest first: Claude's
+ * that are on and known to hold an answer to a schema. One of Cursor's cannot: its SDK runs an agent, and holds an answer to none.
+ */
+export function askableModels(db) {
+  const states = modelStates(db);
+  return allModels(db).filter((name) => states[name].on && laneOf(name) === 'claude' && holdsSchema(name));
+}
+
+/**
+ * Why a model cannot take such a question, in a word or two for a row of choices — it is Cursor's, it is not known to hold
+ * an answer to a schema, or it is off — or null while it can.
+ */
+export function unaskable(db, name) {
+  if (laneOf(name) === 'cursor') return 'Cursor';
+  const state = modelStates(db)[name];
+  if (state && !holdsSchema(name)) return 'no schema';
+  return state?.on ? null : 'off';
+}
+
+/** What a setting that picks one of those models holds while none is picked: the cheapest of them, whichever that is now. */
+export const CHEAPEST = 'cheapest';
+
+/**
+ * The model a setting that picks one for such questions names now (`route.model`, `memory.model`): the one stored, while it
+ * is on and can take the question; else the cheapest that can — so a model since switched off, and the `local` an older
+ * Sumo stored, read as nothing picked. Null when no model can take it.
+ */
+export function pickedModel(db, key) {
+  const can = askableModels(db);
+  const stored = getMeta(db, `config.${key}`);
+  return can.includes(stored) ? stored : (can[0] ?? null);
+}
+
+/** What to do when no model can take such a question. */
+export const NONE_ASKABLE = 'no Claude model is on — turn one on under API models, on the settings page (sumo config)';
+
 /** The models a job or a chat turn may be routed to, weakest first: the ones on the job ladder (`modelLadder`) that are on and can run here. */
 export const usableJobModels = (db, env = process.env) => onModels(db, env).filter((name) => listedPrice(name));
 
@@ -365,7 +412,8 @@ function claudeEntry(m) {
     c.effort?.supported ? null : 'effort',
     c.context_management?.clear_tool_uses_20250919?.supported ? null : 'tool-result clearing',
   ].filter(Boolean);
-  return { id: m.id, label: m.display_name ?? m.id, efforts: EFFORTS.filter((e) => c.effort?.[e]?.supported), ...(lacks.length > 0 ? { lacks } : {}) };
+  // Whether it holds an answer to a schema is kept beside them: not needed to run it, and what sorting and filing ask of a model.
+  return { id: m.id, label: m.display_name ?? m.id, efforts: EFFORTS.filter((e) => c.effort?.[e]?.supported), schema: c.structured_outputs?.supported === true, ...(lacks.length > 0 ? { lacks } : {}) };
 }
 
 /**

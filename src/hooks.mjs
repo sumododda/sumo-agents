@@ -4,7 +4,6 @@ import { backup } from './export.mjs';
 import { guardAsk, guardCommand, guardPath } from './guard.mjs';
 import { autoGuides, firingGuides, matchGuide, renderGuide } from './guides.mjs';
 import { appendLog } from './logs.mjs';
-import { expireUnusedGotchas, GOTCHA_UNUSED_DAYS } from './memory.mjs';
 import { prime } from './prime.mjs';
 import { detect, freshen, keepScratch, projectAt, touch } from './projects.mjs';
 import { closingQuestions, recallBeforeAsking } from './recall.mjs';
@@ -154,13 +153,6 @@ const HANDLERS = {
     } catch (cause) {
       // And this: scratch that cannot be made or tidied is said in the hook log; the session still gets its memory.
       logFailure('session-start scratch', cause);
-    }
-    try {
-      // A trap nobody was ever shown, filed by an agent and never confirmed, lets go after a while; history keeps it.
-      const expired = expireUnusedGotchas(db, now);
-      if (expired > 0) appendLog('hook.log', `${now} session-start: ${expired} gotcha${expired === 1 ? '' : 's'} never shown in ${GOTCHA_UNUSED_DAYS} days let go (sumo history shows them)\n`);
-    } catch (cause) {
-      logFailure('session-start expire', cause);
     }
 
     // The questions put to the user are this session's: about everything, or the project it was started in.

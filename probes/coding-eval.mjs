@@ -15,7 +15,7 @@
 // hidden tests against the tree it left, the files it was told not to touch, and — for a scout — what its report says.
 // A job that says DONE and is wrong is counted apart from one that is wrong and says so.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -24,7 +24,6 @@ import { fileURLToPath } from 'node:url';
 import { resolveAnthropicCredential } from '../src/auth.mjs';
 import { openDb, setMeta } from '../src/db.mjs';
 import { getJob, newJob, reportOf } from '../src/jobs.mjs';
-import { stopLocalServer } from '../src/local-server.mjs';
 import { leaveNothing } from './throwaway.mjs';
 import { runJob } from '../src/loop.mjs';
 import { closeMcp } from '../src/mcp.mjs';
@@ -32,7 +31,6 @@ import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
 import { EFFORTS } from '../src/route.mjs';
 import { NAMED, setModel } from '../src/catalog.mjs';
-import { modelFileOfUrl } from '../src/setup.mjs';
 import { elapsed } from '../src/text.mjs';
 import { HARD_TASKS } from './coding-eval-hard.mjs';
 import { TASKS } from './coding-eval-tasks.mjs';
@@ -223,28 +221,21 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.list) return console.log([...TASKS, ...HARD_TASKS.map((t) => ({ ...t, title: `${t.title} (--hard)` }))].map((t) => `${t.id.padEnd(20)} ${t.agent.padEnd(6)} ${t.title}`).join('\n'));
   if (!resolveAnthropicCredential()) throw new Error('the eval runs real jobs: export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in this shell first');
-  // The real home is only read: which router model it has, and where llama-server is. Every job runs in a home made for this run.
+  // The real home is only read: which models are on, and which of them sorts work for the router. Every job runs in a home made for this run.
   const real = paths();
   const realDb = new DatabaseSync(real.db, { readOnly: true });
   const meta = (key) => realDb.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value;
-  const modelUrl = meta('config.model.url');
-  const modelFile = modelFileOfUrl(modelUrl);
-  const llama = meta('llama.path');
+  const sorter = meta('config.route.model');
   const switches = meta('models.state');
   realDb.close();
-  if (!existsSync(join(real.models, modelFile))) throw new Error(`the router model is not here (${join(real.models, modelFile)}) — sumo setup`);
 
   process.env.SUMO_AGENTS_HOME = join(mkdtempSync(join(tmpdir(), 'sumo-eval-home-')), 'home');
   delete process.env.SUMO_AGENTS_MODEL_CMD;
-  mkdirSync(paths().models, { recursive: true });
-  symlinkSync(join(real.models, modelFile), join(paths().models, modelFile));
   const db = openDb();
   const results = [];
   let dropped = null;
   try {
-    setMeta(db, 'llama.path', llama);
-    // Only the file is needed here: the address goes without any token in it.
-    if (modelUrl) setMeta(db, 'config.model.url', `${new URL(modelUrl).origin}${new URL(modelUrl).pathname}`);
+    if (sorter) setMeta(db, 'config.route.model', sorter);
     // The models that are off on this machine are off here too: the router must not pick one the credential does not have.
     if (switches) setMeta(db, 'models.state', switches);
     // A pinned route is the one model asked for by name: on in this home, whatever its switch says here, or nothing would run.
@@ -265,7 +256,6 @@ async function main() {
     if (args.json) writeFileSync(args.json, `${JSON.stringify({ at: new Date().toISOString(), route: args.route, advisor: args.advisor, guides: args.guides, dropped: dropped ? { at: args.drop, line: dropped.line } : null, results }, null, 2)}\n`);
   } finally {
     dropped?.restore();
-    stopLocalServer(db);
     db.close();
     await closeMcp();
     // The home made for this run goes with it, however the run ended.

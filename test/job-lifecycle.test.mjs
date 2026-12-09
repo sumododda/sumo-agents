@@ -30,7 +30,7 @@ const call = (id, name, input) => ({ type: 'tool_use', id, name, input });
 const route = (r) => `${r.model}/${r.effort}`;
 const haiku = { model: 'haiku', effort: 'low', reason: 'a quick look' };
 
-/** What the local router answers from now on: a route, and whether it called the work risky. */
+/** What the router answers from now on: a route, and whether it called the work risky. */
 const routerSays = (file, model, effort, risky = false) =>
   writeFileSync(file, JSON.stringify({ is_error: false, result: '', structured_output: { kind: 'routine', surface: 'one spot', risky, model, effort, reason: 'stand-in' }, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 }));
 

@@ -86,7 +86,7 @@ function holding(dir, word, under = '') {
   });
 }
 const DOOR = 'the garage door code is zebra-4417-quokka';
-const FILED = { op: 'add', type: 'fact', scope: 'global', topic: 'home', body: 'The garage door code is zebra-4417-quokka', turn: 1, quote: DOOR, keys: [] };
+const FILED = { op: 'add', kind: 'fact', scope: 'global', topic: 'garage-door-code', sentence: 'The garage door code is zebra-4417-quokka', turn: 1, quote: DOOR, keys: [] };
 
 test('a purge erases every turn and reply that says the memory, in any conversation — from the database, each backup with what its passes proposed; a spool left by an older sumo is named, not searched', () => {
   const s = sandbox();
@@ -113,8 +113,8 @@ test('a purge erases every turn and reply that says the memory, in any conversat
   assert.deepEqual(holding(s.home, 'quokka'), [], 'no file under the home holds the words');
   assert.deepEqual(s.sql((db) => db.prepare('SELECT text FROM user_turns ORDER BY id').all().map((r) => r.text)), ['and the bins go out on thursday', 'what day do the bins go out']);
   assert.deepEqual(s.sql((db) => db.prepare('SELECT text FROM replies ORDER BY id').all().map((r) => r.text)), ['Thursday for the bins, got it.', 'Thursday.']);
-  assert.match(s.sumo(['search', 'garage door code']).out, /^nothing in memory for: garage door code — nor in the conversations/);
-  assert.doesNotMatch(s.sumo(['search', 'garage door code']).out, /quokka/);
+  assert.equal(s.sumo(['search', 'garage door code']).out, 'nothing in memory for: garage door code\n');
+  assert.equal(s.sumo(['search', 'garage door code', '--turns']).out, 'nothing in the journal for: garage door code\n');
   for (const file of readdirSync(join(s.home, 'backups'))) {
     const copy = inCopy(join(s.home, 'backups', file), (db) => ({ turns: db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n, replies: db.prepare('SELECT COUNT(*) AS n FROM replies').get().n, ops: db.prepare('SELECT ops_json FROM extractions').all().map((r) => r.ops_json) }));
     assert.deepEqual(copy, { turns: 2, replies: 2, ops: [null] }, 'the copy lost the same rows, and what the pass proposed');
@@ -143,7 +143,7 @@ test('a purge takes no conversation that merely holds a short memory\'s few word
   const purged = s.sumo(['forget', 'm1', '--purge', '--yes']);
   assert.equal(purged.out, 'purged m1 — erased, not recoverable; no sentence of the user\'s was tied to it — sumo search --turns finds one if it is there\nother mentions may remain — find them: sumo search "<words>" --turns, erase one: sumo forget --purge t12\n');
   assert.deepEqual(counts(), [3, 3], 'every conversation is as it was');
-  assert.match(s.sumo(['search', 'migration plan backfill']).out, /t2 \[you said\]/);
+  assert.match(s.sumo(['search', 'migration plan backfill', '--turns']).out, /t2 \[you said\]/);
 });
 
 test('one turn or reply is erased for good by its id — sumo forget --purge t2 — shown first, from the backups too: how a mention the memory\'s purge left is taken out', () => {
@@ -174,7 +174,7 @@ test('one turn or reply is erased for good by its id — sumo forget --purge t2 
   assert.deepEqual(holding(s.home, 'quokka'), []);
   assert.deepEqual(s.sql((db) => db.prepare('SELECT text FROM user_turns').all().map((r) => r.text)), ['and the bins go out on thursday']);
   assert.deepEqual(s.sql((db) => db.prepare('SELECT text FROM replies ORDER BY id').all().map((r) => r.text)), ['Noted.', 'Thursday for the bins, got it.']);
-  assert.match(s.sumo(['forget', '--purge', 't99', '--yes']).err, /no turn t99 in the conversations/);
+  assert.match(s.sumo(['forget', '--purge', 't99', '--yes']).err, /no turn t99 in the journal/);
   assert.equal(s.sumo(['memory', 'check']).code, 0, 'the indexes still hold what is left');
 });
 
@@ -201,4 +201,19 @@ test('at a terminal, a purge lists each turn and reply that will go with the mem
   assert.match(row.out, /t2 · \d{4}-\d\d-\d\d · again: the garage door code is zebra-4417-quokka\nErase t2 for good, from every backup too\? Type t2 to confirm:/);
   assert.match(row.out, /purged t2 — erased, not recoverable/);
   assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n), 1);
+});
+
+test('a purge names what it does not search: the plans and exports sumo memory adopt wrote hold memory as it read then', () => {
+  const s = sandbox();
+  assert.match(s.sumo(['add', 'fact', DOOR]).out, /^saved m1 /);
+  mkdirSync(join(s.home, 'adopt'), { recursive: true });
+  writeFileSync(join(s.home, 'adopt', 'plan-2026-12-01.md'), `keep m1 fact garage-door-code | ${DOOR}\n`);
+  const purged = s.sumo(['forget', 'm1', '--purge', '--yes']);
+  assert.equal(purged.code, 0, purged.err);
+  assert.ok(purged.out.includes(`\nnot searched: the plans and the readable exports sumo memory adopt wrote (its database copies were cleaned) — delete them: rm -r ${join(s.home, 'adopt')}\n`), purged.out);
+  assert.deepEqual(holding(s.home, 'quokka'), ['adopt/plan-2026-12-01.md'], 'and only there are the words left');
+  // With no such folder, nothing is said of one.
+  rmSync(join(s.home, 'adopt'), { recursive: true });
+  s.sumo(['add', 'fact', DOOR]);
+  assert.doesNotMatch(s.sumo(['forget', 'm2', '--purge', '--yes']).out, /not searched/);
 });

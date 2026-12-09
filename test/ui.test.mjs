@@ -64,7 +64,7 @@ test('the screen: a box to type in, a working line with the user\'s own words, t
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();
     try {
-      add(db, { type: 'preference', body: 'Always squash before merging', now: NOW });
+      add(db, { type: 'rule', body: 'Always squash before merging', now: NOW });
       const first = gate();
       const second = gate();
       const { send, seen } = transport([
@@ -308,7 +308,7 @@ test('the screen is as wide as the window; Ctrl-C clears what is typed, then ask
     const db = openDb();
     try {
       const wide = 'Keep every line of the chat as wide as the window it is drawn in, however wide that window turns out to be';
-      add(db, { type: 'preference', body: 'Always squash before merging', now: NOW });
+      add(db, { type: 'rule', body: 'Always squash before merging', now: NOW });
       // Three passes that failed, as the ledger counts them: the block reads what the status reads.
       for (let n = 0; n < 3; n++) notePass(db, { ok: false, error: 'the model did not answer' });
       const events = new EventEmitter();

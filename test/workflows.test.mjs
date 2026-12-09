@@ -152,14 +152,14 @@ test('a gate that is broken or would hold back everything is refused when it is 
 test('a memory from before gates existed upgrades in place and keeps working', () => {
   const s = sandbox();
   teachPr(s);
-  s.sumo(['add', 'preference', 'be concise']);
+  s.sumo(['add', 'rule', 'be concise']);
   // Put the database back to the shape it had in the previous release.
   s.sql((db) => {
     db.exec('ALTER TABLE memories DROP COLUMN gate');
     db.exec('PRAGMA user_version = 3');
   });
 
-  assert.match(s.sumo(['search', 'concise']).out, /m2 .*be concise/, 'opening it migrates it; nothing is lost');
+  assert.match(s.sumo(['search', 'concise', '--type', 'rule']).out, /m2 .*be concise/, 'opening it migrates it; nothing is lost');
   assert.equal(s.sql((db) => db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
   assert.ok(decision(bash(s, 'gh pr create --fill')).deny, 'the old workflow still triggers by its cue');
   assert.match(s.sumo(['gate', 'm1', 'gh pr create']).out, /gates shell commands matching/);

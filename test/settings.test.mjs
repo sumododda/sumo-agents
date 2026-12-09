@@ -10,10 +10,10 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { modelStates, setModel } from '../src/catalog.mjs';
 import { createChat } from '../src/chat.mjs';
-import { getMeta, openDb } from '../src/db.mjs';
+import { getMeta, openDb, setMeta } from '../src/db.mjs';
 import { addServer, readConfig, removeServer } from '../src/mcp.mjs';
 import { REPO_ROOT } from '../src/paths.mjs';
-import { claudeCodeServers, nameFrom, runSettings, settingsPage } from '../src/settings.mjs';
+import { claudeCodeServers, nameFrom, settingsPage } from '../src/settings.mjs';
 import { runUi } from '../src/ui.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 import { fakeTty } from './fixtures/fake-tty.mjs';
@@ -44,16 +44,16 @@ const setting = (key) => {
     db.close();
   }
 };
-/** What the page waits on — a server's tools, a download — answered. */
+/** What the page waits on — a server's tools — answered. */
 const settle = () => new Promise((r) => setTimeout(r, 20));
-const page = (options = {}) => settingsPage({ toolsOf: async () => ['search', 'get_issue'], download: async () => ({ ok: true, line: 'model     downloaded' }), claude: () => [], ...options });
+const page = (options = {}) => settingsPage({ toolsOf: async () => ['search', 'get_issue'], claude: () => [], ...options });
 
 test('every setting is on one page, and a change made with the arrow keys is saved at once, what it was and is now said under the frame', async () => {
   await withHome(freshHome(), {}, async () => {
     const p = page();
     const screen = shown(p);
     assert.match(screen, /^╭─ settings ─+╮$/m, 'one framed page');
-    for (const row of ['Model', 'Effort', 'Spend notice', 'Notify', 'Screen', 'Smallest model', 'Budget', 'Time limit', 'Review', 'Advisor', 'Filed by', 'Local model', 'Sandbox', 'Network', 'New ones go in', 'Haiku', 'Fable', 'Discover', '\\+ add a server']) {
+    for (const row of ['Model', 'Effort', 'Spend notice', 'Notify', 'Screen', 'Smallest model', 'Budget', 'Time limit', 'Review', 'Advisor', 'Sorted by', 'Scorecard', 'Filed by', 'Sandbox', 'Network', 'New ones go in', 'Haiku', 'Fable', 'Discover', '\\+ add a server']) {
       assert.match(screen, new RegExp(`│ [› ] ${row}`), `${row} is on it`);
     }
     assert.match(screen, /↑↓ move · ←→ change · enter edit · ⌫ default · esc close/, 'and the keys, once');
@@ -334,7 +334,7 @@ test('sumo config without a terminal prints the settings, --json as one object; 
     [['models', 'discover'], /is set on the settings page now/],
     [['mcp', 'add', 'x', '--url', 'https://x.example.com/mcp'], /an MCP server \(add\) is set on the settings page now/],
     [['mcp', 'allow', 'x', 'all'], /an MCP server \(allow\) is set on the settings page now/],
-    [['setup', '--no-link', '--model-source', 'https://example.com'], /the local model's address \(Memory › Local model\)/],
+    [['setup', '--no-link', '--model-source', 'https://example.com'], /--model-source is no longer taken: Sumo has no local model now/],
   ]) {
     const run = s.sumo(args);
     assert.equal(run.code, 2, `${args.join(' ')} is a command line that is no longer right`);
@@ -458,60 +458,73 @@ test('the smallest model a job may run on is any model a job runs on: → reache
   });
 });
 
-test('a new local model is downloaded first: the one in use stays until it is here, and one that never comes changes nothing', async () => {
+test("the model that sorts for routing and the one that files memory are picked from the models that are on: cheapest until one is picked, Cursor's shown and passed over with why", async () => {
   await withHome(freshHome(), {}, async () => {
-    let finish;
-    const asked = [];
-    const p = page({ download: (url) => (asked.push(url), new Promise((r) => (finish = r))) });
-    onRow(p, 'Local model');
-    p.key('enter');
-    p.paste('https://example.com/org/repo/resolve/main/Other-8B.gguf');
-    p.key('enter');
-    assert.deepEqual(asked, ['https://example.com/org/repo/resolve/main/Other-8B.gguf']);
-    assert.equal(setting('model.url'), null, 'not stored while it downloads');
-    assert.match(shown(p), /downloading Other-8B… — the model in use stays until it is here/);
-    finish({ ok: false, line: 'could not download the router model from https://example.com/…: GET → HTTP 404' });
-    await settle();
-    assert.equal(setting('model.url'), null, 'nor after a download that failed');
-    assert.match(shown(p), /✗ could not download the router model/);
-    assert.match(shown(p), /Local model\s+Qwen3-4B-Q4_K_M/, 'the row says the one in use');
-    assert.deepEqual(p.summary(), [], 'nothing changed');
+    const db = openDb();
+    setModel(db, 'composer', true);
+    setModel(db, 'fable', false);
+    db.close();
+    const p = page();
+    onRow(p, 'Sorted by');
+    assert.match(shown(p), /› Sorted by\s+‹ cheapest ›\s+cheapest · haiku · composer \(Cursor\) · sonnet · opus\s+│/, 'every model that is on, the one that cannot take the question marked with why');
+    assert.match(shown(p).replace(/\s+/g, ' '), /the model that sorts a job or a turn on auto — its kind, its size, whether it is risky — before a route is picked — cheapest: the cheapest that is on, haiku now · Cursor's cannot be picked: they hold an answer to no schema/);
+    p.key('right');
+    assert.equal(setting('route.model'), 'haiku');
+    p.key('right');
+    assert.equal(setting('route.model'), 'sonnet', "→ steps over Cursor's model");
+    assert.match(shown(p), /✓ saved · sorted by: haiku → sonnet · from the next job or turn on auto/);
+    press(p, 'down', 'up');
+    assert.match(shown(p).replace(/\s+/g, ' '), /default cheapest \(⌫\) · the model that sorts .* — cheapest: the cheapest that is on, haiku now/, 'the hint says which model cheapest would be, not the one picked');
+    onRow(p, 'Sonnet');
+    p.key('left');
+    assert.match(shown(p), /✗ sonnet is the model that sorts work for routing — pick another there first/);
+    onRow(p, 'Sorted by');
+    p.key('backspace');
+    assert.equal(setting('route.model'), 'cheapest', '⌫ puts it back: no model picked');
+
+    onRow(p, 'Filed by');
+    assert.match(shown(p), /› Filed by\s+‹ cheapest ›\s+cheapest · haiku · composer \(Cursor\) · sonnet · opus · off\s+│/);
+    p.key('left');
+    assert.equal(setting('memory.model'), 'off', 'memory can also be filed by nothing');
+    p.key('left');
+    assert.equal(setting('memory.model'), 'opus');
+    onRow(p, 'Scorecard');
+    p.key('right');
+    assert.equal(setting('route.scorecard'), 'off');
+    assert.match(shown(p), /✓ saved · scorecard: on → off · from the next chat/);
+    p.key('escape');
+    assert.deepEqual(p.summary(), ['scorecard on → off', 'filed by cheapest → opus']);
   });
 });
 
-test('sumo config closed while a model downloads says so, and waits for it rather than leaving the terminal silent', async () => {
+test('a model that is on and not known to hold an answer to a schema is shown among the choices and passed over, with why', async () => {
   await withHome(freshHome(), {}, async () => {
-    const tty = fakeTty({ columns: 100, rows: 40 });
-    const said = [];
-    const write = tty.stdout.write.bind(tty.stdout);
-    tty.stdout.write = (frame, ...rest) => (said.push(String(frame)), write(frame, ...rest));
-    let finish;
-    const ran = runSettings({ stdin: tty.stdin, stdout: tty.stdout, download: () => new Promise((r) => (finish = r)), claude: () => [] });
-    // Each key waits for the screen it leads to, by the clock: on CI's slower machine a frame came later than the next key,
-    // which went past the row or pasted before the field was open, and no download ever began.
-    const until = async (seen, ms = 10_000) => {
-      for (const end = Date.now() + ms; Date.now() < end && !seen(); ) await new Promise((r) => setTimeout(r, 10));
-      return seen();
-    };
-    await until(() => /Local model/.test(tty.screen()));
-    for (let i = 0; i < 30 && !/› Local model/.test(tty.screen()); i++) {
-      const before = tty.screen();
-      await tty.type(DOWN);
-      await until(() => tty.screen() !== before, 2000);
-    }
-    assert.match(tty.screen(), /› Local model/);
-    const row = tty.screen();
-    await tty.type('\r');
-    await until(() => tty.screen() !== row);
-    await tty.type('\x1b[200~https://example.com/m/Other-8B.gguf\x1b[201~');
-    await until(() => /Other-8B\.gguf/.test(tty.screen()));
-    await tty.type('\r');
-    assert.ok(await until(() => /downloading Other-8B/.test(tty.screen())), tty.screen());
-    await tty.type(ESC);
-    await until(() => said.some((s) => /still downloading/.test(s)));
-    assert.ok(said.some((s) => /still downloading Other-8B — the model in use stays until it is here; Ctrl-C stops it and changes nothing/.test(s)), said.join(''));
-    finish({ ok: true, line: 'model     /m/Other-8B.gguf (8 B, downloaded)' });
-    assert.deepEqual(await ran, ['saved: local model Qwen3-4B-Q4_K_M → Other-8B'], 'said once it is here');
+    const db = openDb();
+    setMeta(db, 'models.listed', JSON.stringify({ claude: [{ id: 'claude-opus-4-6', label: 'Claude Opus 4.6', efforts: ['low', 'medium', 'high', 'max'] }, { id: 'claude-opus-4-8', label: 'Claude Opus 4.8', efforts: ['low', 'medium', 'high', 'max'], schema: true }], cursor: [] }));
+    for (const m of ['claude-opus-4-6', 'claude-opus-4-8']) setModel(db, m, true);
+    for (const m of ['sonnet', 'opus', 'fable']) setModel(db, m, false);
+    db.close();
+    const p = page();
+    onRow(p, 'Sorted by');
+    assert.match(shown(p, { columns: 140 }), /› Sorted by\s+‹ cheapest ›\s+cheapest · haiku · claude-opus-4-8 · claude-opus-4-6 \(no schema\)\s+│/);
+    press(p, 'right', 'right');
+    assert.equal(setting('route.model'), 'claude-opus-4-8');
+    p.key('right');
+    assert.equal(setting('route.model'), 'cheapest', '→ steps over the one that cannot take the question, round to the start');
+  });
+});
+
+test('a pick an older sumo stored, or one switched off since, shows as cheapest on the page', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const db = openDb();
+    setMeta(db, 'config.memory.model', 'local');
+    setMeta(db, 'config.route.model', 'fable');
+    setModel(db, 'fable', false);
+    db.close();
+    const p = page();
+    assert.match(shown(p), /Sorted by\s+‹ cheapest ›/);
+    assert.match(shown(p), /Filed by\s+‹ cheapest ›/);
+    assert.doesNotMatch(shown(p), /local|Local/, 'nothing of the local model is on the page');
   });
 });
 

@@ -1,8 +1,8 @@
-import { EFFORTS, effortOn, effortsOf, ladderRank, modelId, MODELS, NAMED, sameModel, splitRoute, usableJobModels, usableModels } from './catalog.mjs';
+import { EFFORTS, effortOn, effortsOf, ladderRank, modelId, MODELS, NAMED, NONE_ASKABLE, pickedModel, sameModel, splitRoute, usableJobModels, usableModels } from './catalog.mjs';
 import { getMeta } from './db.mjs';
 import { activeScorecard, costSource, routeScore, savedScorecard, scorecardFault } from './scorecard.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
-import { callLocalModel, costOf } from './model.mjs';
+import { callModel, costOf, failure, logRun } from './model.mjs';
 import { UsageError } from './memory.mjs';
 import { elapsed } from './text.mjs';
 
@@ -23,7 +23,7 @@ const SURFACES = ['one spot', 'a few files', 'many interacting parts'];
  * Each router prompt: who is being routed, the kinds to sort the work into, and the rule from kind and surface to a route.
  * With a scorecard saved (src/scorecard.mjs) the same prompt is asked for the sorting alone, and code picks the route
  * (`pickRoute`); with none, the router still chooses by the rule, as it always has. The rule stays in the prompt either way:
- * measured on the router probe (Nov 18 2026), a prompt without it made the local model call a one-function change
+ * measured on the router probe (Nov 18 2026, on the 4B model that sorted then), a prompt without it had a one-function change called
  * "many interacting parts" and risky, and the same prompt with it sorted the change as routine, in one spot.
  */
 const JOB_KINDS =
@@ -41,13 +41,16 @@ const RULE = [['mechanical', 'haiku'], ['routine', 'sonnet'], ['hard', 'opus'], 
 function modelRule(models) {
   const may = MODELS.filter((m) => models.includes(m));
   if (may.length === 0) return '';
-  const nearest = (m) => {
-    const at = MODELS.indexOf(m);
-    return MODELS.slice(at).find((x) => may.includes(x)) ?? MODELS.slice(0, at).reverse().find((x) => may.includes(x));
-  };
+  const nearest = (m) => nearestOn(may, m);
   const kinds = new Map();
   for (const [kind, model] of RULE) kinds.set(nearest(model), [...(kinds.get(nearest(model)) ?? []), kind]);
   return ` Model follows kind: ${[...kinds].map(([model, of]) => `${model} for ${of.join(' and ')}`).join(', ')}.`;
+}
+
+/** A kind's own model in the rule where it is among `may`, else the nearest one up that is, else the nearest down. */
+function nearestOn(may, model) {
+  const at = MODELS.indexOf(model);
+  return MODELS.slice(at).find((x) => may.includes(x)) ?? MODELS.slice(0, at).reverse().find((x) => may.includes(x));
 }
 
 const ROUTER_SYSTEM = (models) =>
@@ -133,14 +136,19 @@ function runOf(model, effort) {
 }
 
 /**
- * Each route with no price, priced at most as the nearest effort above it on the same model that has one: more thought never
- * costs less. A board that prices only a model's high effort so never makes its low one look dearer — nor any route cheaper.
+ * More thought never costs less: each route priced at most as the cheapest effort above it on the same model. One with no
+ * price takes that bound, so a board that prices only a model's high effort never makes its low one look dearer; one priced
+ * above it is brought down to it, so a board whose medium costs more than its high — or a ledger's handful of jobs — never
+ * makes the higher effort the cheaper route. Nothing is made cheaper than a price above it says, and no route dearer.
  */
 function boundedFromAbove(routes) {
   return routes.map((r) => {
-    if (r.price) return r;
-    const above = routes.filter((o) => o.model === r.model && o.price && effortRank(o.effort) > effortRank(r.effort)).sort((a, b) => effortRank(a.effort) - effortRank(b.effort))[0];
-    return above ? { ...r, price: { cost: above.price.cost, per: `${above.price.per} at most (what ${above.effort} costs)`, bound: true } } : r;
+    const above = routes
+      .filter((o) => o.model === r.model && o.price && effortRank(o.effort) > effortRank(r.effort))
+      .sort((a, b) => a.price.cost - b.price.cost || effortRank(a.effort) - effortRank(b.effort))[0];
+    if (!above || (r.price && r.price.cost <= above.price.cost)) return r;
+    const per = above.price.bound ? above.price.per : `${above.price.per} at most (what ${above.effort} costs)`;
+    return { ...r, price: { cost: above.price.cost, per, bound: true } };
   });
 }
 
@@ -149,11 +157,44 @@ function boundedFromAbove(routes) {
  * one that has one — an unknown cost is never taken for a low one, nor does it make the others' prices count for nothing — and
  * on equal prices, or with none, the lower rung: the model lower on the job ladder, then the lower effort. A price that is only
  * a bound ("at most what high costs") ranks after the same price measured: the bound is that very route's, and the route it was
- * measured on is the one the source scored — a model scored only at high is not run at low on that score.
+ * measured on is the one the source scored — a model scored only at high is not run at low on that score. A route the
+ * sources scored themselves, whose price alone is a bound, is no such borrowing: level in price, the lower effort is taken.
  */
 function cheapest(routes) {
-  const byPrice = (a, b) => (a.price && b.price ? a.price.cost - b.price.cost || Number(Boolean(a.price.bound)) - Number(Boolean(b.price.bound)) : a.price ? -1 : b.price ? 1 : 0);
+  const borrowed = (r) => Number(Boolean(r.price.bound) && !r.on?.own);
+  const byPrice = (a, b) => (a.price && b.price ? a.price.cost - b.price.cost || borrowed(a) - borrowed(b) : a.price ? -1 : b.price ? 1 : 0);
   return [...routes].sort((a, b) => byPrice(a, b) || compareRoutes(a, b))[0];
+}
+
+/**
+ * The routes a pick is made among, from the effort at `at` up to the one at `top` (places in `EFFORTS`), each with what the
+ * scorecard says of it: one route per run (`runOf`) — Composer at the floor's effort, and only the efforts a model takes, since
+ * Grok's max would be its xhigh said again. A model that takes none at the floor or above stays in at its top effort, as it
+ * would be asked (`effortOn`): left out, the best-scored route vanished from a larger ask's pool, and with only such models on
+ * there was no route at all. A route no source scores is not among them.
+ */
+function routesFrom(card, usable, at, top) {
+  const efforts = (model) => {
+    const takes = effortsOf(model);
+    if (!takes) return [EFFORTS[at]];
+    const from = EFFORTS.slice(at, top + 1).filter((effort) => takes.includes(effort));
+    if (from.length > 0) return from;
+    // Nothing at or under the cap either (a model of xhigh and max, on a first attempt): its lowest, the nearest it takes.
+    const under = takes.filter((effort) => EFFORTS.indexOf(effort) <= top).slice(-1);
+    return under.length > 0 ? under : takes.slice(0, 1);
+  };
+  return usable.flatMap((model) => efforts(model).map((effort) => ({ model, effort, on: routeScore(card, model, effort, EFFORTS) }))).filter((r) => r.on);
+}
+
+/**
+ * What a pick would price each route at — `{ model, effort, price }`, `price` null where a route has none — over `usable`, from
+ * the `lowest` effort to the `highest`, with the `ledger` or without: the very prices `pickRoute` chooses by, for a look at them
+ * alone. Pure.
+ */
+export function routePrices({ card, usable, ledger = null, highest = null, lowest = null }) {
+  const top = highest ? EFFORTS.indexOf(highest) : EFFORTS.length - 1;
+  const source = costSource(routesFrom(card, usable, 0, top).map((r) => r.on));
+  return boundedFromAbove(priceRoutes(routesFrom(card, usable, Math.min(lowest ? EFFORTS.indexOf(lowest) : 0, top), top), ledger, card, source)).map(({ model, effort, price }) => ({ model, effort, price: price ?? null }));
 }
 
 /**
@@ -179,22 +220,11 @@ export function pickRoute({ card, usable, kind, surface, risky = false, hardens 
   // after it, a reviewer picked at low for its score was moved to a medium that scored under the job it judged.
   const start = Math.min(lowest ? EFFORTS.indexOf(lowest) : 0, top);
   const floor = Math.max(start, Math.min(EFFORTS.indexOf(SURFACE_EFFORT[surface] ?? 'low') + (risky ? 1 : 0), top));
-  // One route per run (`runOf`): Composer at the floor's effort, and only the efforts a model takes — Grok's max would be its xhigh said again.
-  // A model that takes none at the floor or above stays in at its top effort, as it would be asked (`effortOn`): left out, the
-  // best-scored route vanished from a larger ask's pool, and with only such models on there was no route at all.
-  const efforts = (model, at) => {
-    const takes = effortsOf(model);
-    if (!takes) return [EFFORTS[at]];
-    const from = EFFORTS.slice(at, top + 1).filter((effort) => takes.includes(effort));
-    if (from.length > 0) return from;
-    // Nothing at or under the cap either (a model of xhigh and max, on a first attempt): its lowest, the nearest it takes.
-    const under = takes.filter((effort) => EFFORTS.indexOf(effort) <= top).slice(-1);
-    return under.length > 0 ? under : takes.slice(0, 1);
-  };
   const avoided = new Set(avoid.map((route) => runOf(...splitRoute(route))));
-  const routesAt = (at) => usable.flatMap((model) => efforts(model, at).map((effort) => ({ model, effort, on: routeScore(card, model, effort, EFFORTS) }))).filter((r) => r.on);
+  const routesAt = (at) => routesFrom(card, usable, at, top);
   // One source's costs for the whole pick, whatever the floor: the one that prices the most of the routes this job may take.
   const source = costSource(routesAt(0).map((r) => r.on));
+  const pricedAt = (at) => boundedFromAbove(priceRoutes(routesAt(at), ledger, card, source));
   const isAvoided = (r) => avoided.has(runOf(r.model, r.effort));
   const climbs = (r) => above === null || byScore(r.on.score, above.score + RETRY_GAIN) >= 0 || (r.effort === above.effort && byScore(r.on.score, above.score) > 0);
   // The runs the job has failed on already — the attempt retried, where the caller names its model, and every attempt before it
@@ -213,7 +243,7 @@ export function pickRoute({ card, usable, kind, surface, risky = false, hardens 
   let fell = null;
   let lastPool = [];
   for (let at = start; at <= floor; at += 1) {
-    const pool = boundedFromAbove(priceRoutes(routesAt(at), ledger, card, source));
+    const pool = pricedAt(at);
     if (pool.length === 0) return null;
     lastPool = pool;
     if (pick && byScore(pick.on.score, bar) > 0) [bar, raisedBy] = [pick.on.score, pick];
@@ -234,7 +264,7 @@ export function pickRoute({ card, usable, kind, surface, risky = false, hardens 
   // with haiku/medium at 0.71 there to take).
   let under = [];
   if (atLeast !== null && above === null && clear.length === 0 && floor > start) {
-    const wide = boundedFromAbove(priceRoutes(routesAt(start), ledger, card, source)).filter((r) => !isTried(r));
+    const wide = pricedAt(start).filter((r) => !isTried(r));
     const reach = wide.filter((r) => byScore(r.on.score, bar) >= 0);
     const open = reach.filter((r) => !isAvoided(r));
     under = open.length > 0 ? open : reach;
@@ -301,10 +331,19 @@ export function ledgerCost(db, agent) {
 }
 
 /**
- * Prices each route for picking, in one unit. With a `ledger` (`ledgerCost`), what a job costs: what a job done on the route
- * has cost; else the benchmarks' cost of one of their tasks scaled to the size of Sumo's jobs — by how the routes the ledger has
- * priced compare with what the benchmarks say of them — so a dearer effort or model stays dearer; else the typical job's
- * tokens at the model's prices. Without one, what a benchmark task costs. A benchmark's cost is one `source`'s
+ * Prices each route for picking, in one unit. With a `ledger` (`ledgerCost`), what a job costs: the benchmarks' cost of one of
+ * their tasks scaled to the size of Sumo's jobs — by how the routes the ledger has priced compare with what the benchmarks say
+ * of them — so a dearer effort or model stays dearer; where the benchmarks price no such route, what a job done on the route
+ * has cost; else the typical job's tokens at the model's prices. The benchmarks come first because they ran every route on the
+ * same tasks: a route's own jobs are whatever work happened to be sent there, and read route by route they priced the owner's
+ * opus at high effort ($1.54 a job, five jobs, small fixes among them) under sonnet at high ($1.93, two jobs, one a lint
+ * clean-up of 145 requests) and under opus at medium — so routine work in many parts, and hard work in a few files, went to
+ * opus at high effort as "the cheapest" (Dec 8 2026). The ledger says how big this user's jobs are, never which route is
+ * cheaper. And a route's own jobs never price it under the benchmarks' say of the same model: where the source prices a lower
+ * effort of it, an effort the source does not price costs at least that (its own jobs, or the typical job, where they say
+ * more); where the source prices only efforts above it, it is left without a price here and takes theirs as a bound
+ * (`boundedFromAbove`). Read raw beside scaled prices, sonnet's own $0.60 at high sat under its $0.20 bound at low as $0.03
+ * "typical" at medium, and mechanical work in one spot went to medium. Without a ledger, what a benchmark task costs. A benchmark's cost is one `source`'s
  * (`costSource`), never the first that has one for each route: a task on one board is not a task on another, and read that
  * way the order the sources were written in moved 13 of 24 picks. A route that source does not price has none here. A price
  * that is not above zero is none. `routes` are `{ model, effort, on }`; the scale is taken over every route the ledger has
@@ -328,11 +367,23 @@ function priceRoutes(routes, ledger, card, source) {
     const n = ledger.requests > 0 ? ledger.requests : 1;
     return n * costOf(modelId(model), { input_tokens: Math.max(0, t.input - t.cached - t.written) / n, cache_read_input_tokens: t.cached / n, cache_creation_input_tokens: t.written / n, output_tokens: t.output / n });
   };
+  const scaled = `a job, from the benchmarks scaled to the ledger's (×${scale?.toPrecision(2)})`;
+  // What the source says of the model's other efforts, scaled: the efforts it prices above this one, and the dearest below.
+  const others = (r) => {
+    const at = effortRank(r.effort);
+    const costs = (effortsOf(r.model) ?? []).filter((e) => e !== r.effort).map((e) => [effortRank(e), benchmark(routeScore(card, r.model, e, EFFORTS))]).filter(([, cost]) => cost > 0);
+    return { above: costs.some(([rank]) => rank > at), below: Math.max(0, ...costs.filter(([rank]) => rank < at).map(([, cost]) => cost * scale)) };
+  };
   return routes.map((r) => {
+    if (benchmark(r.on) > 0 && scale !== null) return { ...r, price: priced(benchmark(r.on) * scale, scaled) };
+    const beside = scale === null ? { above: false, below: 0 } : others(r);
+    // Priced above by the benchmarks: theirs is the bound, in their unit, and nothing of the route's own is set beside it.
+    if (beside.above) return { ...r, price: null };
     const mine = ledger.own.get(runOf(r.model, r.effort));
-    if (mine) return { ...r, price: priced(mine.cost, `a job, by its ${mine.jobs} done in the ledger`) };
-    if (benchmark(r.on) > 0 && scale !== null) return { ...r, price: priced(benchmark(r.on) * scale, `a job, from the benchmarks scaled to the ledger's (×${scale.toPrecision(2)})`) };
-    return { ...r, price: priced(typical(r.model), "a job, the ledger's typical one at its prices") };
+    const said = mine ? priced(mine.cost, `a job, by its ${mine.jobs} done in the ledger`) : priced(typical(r.model), "a job, the ledger's typical one at its prices");
+    // Above every effort the benchmarks price: at least what the dearest of those costs.
+    if (beside.below > (said?.cost ?? 0)) return { ...r, price: { cost: beside.below, per: `${scaled} at least (what a lower effort costs)`, bound: true } };
+    return { ...r, price: said };
   });
 }
 
@@ -513,7 +564,7 @@ const CHAT_ROUTER_SYSTEM = (models) =>
  * The turn as the router reads it: with no model's name in it. The router answers with a model's name, and one typed in the
  * turn was taken for the answer or the task — "bruh haiku low?" was a request for a haiku, "use opus for this" was opus,
  * "answer fable max" was fable at max. Fencing the turn in tags and telling the router it is data moved none of these, and
- * moved two ordinary turns of twelve (probed on the local model, Nov 29 2026), so the prompt stays as it was and the name
+ * moved two ordinary turns of twelve (probed Nov 29 2026, on the 4B model that sorted then), so the prompt stays as it was and the name
  * is not shown: a turn that names no model reads exactly as before.
  */
 function chatRouterPrompt(db, { project, text }, { classify = false } = {}) {
@@ -537,21 +588,56 @@ export function jobModels(db, { claude = false } = {}) {
   return above.length > 0 ? above : usable;
 }
 
+/** The model that sorts work for routing — its kind, its surface, whether it is risky: `route.model`, else the cheapest that is on. Null when none can. */
+export const sortingModel = (db) => pickedModel(db, 'route.model');
+/** A sorting's row in the ledger of model runs, and what a stand-in is told is asking. */
+const ROUTE_KIND = 'route';
+/**
+ * How long a sorting may take: it is asked once, with no second request, and a turn or a job does not wait three minutes
+ * on a model that is overloaded before it starts. A sorting of a few hundred tokens answers in a second or two.
+ */
+export const SORT = { ms: 15_000 };
+
+/**
+ * What work is taken to be when it could not be sorted — no model on that can sort, no credential for one, or a sorter
+ * that was overloaded, limited or too slow: routine, in a few files, and the route picked for that as for any sorting — by
+ * the rule's model for routine work (`rule`, the models it may name) or, with a scorecard, by code. A job so routed is
+ * marked risky by its caller, so that it is reviewed: nobody looked at what it touches. `why` is said in the route's reason.
+ */
+function unsorted(why, rule) {
+  const model = rule ? nearestOn(MODELS.filter((m) => rule.includes(m)), 'sonnet') : undefined;
+  return { ok: true, unsorted: true, kind: 'routine', surface: 'a few files', risky: false, model, effort: SURFACE_EFFORT['a few files'], reason: `not sorted — ${why}: taken as routine, in a few files` };
+}
+
 const askRouter = (db, { agent, project, task, title, retryOf }, { classify = false } = {}) =>
   askFor(db, (agent === 'scout' ? SCOUT_ROUTER_SYSTEM : ROUTER_SYSTEM)(jobModels(db, { claude: true })), routerPrompt(db, { agent, project, task, title, retryOf }, { classify }), jobModels(db, { claude: !classify }), { classify });
 
-async function askFor(db, system, prompt, models = usableModels(db), { classify = false } = {}) {
+/**
+ * The sorting model asked once: `{ ok, kind, surface, risky, model, effort, reason }`, or `{ ok: false, error }` when it could
+ * not be asked or did not answer — and `outside` when it answered what the schema does not allow, which is no outage. `run`
+ * is the call's row in the ledger, where one was made; `sessionId` is the conversation it is for, so `sumo cost --project`
+ * finds it. Throws only where there is no model to route to at all.
+ */
+async function askFor(db, system, prompt, models = usableModels(db), { classify = false, sessionId = null } = {}) {
   const usable = models;
   if (usable.length === 0 && usableJobModels(db).length > 0) throw new UsageError("no Claude model is on, and without a scorecard the router picks among Claude's alone — turn one on under API models, on the settings page (sumo config), or name a model: /model <name>");
   if (usable.length === 0) throw new UsageError(cannotRun(db) ?? 'no model is on — turn one on under API models, on the settings page (sumo config)');
-  const result = await callLocalModel(db, { system, prompt, schema: classify ? CLASSIFY_SCHEMA : routerSchema(usable) });
-  if (!result.ok) return { ok: false, error: result.error };
+  // The sorting model (`route.model`, else the cheapest that is on) is asked: a paid call, and a row of the ledger whatever came back.
+  const sorter = sortingModel(db);
+  // Once, and not for long (`SORT`): what the work waits on is the route, and a sorter that is down is routed round, not waited for.
+  const result = sorter === null ? failure(NONE_ASKABLE) : await callModel(db, { system, prompt, schema: classify ? CLASSIFY_SCHEMA : routerSchema(usable), model: sorter, kind: ROUTE_KIND, timeoutMs: SORT.ms, retries: 0 });
+  let run = null;
+  if (sorter !== null) {
+    logRun(db, { kind: ROUTE_KIND, model: sorter, result, note: result.ok ? 'ok' : result.error, now: new Date().toISOString(), sessionId });
+    run = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+  }
+  if (!result.ok) return { ok: false, error: result.error, run };
   const { kind, surface, model, effort, reason, risky } = result.data ?? {};
   // The same pairing the schema enforces, checked again: a backend without grammar support can still answer anything.
   const fits = classify ? KINDS.includes(kind) && SURFACES.includes(surface) : usable.includes(model) && EFFORTS.includes(effort);
-  if (!fits || typeof reason !== 'string' || !reason.trim()) return { ok: false, error: `the router answered outside its schema: ${JSON.stringify(result.data)}` };
+  if (!fits || typeof reason !== 'string' || !reason.trim()) return { ok: false, outside: true, error: `the router answered outside its schema: ${JSON.stringify(result.data)}`, run };
   // Whether the work touches security, credentials, money, migrations or concurrency: kept, so such work is reviewed. Only a plain yes is one.
-  return { ok: true, kind, surface, model, effort, reason: reason.replace(/\s+/g, ' ').trim(), risky: risky === true };
+  return { ok: true, kind, surface, model, effort, reason: reason.replace(/\s+/g, ' ').trim(), risky: risky === true, run };
 }
 
 // Routes compared on one scale: by model first, weakest to strongest as the job ladder lists them (`modelLadder`), then by effort.
@@ -663,7 +749,7 @@ export function explainRoute(db, { kind, surface, risky = false }) {
   const { card, rule } = routingBy(db, pool);
   const auto = routingBy(db, usableJobModels(db), 'auto');
   const said = (who, by, pick) => `${who}: ${by.card ? (pick ? `${pick.model}/${pick.effort} — ${pick.why}` : 'no route: the scorecard scores none of its models') : `${by.rule} — the router chooses, among Claude's models`}`;
-  if (!card && !auto.card) return [`${rule} — the router chooses, among Claude's models; /scorecard, in a chat, writes one`];
+  if (!card && !auto.card) return [`${rule} — the router chooses, among Claude's models; sumo scorecard write, or /scorecard in a chat, writes one`];
   const ask = { kind, surface, risky };
   const job = card && (pickRoute({ card, usable: startsOf(pool, 'worker'), ...ask, highest: 'high', ledger: ledgerCost(db, 'worker') }) ?? pickRoute({ card, usable: pool, ...ask, highest: 'high', ledger: ledgerCost(db, 'worker') }));
   const turn = auto.card && pickRoute({ card: auto.card, usable: usableJobModels(db), ...ask, ledger: ledgerCost(db, 'worker') });
@@ -684,9 +770,10 @@ function chainBefore(db, prev) {
 }
 
 /**
- * Chooses a job's model and effort: the local router is asked — every job, every retry, no exceptions — and
- * `routePolicy` holds its answer to a few rules. A router that cannot answer refuses the job, with no default
- * to fall back to. A retry tells the router what the previous attempt ran on and how it ended; the models it
+ * Chooses a job's model and effort: the router is asked — every job, every retry, no exceptions — and
+ * `routePolicy` holds its answer to a few rules. A router that could not be asked, or did not answer in the time it has
+ * (`SORT`), refuses nothing: the job is routed unsorted — as routine work in a few files, marked risky so that it is
+ * reviewed — and its reason says so and why (`unsorted`); only an answer the schema does not allow refuses the job. A retry tells the router what the previous attempt ran on and how it ended; the models it
  * may pick are the ones that are on (`sumo models`). Then the policy: a worker's first attempt starts on
  * opus, not fable, and no first attempt runs above high effort; a retry of a job that failed or drew enough
  * Important findings runs at least one step above it — the next model up, or on the top one a higher effort —
@@ -700,8 +787,11 @@ export async function chooseRoute(db, { agent, project, task, title, retryOf, re
   // among Claude's models, as it always has.
   const pool = jobModels(db);
   const { card, rule } = routingBy(db, pool);
-  const routed = await askRouter(db, { agent, project, task, title, retryOf }, { classify: card !== null });
-  if (!routed.ok) throw new UsageError(`the router failed: ${routed.error} — no job was created`);
+  const asked = await askRouter(db, { agent, project, task, title, retryOf }, { classify: card !== null });
+  // An answer the schema does not allow is a fault to be seen, and refuses the job; a sorter that could not be asked or did
+  // not answer is an outage, and the job is routed all the same (`unsorted`).
+  if (!asked.ok && asked.outside) throw new UsageError(`the router failed: ${asked.error} — no job was created`);
+  const routed = asked.ok ? asked : unsorted(asked.error, card ? null : jobModels(db, { claude: true }));
   const first = retryOf === undefined || retryOf === null;
   const prev = jobRoute(db, retryOf);
   // A retry on the scorecard goes to a route that scores clearly more than the attempt retried, never back to that one.
@@ -721,13 +811,34 @@ export async function chooseRoute(db, { agent, project, task, title, retryOf, re
   const pick = (usable) => pickRoute({ card, usable, kind: routed.kind, surface: routed.surface, risky: routed.risky, hardens: agent !== 'scout', highest: first ? 'high' : null, lowest, avoid, tried, ledger: ledgerCost(db, agent), above, atLeast });
   const scored = card && (pick(starts) ?? pick(pool));
   // A scorecard read and no route picked is a refusal, never the router's sorting passed on as a route: it names no model.
-  if (card && !scored) throw new UsageError(`no model can run here: the scorecard scores no route this job may take, on ${pool.join(', ')} — /scorecard, in a chat, writes it again, or turn another model on under API models, on the settings page (sumo config) — no job was created`);
+  if (card && !scored) throw new UsageError(`no model can run here: the scorecard scores no route this job may take, on ${pool.join(', ')} — sumo scorecard write, or /scorecard in a chat, writes it again, or turn another model on under API models, on the settings page (sumo config) — no job was created`);
   const chosen = scored ? { ...routed, model: scored.model, effort: scored.effort } : routed;
   // A floor naming a model that is on the ladder no longer cuts nothing (`jobModels`), and is said, not held in silence.
   const floor = jobFloor(db);
   const held = ladderRank(floor) >= 0;
   const { model, effort, policy } = routePolicy({ agent, routed: chosen, retryOf: prev, reviews: judged, usable: card ? usableJobModels(db) : usableModels(db), floor: held ? floor : null, climbed: Boolean(scored) && above !== null, asStrong: Boolean(scored), by: scored ? 'scorecard' : 'router' });
-  return { model, effort, reason: `router: ${routed.reason}${scored ? `; scorecard: ${scored.why}` : `; ${rule}`}${policy ? `; policy: ${policy}` : ''}${held ? '' : `; jobs.floor is ${floor}, which is not on the job ladder now (sumo models): no floor is held`}`, risky: routed.risky };
+  // Work nobody sorted is reviewed as risky work is: nobody looked at what it touches.
+  const said = `${routed.reason}${routed.unsorted ? ', and marked risky so that it is reviewed' : ''}`;
+  const route = { model, effort, reason: `router: ${said}${scored ? `; scorecard: ${scored.why}` : `; ${rule}`}${policy ? `; policy: ${policy}` : ''}${held ? '' : `; jobs.floor is ${floor}, which is not on the job ladder now (sumo models): no floor is held`}`, risky: routed.unsorted ? true : routed.risky };
+  if (asked.run !== null && asked.run !== undefined) sortings.set(route, asked.run);
+  return route;
+}
+
+/** The ledger row of the sorting behind a route `chooseRoute` gave: beside the route, never in it — a route is its model, effort, reason and risk. */
+const sortings = new WeakMap();
+
+/** What a sorting's row carries for the job it routed (`sortingOf`): the job's own stand-in session, as `sumo cost` reads it. */
+const sortedFor = (jobId) => `job:j${jobId}`;
+
+/**
+ * A job's sorting, made before the job was, set down as that job's in the ledger once the job is there: `sumo cost --project`
+ * then counts it with the job's project. Under the job's stand-in session, not as a request of the job (`job_id`): a job's
+ * requests are its own work — what says whether it started, what it took, what its route costs — and the sorting is none of
+ * them. `route` is what `chooseRoute` returned; one that was not sorted here has no row.
+ */
+export function sortingOf(db, route, jobId) {
+  const run = sortings.get(route);
+  if (run !== undefined) db.prepare('UPDATE model_runs SET session_id = ? WHERE id = ? AND kind = ? AND session_id IS NULL').run(sortedFor(jobId), run, ROUTE_KIND);
 }
 
 /**
@@ -772,7 +883,8 @@ function idleSince(db, sessionId, now) {
 
 /**
  * The chat's route for one turn on auto, by the same router — sorting the turn when a scorecard is saved, choosing when none
- * is: its answer or a refusal, nothing in between. A conversation already on a route (`current`, the last turn's answer from
+ * is. A router that could not be asked or did not answer refuses no turn: a conversation with a route stays on it (`kept: not
+ * sorted`), and one with none is routed unsorted, as routine work in a few files. A conversation already on a route (`current`, the last turn's answer from
  * here) holds it as `holdRoute` says: the answer then carries `kept`, why it stayed, and `lower`, to be handed back with the
  * next turn. `contextTokens` is the conversation's size; `sessionId` and `now` say how long its cache has sat.
  */
@@ -790,9 +902,13 @@ export async function chooseChatRoute(db, { project, text, current = null, conte
   const followUp = held && isFollowUp(text);
   const followed = () => stays('follow-up', held.lower ?? 0, 'a follow-up: too few words to step down on');
   // Sorting, the router names no model: any that is on will do, Cursor's alone too.
-  const routed = await askFor(db, CHAT_ROUTER_SYSTEM(usableModels(db)), chatRouterPrompt(db, { project, text }, { classify }), models, { classify });
-  if (!routed.ok && followUp) return followed();
-  if (!routed.ok) throw new UsageError(`the router failed: ${routed.error}`);
+  const asked = await askFor(db, CHAT_ROUTER_SYSTEM(usableModels(db)), chatRouterPrompt(db, { project, text }, { classify }), models, { classify, sessionId });
+  if (!asked.ok && followUp) return followed();
+  // A conversation with a route keeps it when the turn could not be sorted — the sorter is an API call, and one that is
+  // overloaded or slow is no reason to refuse a turn; with none in hand, the turn is routed unsorted.
+  if (!asked.ok && held) return stays('not sorted', held.lower ?? 0, `not sorted — ${asked.error}`);
+  if (!asked.ok && asked.outside) throw new UsageError(`the router failed: ${asked.error}`);
+  const routed = asked.ok ? asked : unsorted(asked.error, classify ? null : models);
   // A turn edits and runs commands as a worker does: its routes are priced by workers' jobs.
   const scored = card && pickRoute({ card, usable: usableJobModels(db), kind: routed.kind, surface: routed.surface, risky: routed.risky, ledger: ledgerCost(db, 'worker') });
   if (card && !scored) throw new UsageError('no model can run here: the scorecard scores no route this turn may take — /scorecard writes it again, or name a model: /model <name>');

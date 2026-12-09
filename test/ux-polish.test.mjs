@@ -101,15 +101,20 @@ test('sumo cost names the memory pass and the router in words, not by the ledger
     const put = db.prepare('INSERT INTO model_runs (ts, kind, model, input_tokens, output_tokens, cost_usd, ok, note) VALUES (?, ?, ?, 100, 10, ?, 1, NULL)');
     const now = new Date().toISOString();
     put.run(now, 'chat', 'claude-opus-5-5', 0.5);
-    put.run(now, 'scribe', 'local', 0);
-    put.run(now, 'dream', 'local', 0);
-    put.run(now, 'local', 'local', 0);
+    put.run(now, 'scribe', 'haiku', 0.004);
+    put.run(now, 'dream', 'haiku', 0.002);
+    put.run(now, 'route', 'haiku', 0.001);
+    put.run(now, 'circles', 'haiku', 0.001);
+    // A row an older Sumo wrote, when a local model sorted for nothing.
+    put.run(now, 'local', 'local:Qwen3-4B-Q4_K_M.gguf', 0);
   });
   const out = s.sumo(['cost']).out;
-  assert.match(out, /^ {2}memory pass, filing · local: 1 request/m);
-  assert.match(out, /^ {2}memory pass, tidying · local: 1 request/m);
-  assert.match(out, /^ {2}router · local: 1 request/m);
-  assert.doesNotMatch(out, /^ {2}(scribe|dream|local) ·/m);
+  assert.match(out, /^ {2}memory pass, filing · haiku: 1 request, \$0\.00/m);
+  assert.match(out, /^ {2}memory pass, tidying · haiku: 1 request/m);
+  assert.match(out, /^ {2}router · haiku: 1 request/m, 'each sorting is a paid call, and is shown');
+  assert.match(out, /^ {2}circling check · haiku: 1 request/m);
+  assert.match(out, /^ {2}router · local:Qwen3-4B-Q4_K_M\.gguf: 1 request, \$0\.00$/m, 'what the ledger holds from before is still read');
+  assert.doesNotMatch(out, /^ {2}(scribe|dream|local|route|circles) ·/m);
 });
 
 test('sumo memory status reads as one pass: aligned, in words, without the names it used to go by', () => {
@@ -123,10 +128,10 @@ test('sumo memory status reads as one pass: aligned, in words, without the names
   assert.doesNotMatch(out, /scribe|dream|sessions waiting|runs by itself/i);
 });
 
-test('sumo doctor fits a window: no line past 100 columns, the commit by its subject cut short, the local model by that name', () => {
+test('sumo doctor fits a window: no line past 100 columns, the commit by its subject cut short', () => {
   const s = sandbox();
-  // A PATH with the system's tools only: herdr and the local model's server are missing, as on most machines, and their
-  // warnings — the longest lines doctor says — are said.
+  // A PATH with the system's tools only, and no credential: herdr is missing, as on most machines, and its warning and the
+  // credential's — the longest lines doctor says — are said.
   const out = s.sumo(['doctor'], { extraEnv: { SUMO_AGENTS_MODEL_CMD: '', ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: '', PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }).out;
   assert.match(out, /^warn {2}herdr on PATH/m, out);
   const long = out.split('\n').filter((line) => line.length > 100);
@@ -199,19 +204,19 @@ test('a report for a bug carries no memory text: the memory pass\'s log and the 
   writeFileSync(
     join(logs, 'scribe.log'),
     [
-      '2026-10-28T01:00:00.000Z scribe local ok in=700 out=400 $0.0000 applied=1 dropped=1',
+      '2026-10-28T01:00:00.000Z scribe haiku ok in=700 out=400 $0.0002 applied=1 dropped=1',
       '2026-10-28T01:00:00.000Z   saved m4 [pref·global·stated] my partner Alex works at Initech',
       '2026-10-28T01:00:00.000Z   dropped — add: the quote is from a sentence that asks for work',
-      '2026-10-28T02:00:00.000Z dream local FAILED in=0 out=0 $0.0000 llama-server did not become healthy',
+      '2026-10-28T02:00:00.000Z dream haiku FAILED in=0 out=0 $0.0000 the API answered 529: overloaded',
       '',
     ].join('\n'),
   );
   writeFileSync(join(logs, 'hook.log'), '2026-10-28T03:00:00.000Z prompt: Error: database is locked\n    at handleEvent (file:///x)\n');
-  writeFileSync(join(logs, 'llama-server.log'), 'srv  load_model: loaded\n');
+  writeFileSync(join(logs, 'herdr.log'), 'srv  load_model: loaded\n');
   const report = s.sumo(['doctor', '--report']).out;
   assert.match(report, /memory text is left out/);
   assert.doesNotMatch(report, /Alex|Initech|asks for work/, 'nothing the user said, nor what the pass made of it');
-  assert.match(report, /^## logs\/scribe\.log — 2 passes, 1 failed; the last failure: 2026-10-28T02:00:00\.000Z dream local FAILED/m);
+  assert.match(report, /^## logs\/scribe\.log — 2 passes, 1 failed; the last failure: 2026-10-28T02:00:00\.000Z dream haiku FAILED/m);
   assert.match(report, /^## logs\/hook\.log — 1 entry; the last: 2026-10-28T03:00:00\.000Z prompt: Error: database is locked$/m);
-  assert.match(report, /^## logs\/llama-server\.log \(last 50 lines\)\nsrv {2}load_model: loaded/m, 'other logs as before');
+  assert.match(report, /^## logs\/herdr\.log \(last 50 lines\)\nsrv {2}load_model: loaded/m, 'other logs as before');
 });

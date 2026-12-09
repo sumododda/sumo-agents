@@ -71,6 +71,22 @@ export const atTerminal = (args, env) => spawn('python3', ['-I', '-c', PTY_RELAY
 /** Whether a test can run sumo at a terminal here: python3 with its pty module. */
 export const HAS_PTY = spawnSync('python3', ['-c', 'import pty, os; os.waitstatus_to_exitcode'], { stdio: 'ignore' }).status === 0;
 
+/** The id of the model `sorterOn` lists. */
+const SORTER = 'claude-sorter-1';
+
+/**
+ * A Claude model that only sorts work for the router: listed as taking an answer held to a schema, switched on, and with
+ * no price, so routing never picks it. A test about how work sorted one way or another is routed over Cursor's models
+ * alone puts it there: with nobody to sort, such a home routes everything unsorted. `db` is the home's database, open.
+ */
+export function sorterOn(db) {
+  const read = (key) => JSON.parse(db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? '{}');
+  const write = (key, value) => db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, JSON.stringify(value));
+  const listed = read('models.listed');
+  write('models.listed', { cursor: [], ...listed, claude: [...(listed.claude ?? []).filter((e) => e.id !== SORTER), { id: SORTER, label: 'Sorter', efforts: [], schema: true }] });
+  write('models.state', { ...read('models.state'), [SORTER]: { on: true, note: 'found 2026-11-18' } });
+}
+
 /** A throwaway home, so no test ever touches the real ~/.sumo-agents. */
 export function sandbox() {
   const root = mkdtempSync(join(tmpdir(), 'sumo-agents-test-'));
@@ -160,7 +176,7 @@ export function sandbox() {
       JSON.stringify({ is_error: isError, result: isError ? 'rate limited' : '', structured_output: isError ? null : { ops }, usage: { input_tokens: 3400, output_tokens: 120 }, total_cost_usd: 0.004 }),
     );
 
-  /** What the local router will answer for every `sumo job new` and `sumo job retry` from here on; null makes it fail. */
+  /** What the router will answer for every `sumo job new` and `sumo job retry` from here on; null makes it fail. */
   const routerWillSay = (model, effort, reason = 'stand-in route') =>
     model === null ? rmSync(routerAnswer, { force: true }) : writeFileSync(routerAnswer, JSON.stringify({ is_error: false, result: '', structured_output: { model, effort, reason }, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 }));
 

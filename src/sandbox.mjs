@@ -377,7 +377,7 @@ const HOME_WHY = [...GUARDED_WHY, ...whyOf(HOME_GUARDED)];
  * the chat's history of what was typed; and the scorecard routing reads (a file the shell wrote would choose the models). Nothing sandboxed writes them: the passes and the chat run as sumo. The home is
  * not the shell's to write at all (`writablePlaces`); these hold where it lies in a place that is — a home under /tmp.
  */
-const SUMO_PRIVATE = ['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json'];
+const SUMO_PRIVATE = ['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json', 'adopt'];
 
 /** The directories on the PATH, absolute: a program put in one runs whenever its name is typed. */
 const pathDirs = (env = process.env) => [...new Set(String(env.PATH ?? '').split(':').filter((d) => d.startsWith('/')).map((d) => resolve(d)))];

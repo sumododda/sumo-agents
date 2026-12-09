@@ -16,7 +16,7 @@ const tool = (name, description, properties = {}, required = Object.keys(propert
 
 const NOTE = tool('note', 'Keep one line of progress — what now works; next: the step — so a resumed run starts from it.', { text: text('the note') });
 const ASK = tool('ask', 'Blocked on something only the user can decide: one question, then stop. You are resumed with the answer.', { question: text('the question') });
-const SEARCH = tool('search_memory', "Search the user's memory: their rules, and this project's facts and traps. You never write it.", { query: text('a few words') });
+const SEARCH = tool('search_memory', "Look up a fact the user's memory holds about them, their setup or this project — a line each, the best first. You never write it.", { query: text('a few words') });
 const BASELINE = tool('baseline', "The project's checks as they stood before your first edit, so what already fails is not blamed on you. Sumo takes it before your first request and your brief shows it under Baseline: call this only if none is shown there. Takes minutes.");
 const VERIFY = tool('verify', "Run the project's checks now and see the verdict DONE will be given. Takes minutes.");
 const FINISH = tool(

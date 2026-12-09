@@ -4,7 +4,7 @@ One `delegate` call: a brief, a fresh context, its own route; its report is the 
 
 **Who.** `scout` (no edit tools): finding, tracing, auditing, web lookups — cheapest; tracing, not judging → say
 "describe only". `worker`: building and fixing. `reviewer` (no edit tools): judging a change it did not
-write (`reviews`: the worker job; without it, the uncommitted change). The local router picks every route; if it fails, no job exists — tell the user.
+write (`reviews`: the worker job; without it, the uncommitted change). The router picks every route; if it fails, no job exists — tell the user.
 
 **1. The brief** — `task`, a contract:
 
