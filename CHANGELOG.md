@@ -156,9 +156,12 @@ What each release changed for you. The commit of each version has the full detai
   connection dead without saying so — was waited on with nothing to end it but a job's time limit, or you. Now a
   reply that sends nothing at all for 90 seconds, not even the API's keep-alive, is dropped and asked for again by
   the loop: counted on the working line and said once in the scroll, as any retry is, for the chat and for jobs.
-  The wait before a reply's first byte is not counted — a long prompt being read sends nothing — and neither is a
-  model thinking or the API searching on its side, which the keep-alives cover. A run on Cursor that shows
-  nothing for five minutes while no tool of Sumo's is at work for it is ended with a line that says so.
+  The wait before a reply's first byte is not counted — a long prompt being read sends nothing. Every byte counts
+  as life, the API's keep-alives too, and the bound rests on the API sending those while a model thinks or a search
+  runs on its side: that has not been measured against a live reply yet — `node probes/stream-idle.mjs` prints the
+  longest gap a real one leaves, against the bound. A run on Cursor that shows nothing for five minutes while no
+  tool of Sumo's is at work for it is ended with a line that says so; a tool that hangs there is no longer taken
+  for a sign of life, and nothing of a run's count is left ticking after it.
 - **A job at work always says what it is waiting on, and since when.** Its row in the chat, `sumo job list`, `show`
   and `watch`, and the status the chat's model reads now say one of: `model: request 12 (48s)` — or the wait
   before a try again; `bash: npm test (3m12s, printed 4s ago)`; `checks: make check (3m12s)`; `waiting on you: …`
@@ -171,8 +174,9 @@ What each release changed for you. The commit of each version has the full detai
   reply, no call begun or ended, nothing printed by a running command, no check begun — is marked `stalled` on its
   row and in every status, written to the ledger and to the record `sumo job watch` follows, and put once to the
   chat's model as an automated event that says what it was doing and since when, and what it can do: stop it, tell
-  it something, or leave it. A command that keeps printing, a nine-minute check and a question waiting on you are
-  not stalls. The mark goes when the job shows life again; a second stall is said again; one nobody read is not
+  it something, or leave it. A command that keeps printing, a nine-minute check, a question waiting on you and a
+  command inside the limit it asked for with `timeout N` are not stalls, and time your Mac spent asleep is not
+  counted. A turn started by a stall does not count toward the three after which new work waits for you. The mark goes when the job shows life again; a second stall is said again; one nobody read is not
   said after the job has ended.
 - **Each job is shown its meter.** A job learned of its limits when 80% was gone. Now its brief says them up front
   — requests, dollars, minutes — and every ten requests a line after the tool results says where it stands:
@@ -193,8 +197,15 @@ What each release changed for you. The commit of each version has the full detai
   its start and its end with the gap counted — without its secrets, for you alone, and the cut names the path
   and how many lines it has, so the model greps it or reads a range instead of running the command again. The
   same for what an MCP server sends back, a job's baseline and verify, and what your own `!` command printed. A
-  folder holds 40 such files and 64 MB at most, the oldest going first and said when they go; they live in the
+  folder holds 40 such files and 64 MB at most, the oldest going first and said when they go, and what is a week
+  old goes from every such folder — a closed job's too — the next time a chat or a job runs; they live in the
   job's folder or `~/.sumo-agents/logs/output`, which the sandboxed shell reads and cannot write.
+- **Taking the secrets out of a long output no longer holds the chat.** A private key was looked for from its
+  BEGIN line to the first END anywhere after it, so an output of key headers with no end — a log, a grep of a keys
+  folder — cost the square of its length: a few megabytes froze the whole process for minutes, with no Esc. A key
+  is now found by walking the text once, from the BEGIN nearest its END and no more than 32 KB before it; one
+  unbroken token of megabytes no longer makes redaction throw; and an output kept in a file is redacted a bounded
+  piece at a time. The worst 8 MB a test could find took about half a second here.
 - **A strong model is given a leaner prompt.** The standing instructions come in two weights. A model in the
   upper third of the scorecard — or, with no scorecard, of the price ladder — is given them without four lines
   that hold a weaker model's hand: how to read code, when to plan, to stop after two failed attempts at one fix (the

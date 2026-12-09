@@ -1217,12 +1217,16 @@ export function activityOf(id, now = Date.now()) {
  * command, no check begun — before it is marked stalled and whoever directs it is told. Ten minutes: longer than a check may
  * run (nine, src/verify.mjs) and than a command left to its own limits (nine, two of silence, src/tools.mjs), so neither is
  * ever a stall; shorter than what would end the job anyway — its time limit, an hour unless set otherwise. A command
- * given longer by `timeout N` and silent for ten minutes is said all the same: said is that it has printed nothing, and
- * whoever directs the job may leave it.
+ * that asked for longer with `timeout N` is silent by leave for as long as that limit runs, and is no stall until it is
+ * past; and time the process spent suspended — the Mac asleep — is not counted at all.
  */
 const STALL_MS = 10 * 60_000;
 /** How often a run looks at whether its job has stalled. */
 const STALL_LOOK_MS = 15_000;
+/** How many looks late a look must come to mean the process was suspended — the Mac asleep — and not merely busy: a minute, at the usual pace. */
+const SLEPT_LOOKS = 4;
+/** How long past the limit a command asked for the shell is given to stop it and answer, before its silence counts. */
+const ASKED_GRACE_MS = 30_000;
 /** How often a sign of life alone is written down: what another terminal reads of "printed 4s ago" is this fresh. */
 const LIFE_WRITTEN_MS = 5_000;
 /** The longest a command or a question is said in a state line. */
@@ -1272,13 +1276,25 @@ export const stallLine = ({ id, forMs, was }) => `j${id} has shown no sign of li
  * The run says each change as it happens: `request` (the model is asked), `retry` (asked again after a wait), `tool` and
  * `done` (a call begun and answered), `printed` (a running command said something), `asking` and `asked` (somebody at the
  * screen is put a question, and answered it), `alive` (a byte of a reply arrived), `spent` (a reply was paid for), `end`.
- * Every one of them is a sign of life. With none for `stallMs` — and nobody being asked, and no check begun since — the job
+ * Every one of them is a sign of life. With none for `stallMs` — and nobody being asked, no check begun since, no command
+ * inside a limit it asked for, and the process not suspended meanwhile (a look later than `sleptMs`) — the job
  * is marked stalled and `onStall` is told, once: `{ id, since, forMs, was }`, the state it was in as a line. The next sign
  * of life takes the mark off (`onRevive`), and a later silence is a new stall. For the screen and for whoever directs the
  * job only: nothing reads the file back as fact, and a job's verdict never hangs on it.
  */
-export function beat(id, { limits = {}, now = Date.now, lookMs = STALL_LOOK_MS, stallMs = STALL_MS, onStall = null, onRevive = null } = {}) {
+export function beat(id, { limits = {}, now = Date.now, lookMs = STALL_LOOK_MS, sleptMs = SLEPT_LOOKS * lookMs, stallMs = STALL_MS, onStall = null, onRevive = null } = {}) {
   const began = now();
+  /** When the run last looked: a look that comes far later than looks come says the process was suspended in between. */
+  let looked = began;
+  // Whoever is told — a ledger row, a line in a record, the chat — may fail (a database that is busy): told from a timer and
+  // from inside the stream a reply arrives on, a failure thrown here would end the chat or break the reply. The mark is made either way.
+  const tell = (heard, what) => {
+    try {
+      heard?.(what);
+    } catch {
+      // Not told this time; the state says it to every reader all the same.
+    }
+  };
   const record = {
     pid: process.pid,
     at: began,
@@ -1306,21 +1322,33 @@ export function beat(id, { limits = {}, now = Date.now, lookMs = STALL_LOOK_MS, 
     const revived = record.stalled !== null;
     record.stalled = null;
     if (changed || revived || record.at - written >= LIFE_WRITTEN_MS) write();
-    if (revived) onRevive?.({ id });
+    if (revived) tell(onRevive, { id });
   };
   const enter = (state) => {
     record.state = { ...state, since: now() };
     alive(true);
   };
   const look = () => {
-    if (ended || record.stalled || record.state.kind === 'user') return;
+    const at = now();
+    const since = at - looked;
+    looked = at;
+    if (ended) return;
+    // The Mac slept, or the process was stopped: the clock went on and nothing here ran — no look, and no request, command
+    // or check either. Time asleep is not silence: the count starts again from the waking.
+    if (since > sleptMs) {
+      record.at = at;
+      return;
+    }
+    if (record.stalled || record.state.kind === 'user') return;
+    // A command that asked for its own limit (`timeout N`) is silent by leave until that limit has run: the shell stops it then.
+    if (record.state.kind === 'tool' && record.state.until !== null && at <= record.state.until + ASKED_GRACE_MS) return;
     // A check that began since is a sign of life too: its own process says so (`activityOf`), this one only waits on it.
-    const check = activityOf(id, now());
+    const check = activityOf(id, at);
     const life = Math.max(record.at, check ? Date.parse(check.since) : 0);
-    if (now() - life < stallMs) return;
+    if (at - life < stallMs) return;
     record.stalled = { since: life };
     write();
-    onStall?.({ id, since: life, forMs: now() - life, was: check?.line ?? stateLine(record.state, now()) });
+    tell(onStall, { id, since: life, forMs: at - life, was: check?.line ?? stateLine(record.state, at) });
   };
   const timer = setInterval(look, lookMs);
   // Never what keeps the process from leaving: the run ends it, and a run that dies takes it along.
@@ -1332,7 +1360,11 @@ export function beat(id, { limits = {}, now = Date.now, lookMs = STALL_LOOK_MS, 
     alive: () => alive(),
     request: (request) => enter({ kind: 'model', request, retry: null }),
     retry: ({ attempt, limit, delayMs }) => enter({ kind: 'model', request: record.state.request ?? record.meter.requests + 1, retry: { attempt, limit, until: now() + delayMs } }),
-    tool: (name, command = null) => enter({ kind: 'tool', what: command === null ? `tool: ${sayable(name)}` : `${sayable(name)}: ${sayable(command)}`, prints: command !== null, printed: null }),
+    tool(name, command = null) {
+      // The limit the command asked for itself, when it did: until then its silence is what it said it would be.
+      const asked = command === null ? null : askedLimit(command, process.env.PATH ?? '');
+      enter({ kind: 'tool', what: command === null ? `tool: ${sayable(name)}` : `${sayable(name)}: ${sayable(command)}`, prints: command !== null, printed: null, until: asked ? now() + asked.ms : null });
+    },
     printed() {
       if (record.state.kind === 'tool') record.state.printed = now();
       alive();

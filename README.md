@@ -117,7 +117,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   either, and the line that says a command was stopped names the one to run again — and runs a command ending
   in `&` in the background with its own log. An output too long to show is kept whole, without its secrets, in a
   file the result names with its line count (`~/.sumo-agents/logs/output`, or the job's own folder; 40 files,
-  64 MB and a week at most), so the model searches it instead of running the command again.
+  64 MB; what is a week old goes the next time a chat or a job runs), so the model searches it instead of running
+  the command again.
 - A worker's first DONE is answered with its task as a numbered checklist beside its change, one answer per
   item; the second runs your checks.
   A failed first attempt is retried once on the next model up, and risky work is reviewed, without asking.

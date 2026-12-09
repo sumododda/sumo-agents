@@ -1,12 +1,13 @@
 // A command's limit is the model's to ask for, and every stop says how; an output too long to show is kept whole in a
 // file the model is told the path and the length of, in a folder that is kept bounded.
 import assert from 'node:assert/strict';
-import fs, { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { capKept, capRedacted, childEnv, runBash, runCommand, stoppedSaid } from '../src/tools.mjs';
+import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 
 const NODE = JSON.stringify(process.execPath);
 const MEANS = '(`timeout N` in front gives one command N seconds to run and to stay silent, 1800 at most)';
@@ -203,16 +204,83 @@ test('any capped text with a folder at hand names its file; without one, or when
   assert.equal(capKept(text, { dir: join(root, 'taken') }), capRedacted(text));
 });
 
-test('an output whose secrets cannot be looked for whole — one unbroken line of megabytes — is kept as its two ends, and the file and the result say how much is not there', () => {
+test('one unbroken line of megabytes is kept whole — there is nothing the patterns cannot look through — and one that is a secret is not kept at all', () => {
   const { dir } = place();
-  // Eight million characters and no space: more than the patterns take in one piece.
+  // Eight million characters and no space: once more than the patterns took in one piece, and kept as its two ends.
   const text = `S${'y'.repeat(8_000_000)}E`;
   const out = capKept(text, { dir });
   const kept = named(out);
-  const unkept = text.length - 2 * 64 * 1024;
   assert.ok(kept, out.slice(7900, 8500));
-  assert.ok(out.includes(`— the first 64 KB and the last 64 KB of the output are in ${kept.file} (3 lines; ${unkept} characters between them were not kept): grep it`), out.slice(7900, 8500));
-  assert.equal(readFileSync(kept.file, 'utf8'), `S${'y'.repeat(64 * 1024 - 1)}\n[… ${unkept} characters between here and the end were not kept …]\n${'y'.repeat(64 * 1024 - 1)}E`);
+  assert.ok(out.includes(`— the whole output is in ${kept.file} (1 line): grep it`), out.slice(7900, 8500));
+  assert.equal(readFileSync(kept.file, 'utf8'), text);
+  // The same length of one token after `token=`: the value goes, whatever its length, and nothing throws.
+  const secret = capKept(`before\ntoken=${'aB3'.repeat(2_700_000)}\nafter`, { dir });
+  const file = readFileSync(named(secret).file, 'utf8');
+  assert.match(file, /^before\ntoken=\[redacted\]/);
+  assert.ok(file.endsWith('\nafter'));
+  assert.ok(file.length < 200, `the token is not in the file: ${file.length} characters`);
+});
+
+test('keeping the worst 8 MB a command can print — key headers with no end — does not hold the process: it is in its file in a couple of seconds', () => {
+  const { dir } = place();
+  const text = '-----BEGIN RSA PRIVATE KEY----- named in a log line, with no key under it\n'.repeat(Math.ceil((8 * 1024 * 1024) / 73)).slice(0, 8 * 1024 * 1024);
+  const began = Date.now();
+  const out = capKept(text, { dir });
+  const took = Date.now() - began;
+  assert.ok(named(out), out.slice(7900, 8500));
+  assert.ok(took < 2500, `${took} ms`);
+  assert.equal(statSync(named(out).file).size, text.trimEnd().length);
+});
+
+test('a folder of kept outputs that is a link to another folder is not written through and not tidied: nothing is kept, and what the link leads to is as it was', () => {
+  const { root, dir } = place();
+  const elsewhere = join(root, 'elsewhere');
+  mkdirSync(elsewhere);
+  old(elsewhere, 'theirs.txt', 8 * 24 * 3600);
+  symlinkSync(elsewhere, dir);
+  const out = capKept(LONG.repeat(2), { dir });
+  assert.equal(named(out), null, 'no file is named');
+  assert.match(out, /\[cut \d+ characters from the middle — narrow the command/);
+  assert.deepEqual(readdirSync(elsewhere), ['theirs.txt'], 'a week-old file there is not removed, and nothing is written beside it');
+});
+
+test('what a closed job left in its folder goes when it is a week old, with nothing new kept there: every folder of kept outputs is swept when a process first learns where outputs go', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const { contextFor } = await import('../src/loop.mjs');
+    const { paths } = await import('../src/paths.mjs');
+    const WEEK = 7 * 24 * 3600;
+    const folder = (...at) => {
+      const dir = join(...at);
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+    const closed = folder(paths().jobs, '7', 'output');
+    old(closed, 'stale.txt', WEEK + 60);
+    old(closed, 'stale.log', WEEK + 60);
+    old(closed, 'fresh.txt', 3600);
+    const emptied = folder(paths().jobs, '8', 'output');
+    old(emptied, 'stale.txt', WEEK + 60);
+    const chats = folder(paths().logs, 'output');
+    old(chats, 'stale.txt', WEEK + 60);
+    old(chats, 'fresh.log', 60);
+    // A job's folder that is a link is not followed.
+    const elsewhere = folder(paths().home, 'elsewhere');
+    old(elsewhere, 'theirs.txt', WEEK + 60);
+    mkdirSync(join(paths().jobs, '9'));
+    symlinkSync(elsewhere, join(paths().jobs, '9', 'output'));
+    writeFileSync(join(paths().jobs, 'not-a-job'), '');
+    const root = mkdtempSync(join(tmpdir(), 'sumo-agents-kept-'));
+
+    contextFor({ path: root });
+    assert.deepEqual(readdirSync(closed), ['fresh.txt'], 'a week old: gone, a log too; younger: kept');
+    assert.equal(fs.existsSync(emptied), false, 'a folder left empty goes with what was in it');
+    assert.deepEqual(readdirSync(chats), ['fresh.log']);
+    assert.deepEqual(readdirSync(elsewhere), ['theirs.txt']);
+    // Once a process: a folder is tidied again when it next gets an output.
+    old(closed, 'later.txt', WEEK + 60);
+    contextFor({ path: root }, { jobId: 7 });
+    assert.deepEqual(readdirSync(closed).sort(), ['fresh.txt', 'later.txt']);
+  });
 });
 
 test('a kept output is made new, never written through a link left at its name', () => {
