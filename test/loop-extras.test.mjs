@@ -159,7 +159,7 @@ test('a job near its time is told once to close, and at its time it is stopped w
       assert.deepEqual(tools, ['t1', 't2', 't3'], 'the reply arriving after expiry cannot start another command');
       assert.equal(outcome.turns, 4, 'twelve minutes in after the fourth reply: nothing more is sent');
       // The warning rides with the results of the third reply, the first past eight minutes, and with no other.
-      const warned = seen.map((m) => m.content.filter((b) => b.type === 'text' && /minutes/.test(b.text)).map((b) => b.text));
+      const warned = seen.map((m) => m.content.filter((b) => b.type === 'text' && /^This job has run/.test(b.text)).map((b) => b.text));
       assert.deepEqual(warned.map((w) => w.length), [0, 0, 0, 1]);
       assert.match(warned[3][0], /^This job has run 9 of its 10 minutes, and is stopped when it reaches them\. Close it with `finish` now: DONE only if the work is verified, otherwise FAILED/);
       assert.equal(stopReason('time'), 'stopped: the job reached its time limit — Jobs › Time limit, on the settings page (sumo config), sets it; 0 for none');

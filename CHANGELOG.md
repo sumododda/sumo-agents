@@ -66,6 +66,56 @@ What each release changed for you. The commit of each version has the full detai
   changed are refused and stay yours, as does anything the job's author asks for itself.
 - **A project with no check says so when work is handed to it**, in the delegate call's answer, so the brief can
   name one under `## Check`.
+- **A reply that stops arriving no longer hangs the turn.** A request whose reply began and then went silent — the
+  connection dead without saying so — was waited on with nothing to end it but a job's time limit, or you. Now a
+  reply that sends nothing at all for 90 seconds, not even the API's keep-alive, is dropped and asked for again by
+  the loop: counted on the working line and said once in the scroll, as any retry is, for the chat and for jobs.
+  The wait before a reply's first byte is not counted — a long prompt being read sends nothing — and neither is a
+  model thinking or the API searching on its side, which the keep-alives cover. A run on Cursor that shows
+  nothing for five minutes while no tool of Sumo's is at work for it is ended with a line that says so.
+- **A job at work always says what it is waiting on, and since when.** Its row in the chat, `sumo job list`, `show`
+  and `watch`, and the status the chat's model reads now say one of: `model: request 12 (48s)` — or the wait
+  before a try again; `bash: npm test (3m12s, printed 4s ago)`; `checks: make check (3m12s)`; `waiting on you: …`
+  while an approval is on your screen; `queued after j12`; `waiting on a question`; or `stalled`. One function
+  answers for all of them, read from the job's folder by another terminal. A row keeps to the window: at 120
+  columns who it is, its state and its meter; narrower, what is least needed is left off whole, and at 40 a stall
+  is still said. A job run with `sumo job run` now writes the record `sumo job watch` follows, as one run in the
+  chat does: a watcher in another terminal used to be shown nothing of it.
+- **A stalled job is seen, and the model is told.** A job with no sign of life for ten minutes — no byte of a
+  reply, no call begun or ended, nothing printed by a running command, no check begun — is marked `stalled` on its
+  row and in every status, written to the ledger and to the record `sumo job watch` follows, and put once to the
+  chat's model as an automated event that says what it was doing and since when, and what it can do: stop it, tell
+  it something, or leave it. A command that keeps printing, a nine-minute check and a question waiting on you are
+  not stalls. The mark goes when the job shows life again; a second stall is said again; one nobody read is not
+  said after the job has ended.
+- **Each job is shown its meter.** A job learned of its limits when 80% was gone. Now its brief says them up front
+  — requests, dollars, minutes — and every ten requests a line after the tool results says where it stands:
+  `req 20/150 · $0.41/$10.00 · 7/60 min · ctx 48k`. The same meter stands on its row, in `sumo job list` and `show`,
+  and in the status the chat's model reads. The warnings at 80% stay.
+- **A reply that floods in no longer gets "Maximum update depth exceeded" written into it.** Words that came a
+  millisecond apart were each drawn by themselves, and fifty draws on React printed its warning into the middle of
+  the chat. What the model says and thinks is now drawn a frame at a time, however fast it comes: every word, in
+  order, the last one too; a tool row, a retry or a question still appears at once.
+- **A stopped command says how to ask for longer.** A command gets nine minutes, two of them silent, and
+  `timeout N` in front asks for up to thirty of either — but the line that said a command ran past its limit did
+  not say so. Now every stop names the line to run again, with a longer limit worked out for that command
+  (`timeout 1200 npm test`; for a long or many-line command, to put it in front), and the background way with its
+  log; at the most a command gets it says that, and a limit asked over the most is said to have been held to it.
+  The job's prompt says the limits in a line, and Cursor's models are told the same.
+- **A long output is kept whole, and the cut names the file.** What the model is shown of a long output is its two
+  ends; the file kept beside it held only those ends too. Now the whole of it is kept — up to 8 MB, and past that
+  its start and its end with the gap counted — without its secrets, for you alone, and the cut names the path
+  and how many lines it has, so the model greps it or reads a range instead of running the command again. The
+  same for what an MCP server sends back, a job's baseline and verify, and what your own `!` command printed. A
+  folder holds 40 such files and 64 MB at most, the oldest going first and said when they go; they live in the
+  job's folder or `~/.sumo-agents/logs/output`, which the sandboxed shell reads and cannot write.
+- **A strong model is given a leaner prompt.** The standing instructions come in two weights. A model in the
+  upper third of the scorecard — or, with no scorecard, of the price ladder — is given them without four lines
+  that hold a weaker model's hand: how to read code, when to plan, to stop after two failed attempts at one fix (the
+  loop holds that in code for every model), and a worker's plan as a checklist. Every line on safety, on what the
+  tools refuse, the report and the DONE checklist is in both. The weight goes by the model alone, so a route's
+  prompt is the same on every request. Not yet measured by the coding eval:
+  `SUMO_AGENTS_PROMPT_WEIGHT=full|lean` sets one weight for every model, to compare them on the same route.
 
 ## 0.9.0 — 2026-11-30
 

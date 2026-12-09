@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline/promises';
 import { isAdvisorTool } from './advisor.mjs';
 import { getMeta } from './db.mjs';
 import { closeTab, openWatchTab, runHerdr } from './herdr.mjs';
-import { acceptInconclusive, activityOf, afterOf, answer as answerJob, appendLive, attemptsSettled, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, runFollowed, seeHead, settle as settleJob, standingOf, startLive, startQueued, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
+import { acceptInconclusive, afterOf, answer as answerJob, appendLive, attemptsSettled, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, runFollowed, seeHead, settle as settleJob, stallLine, standingOf, startLive, startQueued, stateOf, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
 import { runJobTool } from './jobtools.mjs';
 import { handleEvent } from './hooks.mjs';
 import { COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
@@ -26,12 +26,13 @@ import { refreshScorecard, scorecardReport } from './scorecard.mjs';
 import { verifyCommands } from './scan.mjs';
 import { passLines, runMemoryPass } from './keeper.mjs';
 import { currentProject, describeSaved, findSaved, loadState, lockFile, noteSessionOutside, saveState, savedSessions, sessionLine, shortId, withoutThinking } from './sessions.mjs';
-import { ASK_TOOL, BASH_TOOL, cap, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, JOB_TOOL, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
+import { ASK_TOOL, BASH_TOOL, cap, capKept, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, JOB_TOOL, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
 import { ago, closest } from './text.mjs';
 import { changedRegions, colourEnabled, createRenderer, explained, header, pathFrom, prompt, renderBlock, safeForTerminal, styles, tilde, toolView, widthOf, wrap } from './tty.mjs';
 import { changesSince, hasCommit, snapshot } from './verify.mjs';
 import { isWebTool, sourcesOf, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WEB_TOOLS } from './web.mjs';
+import { weighed, weightOf } from './weight.mjs';
 
 /**
  * The conversation the user has with Sumo: the same loop a job runs in, with
@@ -261,6 +262,9 @@ export function jobPrinter(write, s, { width = 98, clean = (text) => text, cwd =
     },
     onRetry: (r) => write(`  ${s.dim(retryLine(r))}\n`),
     onCompact: (c) => write(`  ${s.dim(compactLine(c))}\n`),
+    // A stall is said where the work is followed, in the colour of what wants a look; and that it passed, when it does.
+    onStall: (stall) => write(`  ${s.yellow(`stalled: ${stallLine(stall)}`)}\n`),
+    onRevive: () => write(`  ${s.dim('showing life again')}\n`),
     onResult: (call, result) => {
       // The line that says how it went, as the chat's screen would show it: what a command printed first, a read's size, an edit's first change.
       const first = toolView(call, { content: String(result.content ?? ''), isError: Boolean(result.isError), edit: result.edit }, { cwd: at() }).lines[0]?.text ?? '';
@@ -323,10 +327,11 @@ function isCheck(command) {
 /** The chat's own tools, in a fixed order so its cached prefix never moves; the MCP servers' come after them. */
 export const CHAT_TOOLS = [BASH_TOOL, EDITOR_TOOL, DELEGATE_TOOL, JOB_TOOL, ASK_TOOL, ...WEB_TOOLS];
 /**
- * The chat's system prompt: AGENTS.md. The guides it names are read from wherever the chat was started: their paths are
- * made absolute, or the model goes looking for them.
+ * The chat's system prompt: AGENTS.md — whole, or at the lean weight a model that stands high is given (src/weight.mjs).
+ * The guides it names are read from wherever the chat was started: their paths are made absolute, or the model goes
+ * looking for them.
  */
-export const chatSystem = () => readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8').trim().replaceAll(/(?<![\w/])guides\//g, `${join(REPO_ROOT, 'guides')}/`);
+export const chatSystem = (weight = 'full') => weighed(readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8'), 'AGENTS.md', weight).trim().replaceAll(/(?<![\w/])guides\//g, `${join(REPO_ROOT, 'guides')}/`);
 
 /**
  * One chat session's state and policy, apart from the terminal, so it can be
@@ -363,7 +368,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   let routed = null;
   /** On auto, the route the model was last told it runs on (`routeOf`): told with the first turn, and again only when it changes. */
   let told = null;
-  const system = chatSystem();
   const own = CHAT_TOOLS;
   /** The MCP servers of this process, once connected: their tools join the request, deferred, and their names the system prompt. */
   let registry = null;
@@ -373,7 +377,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     registry = r;
   });
   const toolsNow = () => withMcp(own, registry?.tools() ?? []);
-  const systemNow = () => withServers(system, registry);
+  // By the model in force (src/weight.mjs): the same text for a model every time, so a chat that comes back to one finds its cache.
+  const systemNow = (by = params.model) => withServers(chatSystem(weightOf(db, by)), registry);
   let sessionId;
   let params;
   let transcript;
@@ -422,8 +427,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   const keys = new Map();
   /** Delegate calls are made one after another, in the order given, however many a reply holds. */
   let making = Promise.resolve();
-  /** What is known here of each job at work: when its run began, and its last call in a line. */
-  const here = new Map();
   /** A count that orders what happened: when each job's question reached this chat, and when the user last spoke. */
   let tick = 0;
   let spokeAt = -1;
@@ -479,7 +482,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       routed = saved.routed ?? null;
       if (!given.effort) effort = saved.effort;
     }
-    params = paramsFor({ model: model === 'auto' ? (routed?.model ?? CONFIG_DEFAULTS['chat.model']) : model, effort: model === 'auto' ? routed?.effort : effort, tools: toolsNow(), system: systemNow(), text: saved ? undefined : block });
+    params = paramsFor({ model: model === 'auto' ? (routed?.model ?? CONFIG_DEFAULTS['chat.model']) : model, effort: model === 'auto' ? routed?.effort : effort, tools: toolsNow(), system: systemNow(model === 'auto' ? (routed?.model ?? CONFIG_DEFAULTS['chat.model']) : model), text: saved ? undefined : block });
     // What jobs reported that this session had not read comes back with it; a fresh session has read nothing, and is owed nothing.
     reports.splice(0, reports.length, ...(saved?.pending ?? []));
     if (saved) {
@@ -519,7 +522,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   function persist() {
     if (!spoken) return;
     try {
-      saveState({ id: sessionId, messages: params.messages, model, effort, routed, cwd, contextTokens: lastContext, now: now(), pending: reports.map(({ id, quiet, text }) => ({ id, quiet, text })) });
+      saveState({ id: sessionId, messages: params.messages, model, effort, routed, cwd, contextTokens: lastContext, now: now(), pending: reports.filter((report) => !report.stall).map(({ id, quiet, text }) => ({ id, quiet, text })) });
     } catch (cause) {
       throw new UsageError(`the session could not be saved: ${cause.message}`);
     }
@@ -542,6 +545,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     const inForce = (laneOf(params.model) === 'cursor' ? null : params.messages.findLast(effortOnly)?.output_config.effort) ?? params.output_config?.effort ?? null;
     if (switched) {
       params.model = id;
+      // The standing instructions at the weight this model is given: a switch writes the cache again whichever way.
+      params.system[0].text = systemNow();
       if (wanted) params.output_config = { effort: wanted };
       else delete params.output_config;
       const thinking = thinkingFor(m);
@@ -961,7 +966,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     const action = String(input.action ?? '');
     if (action === 'status') {
       const at = [jobs.size > 0 && `at work here: ${[...jobs.keys()].map((j) => `j${j}`).join(', ')} (${MAX_JOBS} at most)`, queue.size > 0 && `queued here: ${[...queue.keys()].map((j) => `j${j}`).join(', ')}`].filter(Boolean);
-      return { content: capRedacted([...statusLines(db, { here }), ...(at.length > 0 ? [at.join(' · ')] : [])].join('\n')) };
+      return { content: capRedacted([...statusLines(db), ...(at.length > 0 ? [at.join(' · ')] : [])].join('\n')) };
     }
     if (!['stop', 'tell', 'answer', 'accept'].includes(action)) throw new UsageError('`action` is one of: status, stop, tell, answer, accept');
     if (input.job === undefined || input.job === null) throw new UsageError(`${action} needs \`job\`: the job's number`);
@@ -1111,7 +1116,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     const inbox = [];
     jobs.set(id, inbox);
     const began = Date.now();
-    here.set(id, { since: began, last: null });
     // Its work is written down as it happens, for `sumo job watch` — in a Herdr tab of its own, or any terminal —
     // and without its secrets, through the same redaction as what the model sees.
     const record = (t) => appendLive(id, redact(t).text);
@@ -1145,7 +1149,6 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
         },
         onTool: (call) => {
           live.onTool(call);
-          here.get(id).last = describeCall(call);
           activity(`j${id} ${describeCall(call)}`);
           watch({ type: 'tool', call, job: id });
         },
@@ -1166,6 +1169,18 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
           live.onCompact(c);
           watch({ type: 'compact', job: id, ...c });
         },
+        // No sign of life for ten minutes: written where the job is followed, shown on its row, and — in the background, where the
+        // model is free to act — said to it once, as a report is. In a call that waits for the job there is nobody to tell but the screen.
+        onStall: (stall) => {
+          live.onStall(stall);
+          if (background) reports.push({ id, stall: true, quiet: false, text: `${AUTOMATED} ${STALLED(stall)}` });
+          watch({ type: 'stall', job: id, ...stall });
+        },
+        // It showed life again: a stall the model has not read yet is no longer news.
+        onRevive: () => {
+          live.onRevive();
+          unstall(id);
+        },
       });
       ended = runLines(outcome);
       const report = reportOf(id);
@@ -1184,13 +1199,24 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       throw cause;
     } finally {
       jobs.delete(id);
-      here.delete(id);
+      // Its end is the news now: a stall nobody read is not said after it.
+      unstall(id);
       endLive(id, ended.map((l) => redact(l).text));
       tabStart.abort();
       shutTab();
       watch({ type: 'job-end', job: id });
     }
   }
+
+  /** What the chat's model is told of a job that stalled: what it was doing, that nothing has ended it, and what it can do. */
+  const STALLED = (stall) =>
+    `${stallLine(stall)}. It is still open and nothing has ended it: it may be waiting on something that will never come. With the job tool you can ` +
+    '`stop` it (it can be picked up again from its notes), `tell` it something (read only if it makes another request), or leave it — `status` shows ' +
+    'it and its limits. This is said once: again only if it shows life and then stalls again.';
+  /** A stall not yet read by the model, taken back: the job showed life again, or ended. */
+  const unstall = (id) => {
+    for (let i = reports.length - 1; i >= 0; i--) if (reports[i].stall && reports[i].id === id) reports.splice(i, 1);
+  };
 
   /**
    * Stops a job for the user: one at work in the background ends where it is, and its end is said to the model with whatever
@@ -1577,13 +1603,15 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   /** `! <command>`: the user runs it themselves, where the model would be refused; the model sees what it printed. */
   async function shellRun(command) {
     stopper = new AbortController();
-    const run = await runCommand(command, { cwd: workspace().cwd, env: process.env, signal: stopper.signal });
+    const { cwd: where, spill } = workspace();
+    const run = await runCommand(command, { cwd: where, env: process.env, signal: stopper.signal });
     // How it ended, when not well, as the model's own shell says it: a failure that printed nothing is not "(no output)".
     const failed = Boolean(run.error) || run.stopped !== null || run.status !== 0;
     const ended = (text) => [text, run.stopped === 'interrupted' ? `(${INTERRUPTED})` : failed ? `(exit ${run.status ?? run.signal})` : ''].filter(Boolean).join('\n');
     const output = run.error ?? ended(cap(run.output.trimEnd(), undefined, run.omitted).toWellFormed());
-    // The user sees what their command printed; the model is given what a tool would have given it — without secrets, and well-formed.
-    const told = run.error ?? ended(capRedacted(run.output.trimEnd(), undefined, run.omitted).toWellFormed());
+    // The user sees what their command printed; the model is given what a tool would have given it — without secrets, well-formed,
+    // and when it is cut, the whole of it kept where the model's shell can read it.
+    const told = run.error ?? ended(capKept(run.output.trimEnd(), { dir: spill, omitted: run.omitted, whole: run.whole }).toWellFormed());
     settleTail();
     params.messages.push({ role: 'user', content: [{ type: 'text', text: `I ran \`${redact(command).text}\` myself:\n${told || '(no output)'}` }] });
     spoken = true;
@@ -1768,7 +1796,16 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
       return params;
     },
     /** The check a job at work is waiting on, as a line (`checks: make check (3m12s)`), or null: the job's row says it. */
-    jobActivity: (id) => activityOf(id)?.line ?? null,
+    /** What a job at work here is doing right now, and where it stands against its limits (`stateOf`); null when nothing says. */
+    jobState(id) {
+      // Asked at every draw of the job's row: a job that cannot be read is a row that says less, never a screen that fails.
+      try {
+        const { kind, line, short, meter } = stateOf(db, getJob(db, id));
+        return kind === 'running' ? null : { kind, line, short, meter };
+      } catch {
+        return null;
+      }
+    },
     get contextTokens() {
       return lastContext;
     },
@@ -1859,6 +1896,8 @@ export async function chat(db, { model, effort, resume = null, send, input = pro
     // Piped, nobody answers a question: one of the model's is not asked, an MCP call not on the allow list is refused, and a server that failed is said.
     watch: (e) => {
       if (e.type === 'retry' && e.job === undefined) return write(`${s.dim(`  › ${retryLine(e)}`)}\n`);
+      // The call that waits for the job holds the model: whoever reads this terminal is the one to be told.
+      if (e.type === 'stall') return write(`${s.yellow(`  › stalled: ${stallLine(e)} — sumo job show ${e.job} says where it got to`)}\n`);
       if (e.type === 'sources') return write(`\n${e.sources.map((page) => s.dim(`  ⎿  ${safeForTerminal(`${page.title} — ${page.url}`).replace(/\s+/g, ' ')}`)).join('\n')}\n`);
       if (e.type !== 'mcp') return;
       if (e.error) write(`${s.red(`mcp: ${e.error}`)}\n`);

@@ -1218,6 +1218,12 @@ test('what the user runs themselves is theirs to see in full, and reaches the mo
       assert.equal(await session.shell('echo token ghp_abcdefghijklmnopqrstuvwxyz0123456789'), 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789');
       const told = session.params.messages.at(-1).content[0].text;
       assert.equal(told, 'I ran `echo token [redacted]` myself:\ntoken [redacted]');
+      // More than the model is shown: the user sees the cut and how to narrow it, the model is told where the whole of it is.
+      const seen = await session.shell('for i in $(seq 1 2000); do echo "line $i of the output"; done; echo token ghp_abcdefghijklmnopqrstuvwxyz0123456789');
+      assert.match(seen, /\[cut \d+ characters from the middle — narrow the command: tail, grep, or a line range\]/);
+      const kept = /\[cut \d+ characters from the middle — the whole output is in (\S+) \(2001 lines\): grep it/.exec(session.params.messages.at(-1).content[0].text)?.[1];
+      assert.ok(kept?.startsWith(`${join(paths().logs, 'output')}/`), session.params.messages.at(-1).content[0].text.slice(7900, 8500));
+      assert.match(readFileSync(kept, 'utf8'), /^line 1 of the output\n[\s\S]*\nline 2000 of the output\ntoken \[redacted\]$/);
     } finally {
       db.close();
     }

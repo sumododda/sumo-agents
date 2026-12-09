@@ -24,6 +24,7 @@ import { CONFIG_DEFAULTS } from './setup.mjs';
 import { clip, estimateTokens, head, STOPWORDS } from './text.mjs';
 import { askedLimit, digest } from './tools.mjs';
 import { activityFile, changesSince, commitsSince, diffStat, hasCommit, snapshot, stillThere, takeBaseline, verdictLines, verify, writeChanges } from './verify.mjs';
+import { weighed, weightOf } from './weight.mjs';
 import { bringBack, dropTree, makeTree, sharedSourceDependencies, treeDiff } from './worktree.mjs';
 
 const AGENTS = ['scout', 'worker', 'reviewer'];
@@ -223,7 +224,7 @@ ${rules ? `\n## The user's standing rules — they hold here too\n${rules}\n` : 
 ${task.trim()}
 ${change ? `\n## The change to judge\n${change}\n` : ''}${guide ? `\n## How this kind of work is done here\n${guide}\n` : ''}
 ## How to work
-${job.agent === 'worker' ? workerRules(job, options) : ''}- Worth keeping if you are interrupted — what you found, what you tried, what is left: \`note\`.
+${job.agent === 'worker' ? weighed(workerRules(job, options), 'worker rules', options.weight) : ''}- Worth keeping if you are interrupted — what you found, what you tried, what is left: \`note\`.
 - When finished you must close the job, or nobody knows it ended: ${closing}
 ${REPORT[job.agent]}
 `;
@@ -455,7 +456,7 @@ function furnish(db, job, project, { task, guide, judged, reviews, testsMayChang
     // A retry is handed the first attempt's start instead — one in the project, never in a worktree made just now.
     const begin = start && !tree ? start : { snap: snapshot(where), declared: verifyCommands(where), baseline: null, asked: briefChecks(task, where) };
     if (agent === 'worker') writeState(db, job.id, { ...begin, testsMayChange, verdict: null, ...(tree ? { tree } : {}) });
-    writeFileSync(fileOf(job.id, 'brief.md'), renderBrief({ job, project: { ...project, path: where }, known, rules, situation: whereThingsStand(where), task, guide, change, options: { testsMayChange } }), { mode: 0o600 });
+    writeFileSync(fileOf(job.id, 'brief.md'), renderBrief({ job, project: { ...project, path: where }, known, rules, situation: whereThingsStand(where), task, guide, change, options: { testsMayChange, weight: weightOf(db, job.model) } }), { mode: 0o600 });
     if (tree) {
       const why = ownTree
         ? 'Several attempts are made at this task, each in a git worktree of its own; the one to keep is picked once all have closed.'
@@ -1143,6 +1144,210 @@ export function activityOf(id, now = Date.now()) {
   }
 }
 
+/**
+ * How long a job at work may show no sign of life — no byte of a reply, no call begun or ended, no output from a running
+ * command, no check begun — before it is marked stalled and whoever directs it is told. Ten minutes: longer than a check may
+ * run (nine, src/verify.mjs) and than a command left to its own limits (nine, two of silence, src/tools.mjs), so neither is
+ * ever a stall; shorter than what would end the job anyway — its time limit, an hour unless set otherwise. A command
+ * given longer by `timeout N` and silent for ten minutes is said all the same: said is that it has printed nothing, and
+ * whoever directs the job may leave it.
+ */
+const STALL_MS = 10 * 60_000;
+/** How often a run looks at whether its job has stalled. */
+const STALL_LOOK_MS = 15_000;
+/** How often a sign of life alone is written down: what another terminal reads of "printed 4s ago" is this fresh. */
+const LIFE_WRITTEN_MS = 5_000;
+/** The longest a command or a question is said in a state line. */
+const WHAT_CHARS = 60;
+
+/** Where a run writes what its job is doing right now, for a reader in another process (`stateOf`). */
+const pulseFile = (id) => fileOf(id, 'pulse.json');
+/** The jobs this process runs, by id: read here as they are, to the millisecond, never through the file. */
+const pulses = new Map();
+/** What a state line may hold of a command or a question: one line, nothing that drives a terminal, no secret. */
+const sayable = (text) => clip(redact(String(text)).text.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').replace(/\s+/g, ' ').trim(), WHAT_CHARS);
+
+/**
+ * Where a job stands against its limits, in one line: `req 12/150 · $0.41/$10.00 · 7/60 min · ctx 48k`. A limit the job
+ * does not have is left off its number; the context is said from the first thousand tokens. One wording for the row on the
+ * screen, `sumo job`, the status the chat's model reads and the meter the job itself is shown.
+ */
+function meterLine({ requests, maxRequests = null, usd, budget = null, ranMs, limitMs = null, context = 0 }) {
+  const minutes = Math.floor(Math.max(0, ranMs) / 60_000);
+  return [
+    `req ${requests}${maxRequests ? `/${maxRequests}` : ''}`,
+    `$${usd.toFixed(2)}${budget ? `/$${budget.toFixed(2)}` : ''}`,
+    `${minutes}${limitMs ? `/${Math.round(limitMs / 60_000)}` : ''} min`,
+    ...(context >= 500 ? [`ctx ${Math.round(context / 1000)}k`] : []),
+  ].join(' · ');
+}
+
+/** One state of a job at work as a line says it, with since when: the request it waits on, the call it runs, whom it waits for. */
+function stateLine(state, now) {
+  const since = span(now - state.since);
+  if (state.kind === 'model') {
+    if (state.retry) return `model: request ${state.request}, try ${state.retry.attempt} of ${state.retry.limit} again in ${span(state.retry.until - now)}`;
+    return `model: request ${state.request} (${since})`;
+  }
+  if (state.kind === 'tool') return `${state.what} (${since}${state.prints ? (state.printed ? `, printed ${span(now - state.printed)} ago` : ', nothing printed yet') : ''})`;
+  if (state.kind === 'user') return `waiting on you: ${state.what} (${since})`;
+  // Starting — its tools and its baseline being made ready — or closing: its change brought back, what it left running ended.
+  return `${state.kind} (${since})`;
+}
+
+/** A stall as one line says it, to the ledger, to whoever watches the job, and to the chat's model: for how long, and what the job was doing. */
+export const stallLine = ({ id, forMs, was }) => `j${id} has shown no sign of life for ${span(forMs)} — ${was}`;
+
+/**
+ * The pulse of one run of a job: what it is doing right now, since when, when it last showed life and where it stands
+ * against its limits — kept here for this process and written into the job's folder for any other (`stateOf` reads both).
+ * The run says each change as it happens: `request` (the model is asked), `retry` (asked again after a wait), `tool` and
+ * `done` (a call begun and answered), `printed` (a running command said something), `asking` and `asked` (somebody at the
+ * screen is put a question, and answered it), `alive` (a byte of a reply arrived), `spent` (a reply was paid for), `end`.
+ * Every one of them is a sign of life. With none for `stallMs` — and nobody being asked, and no check begun since — the job
+ * is marked stalled and `onStall` is told, once: `{ id, since, forMs, was }`, the state it was in as a line. The next sign
+ * of life takes the mark off (`onRevive`), and a later silence is a new stall. For the screen and for whoever directs the
+ * job only: nothing reads the file back as fact, and a job's verdict never hangs on it.
+ */
+export function beat(id, { limits = {}, now = Date.now, lookMs = STALL_LOOK_MS, stallMs = STALL_MS, onStall = null, onRevive = null } = {}) {
+  const began = now();
+  const record = {
+    pid: process.pid,
+    at: began,
+    state: { kind: 'starting', since: began },
+    stalled: null,
+    meter: { requests: 0, maxRequests: limits.requests ?? null, usd: 0, budget: limits.usd ?? null, from: began, limitMs: limits.ms ?? null, context: 0 },
+  };
+  /** The states a question to the user stands over: the call that asked goes on from where it was. */
+  const under = [];
+  let written = 0;
+  let ended = false;
+  // Written whole and then named, as every record here is: a reader never sees half of one. Failing to write it is never a reason to fail the run.
+  const write = () => {
+    written = now();
+    try {
+      writeFileSync(`${pulseFile(id)}.part`, JSON.stringify(record), { mode: 0o600 });
+      renameSync(`${pulseFile(id)}.part`, pulseFile(id));
+    } catch {
+      // Nobody in another terminal is told; this process still knows.
+    }
+  };
+  const alive = (changed = false) => {
+    if (ended) return;
+    record.at = now();
+    const revived = record.stalled !== null;
+    record.stalled = null;
+    if (changed || revived || record.at - written >= LIFE_WRITTEN_MS) write();
+    if (revived) onRevive?.({ id });
+  };
+  const enter = (state) => {
+    record.state = { ...state, since: now() };
+    alive(true);
+  };
+  const look = () => {
+    if (ended || record.stalled || record.state.kind === 'user') return;
+    // A check that began since is a sign of life too: its own process says so (`activityOf`), this one only waits on it.
+    const check = activityOf(id, now());
+    const life = Math.max(record.at, check ? Date.parse(check.since) : 0);
+    if (now() - life < stallMs) return;
+    record.stalled = { since: life };
+    write();
+    onStall?.({ id, since: life, forMs: now() - life, was: check?.line ?? stateLine(record.state, now()) });
+  };
+  const timer = setInterval(look, lookMs);
+  // Never what keeps the process from leaving: the run ends it, and a run that dies takes it along.
+  timer.unref?.();
+  pulses.set(id, record);
+  write();
+  return {
+    look,
+    alive: () => alive(),
+    request: (request) => enter({ kind: 'model', request, retry: null }),
+    retry: ({ attempt, limit, delayMs }) => enter({ kind: 'model', request: record.state.request ?? record.meter.requests + 1, retry: { attempt, limit, until: now() + delayMs } }),
+    tool: (name, command = null) => enter({ kind: 'tool', what: command === null ? `tool: ${sayable(name)}` : `${sayable(name)}: ${sayable(command)}`, prints: command !== null, printed: null }),
+    printed() {
+      if (record.state.kind === 'tool') record.state.printed = now();
+      alive();
+    },
+    // A call answered: the model is asked next, with the request that follows.
+    done: () => enter({ kind: 'model', request: record.meter.requests + 1, retry: null }),
+    asking(what) {
+      under.push(record.state);
+      enter({ kind: 'user', what: sayable(what) });
+    },
+    asked() {
+      record.state = under.pop() ?? record.state;
+      alive(true);
+    },
+    spent({ requests, usd, context }) {
+      Object.assign(record.meter, { requests, usd, context });
+      alive(true);
+    },
+    closing: () => enter({ kind: 'closing' }),
+    meter: () => meterLine({ ...record.meter, ranMs: now() - record.meter.from }),
+    end() {
+      ended = true;
+      clearInterval(timer);
+      if (pulses.get(id) === record) pulses.delete(id);
+      rmSync(pulseFile(id), { force: true });
+    },
+  };
+}
+
+/** The states a run says of itself. */
+const STATES = ['starting', 'model', 'tool', 'user', 'closing'];
+/** The pulse of a job's run: this process's own, else what a live process wrote for it; null when nothing says. */
+function pulseOf(id) {
+  const mine = pulses.get(id);
+  if (mine) return mine;
+  try {
+    const read = JSON.parse(readFileSync(pulseFile(id), 'utf8'));
+    const numbers = [read.at, read.state?.since, read.meter?.requests, read.meter?.usd, read.meter?.from, read.meter?.context];
+    return alive(read.pid) && STATES.includes(read.state?.kind) && numbers.every(Number.isFinite) ? read : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The one state an open job is in, for every reader — the chat's `job` status, the rows on its screen, `sumo job list`,
+ * `show` and `watch`: `{ kind, since, line, short, meter }`. Waiting on a `question` it asked; `queued` after other jobs;
+ * `stopped` or `not started` when no run holds it; and at work: waiting on the `model` (which request, for how long, or
+ * the wait before a try again), running a `tool` (which command, for how long, when it last printed), running `checks`
+ * (which one), waiting on the `user` (what they are asked), or `stalled` (for how long, and what it was doing: `was`).
+ * `since` is in milliseconds, null where nothing says; `short` is the state in a word and its time, for where a line has
+ * no room (`stalled 12m05s`); `meter` is where it stands against its limits, when a run says so. A job that is closed is
+ * its status.
+ */
+export function stateOf(db, job, now = Date.now()) {
+  const shown = shownStatus(db, job);
+  const plain = (kind, line, since = null) => ({ kind, since, line, short: line, meter: null });
+  if (job.status === 'needs_input') return plain('question', 'waiting on a question', Date.parse(job.updated_at));
+  if (job.status !== 'running') return plain(job.status, shown);
+  if (job.queued) return plain('queued', shown, Date.parse(job.created_at));
+  const timed = (kind, since, line, more = {}) => ({ kind, since, line, short: `${SHORT[kind] ?? kind} ${span(now - since)}`, ...more });
+  const check = activityOf(job.id, now);
+  const checks = check && timed('checks', Date.parse(check.since), check.line, { phase: check.phase });
+  // No run holds it: stopped, or never started — unless its checks are being run for it from a shell.
+  if (shown !== 'running') return checks ? { ...checks, meter: null } : plain(shown, shown);
+  const pulse = pulseOf(job.id);
+  // A run that says nothing of itself — its record could not be written — is running, and that is all that is known.
+  if (!pulse) return checks ? { ...checks, meter: null } : plain('running', shown);
+  const meter = meterLine({ ...pulse.meter, ranMs: now - pulse.meter.from });
+  const doing = checks ?? timed(pulse.state.kind, pulse.state.since, stateLine(pulse.state, now));
+  if (!pulse.stalled) return { ...doing, meter };
+  return timed('stalled', pulse.stalled.since, `stalled ${span(now - pulse.stalled.since)} — ${doing.line}`, { was: doing, meter });
+}
+/** A state in a word, where it is not its own name. */
+const SHORT = { user: 'asks you' };
+/** The states of a job a run is at work on, or whose checks run: the ones with something to say beyond the job's status. */
+const AT_WORK = new Set([...STATES, 'checks', 'stalled']);
+/** What a job is doing right now and where it stands against its limits, in one line, for whoever follows it; null when nothing is at work on it. */
+export function doingLine(db, id, now = Date.now()) {
+  const state = stateOf(db, getJob(db, id), now);
+  return AT_WORK.has(state.kind) ? [state.line, state.meter].filter(Boolean).join(' · ') : null;
+}
+
 /** Runs the checks now and records the verdict against the exact tree it judged. */
 export function verifyJob(db, id, now = new Date().toISOString()) {
   const { job, state, root } = checkable(db, id, 'verified');
@@ -1688,7 +1893,14 @@ export function listJobs(db, { all = false } = {}) {
   const where = all ? '' : `WHERE status IN ('running', 'needs_input')`;
   const rows = db.prepare(`SELECT * FROM jobs ${where} ORDER BY id DESC LIMIT ${LISTED}`).all();
   const total = db.prepare(`SELECT COUNT(*) AS n FROM jobs ${where}`).get().n;
-  return Object.assign(rows.map((row) => ({ ...row, shown: shownStatus(db, row), activity: activityOf(row.id)?.line ?? null })), { more: total - rows.length });
+  return Object.assign(
+    rows.map((row) => {
+      // What a job at work is doing and where it stands against its limits; one that is not at work is its status alone.
+      const state = stateOf(db, row);
+      return { ...row, shown: shownStatus(db, row), state: state.kind, since: state.since === null ? null : new Date(state.since).toISOString(), activity: AT_WORK.has(state.kind) ? state.line : null, meter: state.meter };
+    }),
+    { more: total - rows.length },
+  );
 }
 
 /** A queued job's state: the jobs it waits for — and, when one of them closed without DONE, that it will not start. */
@@ -1715,31 +1927,29 @@ const oneLine = (text, max) => clip(String(text).replace(/\s+/g, ' ').trim(), ma
 
 /**
  * Where every open job stands, for whoever directs them — the chat's model: two lines a job at most. Its id, agent,
- * project, route and title; its state — running, waiting on a question (asked whole by `sumo job show`), queued after
- * others, stopped, not started — with how long it has run where that is known, its requests and what it has cost so far;
- * then what it is doing now — the check it waits on, else its last call — and its latest note. `here` is what the caller
- * knows of the jobs it runs itself: `Map(id → { since, last })`, when the run began (ms) and its last call in a line.
+ * project, route and title; its state (`stateOf`) — at work on a request, a command or a check, waiting on the user or on
+ * a question (asked whole by `sumo job show`), stalled, queued after others, stopped, not started — and its meter: requests,
+ * cost and time against its limits or, with no run to say so, the requests it made and what they cost; then its latest note.
  */
-export function statusLines(db, { here = new Map(), now = Date.now() } = {}) {
+export function statusLines(db, { now = Date.now() } = {}) {
   const rows = db.prepare(`SELECT * FROM jobs WHERE status IN ('running', 'needs_input') ORDER BY id LIMIT ${STATUS_LISTED}`).all();
   const total = db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE status IN ('running', 'needs_input')`).get().n;
   if (rows.length === 0) return ['no job is open: none at work, none waiting, none queued'];
   const lines = rows.flatMap((job) => {
-    const mine = here.get(job.id);
-    const shown = shownStatus(db, job);
-    const spent = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM model_runs WHERE job_id = ?').get(job.id);
+    const at = stateOf(db, job, now);
     const state =
-      job.status === 'needs_input'
+      at.kind === 'question'
         ? `waiting on a question${job.waits?.startsWith('accept:') ? ` (its DONE could not be verified: ${job.waits.slice(7)})` : ''}: ${oneLine(lastAsked(job.id), 160)}`
-        : shown === 'running'
-          ? `running${mine?.since ? ` ${span(now - mine.since)}` : ''}`
-          : shown;
-    const doing = activityOf(job.id, now)?.line ?? mine?.last ?? null;
+        : AT_WORK.has(at.kind)
+          ? `running — ${oneLine(at.line, 200)}`
+          : at.line;
+    // A run says where its job stands against its limits; with none, the ledger says what its requests cost so far.
+    const spent = at.meter ? null : db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM model_runs WHERE job_id = ?').get(job.id);
+    const meter = at.meter ?? (spent.n > 0 ? `${spent.n} request${spent.n === 1 ? '' : 's'} · $${spent.usd.toFixed(2)}` : null);
     const note = readOr(fileOf(job.id, 'notes.md')).trim().split(/^### /m).filter(Boolean).at(-1)?.replace(/^[^\n]*\n/, '').trim();
-    const second = [doing && `now: ${oneLine(doing, 120)}`, note && `note: ${oneLine(note, 160)}`].filter(Boolean).join(' · ');
     return [
-      `j${job.id} ${job.agent} · ${job.project} · ${job.model}/${job.effort} — "${oneLine(job.title, 60)}": ${state}${spent.n > 0 ? ` · ${spent.n} request${spent.n === 1 ? '' : 's'} · $${spent.usd.toFixed(2)}` : ''}`,
-      ...(second ? [`   ${second}`] : []),
+      `j${job.id} ${job.agent} · ${job.project} · ${job.model}/${job.effort} — "${oneLine(job.title, 60)}": ${state}${meter ? ` · ${meter}` : ''}`,
+      ...(note ? [`   note: ${oneLine(note, 160)}`] : []),
     ];
   });
   return [...lines, ...(total > rows.length ? [`… ${total - rows.length} more open — sumo job list`] : [])];
@@ -1756,9 +1966,10 @@ export const reportOf = (id) => readOr(fileOf(id, 'report.md')).trim();
 export function show(db, id) {
   const job = getJob(db, id);
   const out = [jobLine(job, shownStatus(db, job)), `files: ${dirOf(id)}`];
-  // A check that runs for minutes says nothing meanwhile: what the job waits on is said here.
-  const doing = activityOf(id);
-  if (doing) out.push(`now: ${doing.line} — ${doing.phase}`);
+  // What it is doing right now, and since when: a check that runs for minutes, or a request that waits, says nothing meanwhile.
+  const state = stateOf(db, job);
+  if (AT_WORK.has(state.kind)) out.push(`now: ${state.line}${state.phase ? ` — ${state.phase}` : ''}`);
+  if (state.meter) out.push(`meter: ${state.meter}`);
   if (job.model && job.effort) out.push(`route: ${job.model}/${job.effort} — ${job.route_reason}`);
   const after = afterOf(job);
   if (after.length > 0) out.push(`after: ${after.map((dep) => standingOf(db, dep)).map((s) => `j${s.id} (${s.status}${s.by === s.id ? '' : `, retried as j${s.by}`})`).join(', ')}`);

@@ -107,12 +107,15 @@ sumo project show <name> | list [--all] [--json] | rescan <name> | alias <name> 
         [--reviews <id>]                 reviewer: judge that job's change (default: what is uncommitted)
         [--tests-may-change]             worker: this task is allowed to edit tests that already exist
         [--attempts 2|3]                 worker: that many attempts, each in a worktree of its own; the best verified one is kept
-sumo job brief|show|abandon <id>                  show says what a queued job waits for ("after: j12 (running)"); abandon closes what was
-                              queued behind the job too, as not started
+sumo job brief|show|abandon <id>                  show says what a queued job waits for ("after: j12 (running)"), and of one at work what it
+                              is doing now and its meter ("now: model: request 12 (48s)", "meter: req 12/150 · $0.41/$10.00 · 7/60 min");
+                              abandon closes what was queued behind the job too, as not started
 sumo job run <id>             runs the job here, in Sumo's own loop, on its route; it closes itself as its brief says
                               then, unasked: a first attempt that failed is retried one step up, risky work done is reviewed (jobs.review)
                               a job queued in the chat behind others (delegate's \`after\`) starts only once they have closed DONE
-sumo job watch <id>           what a job running in the chat is doing, as it does it (a Herdr tab shows this)
+sumo job watch <id>           what a job at work is doing, as it does it — run in the chat (a Herdr tab shows this) or by sumo job run
+                              in another terminal; while it prints nothing,
+                              every minute what it waits on and its meter — and that it has stalled, after ten minutes with no sign of life
 sumo job note|ask|answer|tell <id>                               (text on stdin; tell: a message a running job reads next)
         [--from-file <path>]             the text from a file, wherever it is read from stdin: new, note, ask, answer, tell, finish
 sumo job baseline <id>        the project's checks, before the work
@@ -121,7 +124,8 @@ sumo job changes <id>         everything the job changed, as one file
 sumo job finish <id> --status DONE|FAILED [--accept "<why>"]     (report on stdin)
 sumo job retry <id>           a failed job, or a done one reviewed with important >= 3, routed afresh
 sumo job stats [--project S] [--json]  jobs, done, failed, reviewed, avg important, and what a job took — per role and model/effort
-sumo job list [--all] [--json]         open jobs, each with its state: running, stopped, needs_input, queued after j12, not started`,
+sumo job list [--all] [--json]         open jobs, each with its state: running, stopped, needs_input, queued after j12, not started;
+                              one at work with what it waits on, since when — the model, a command, a check, you — or that it has stalled, and its meter`,
   prime: 'sumo prime [--budget N]',
   cost: 'sumo cost [--days N] [--project S] [--json]    what the requests cost, by kind and model: fresh input, cache reads, cache writes and output; then the cache rewrites — context written again while the cache should still have held it',
   apply: 'sumo apply <ops.json> [--source scribe|dream]',
@@ -985,8 +989,8 @@ async function watchJob(db, id) {
   }
 }
 
-/** How often a watcher says again that a check is still running. */
-const CHECK_SAID_MS = 60_000;
+/** How often a watcher says again what a job that prints nothing is doing: the request or the check it waits on, and for how long. */
+const STATE_SAID_MS = 60_000;
 
 async function watchRun(db, id, herdr) {
   const job = jobs.getJob(db, id);
@@ -1008,8 +1012,9 @@ async function watchRun(db, id, herdr) {
   // The chat running the job holds its run lock: free for a while with no end written, that chat is gone — closed
   // or crashed — and nothing will write the end, so the watch ends here rather than waiting for ever.
   let free = 0;
-  // A check that runs for minutes prints nothing meanwhile: every minute the watcher says it is still at it, and for how long.
-  let checkSaid = Date.now();
+  // A check that runs for minutes, or a request that waits, prints nothing meanwhile: every minute the watcher says what the
+  // job is doing and for how long — and that it has stalled, when it has.
+  let stateSaid = Date.now();
   for (;;) {
     // Looked at before reading, so nothing written before the end is missed.
     const ended = existsSync(jobs.endFile(id));
@@ -1018,11 +1023,11 @@ async function watchRun(db, id, herdr) {
     if (ended) break;
     free = heldBy(jobs.runLockFile(id)) === null ? free + 250 : 0;
     if (free >= GONE_MS) break;
-    if (at !== before) checkSaid = Date.now();
-    else if (Date.now() - checkSaid >= CHECK_SAID_MS) {
-      const doing = jobs.activityOf(id);
-      if (doing) process.stdout.write(safeForTerminal(`  … ${doing.line}\n`));
-      checkSaid = Date.now();
+    if (at !== before) stateSaid = Date.now();
+    else if (Date.now() - stateSaid >= STATE_SAID_MS) {
+      const doing = jobs.doingLine(db, id);
+      if (doing) process.stdout.write(safeForTerminal(`  … ${doing}\n`));
+      stateSaid = Date.now();
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -1085,7 +1090,7 @@ async function runJob(db, { args, flags }) {
     const all = jobs.listJobs(db, { all: flags.all });
     if (flags.json) return asJson({ jobs: [...all], more: all.more });
     if (all.length === 0) return [flags.all ? 'no jobs yet — sumo job new --project <name> --title <what> starts one' : 'no open jobs'];
-    return [...all.map((job) => `${jobs.jobLine(job, job.shown)}${job.activity ? `   — ${job.activity}` : ''}`), ...(all.more > 0 ? [`… ${all.more} older — sumo job show <id> for one of them`] : [])];
+    return [...all.map((job) => `${jobs.jobLine(job, job.shown)}${job.activity ? `   — ${job.activity}` : ''}${job.meter ? ` · ${job.meter}` : ''}`), ...(all.more > 0 ? [`… ${all.more} older — sumo job show <id> for one of them`] : [])];
   }
   if (sub === 'stats') {
     return flags.json ? asJson({ routes: jobs.stats(db, { project: flags.project, rows: true }) }) : jobs.stats(db, { project: flags.project });
@@ -1125,9 +1130,15 @@ async function runJob(db, { args, flags }) {
       if (begun.closed) throw new Refusal(begun.closed.map(({ line }) => line).join('\n') || `j${id} could not be started`);
       if (begun.elsewhere) throw new Refusal(`j${id} was started elsewhere a moment ago — sumo job show ${id}`);
       // The run's own machinery, loaded only for a run: the loop brings the SDK, and no other command needs any of it.
-      const [{ jobPrinter }, { runJob: runJobLoop, runLines }, herdr] = await Promise.all([import('./chat.mjs'), import('./loop.mjs'), import('./herdr.mjs')]);
+      const [{ jobPrinter }, { runJob: runJobLoop, runLines }, herdr, { redact }] = await Promise.all([import('./chat.mjs'), import('./loop.mjs'), import('./herdr.mjs'), import('./redact.mjs')]);
       // What the model and its commands print reaches this terminal as text only: no escape of theirs titles the window or writes the clipboard.
-      const watch = process.stdout.isTTY ? jobPrinter((t) => process.stdout.write(safeForTerminal(t)), styles(colourEnabled())) : {};
+      const shown = process.stdout.isTTY ? jobPrinter((t) => process.stdout.write(safeForTerminal(t)), styles(colourEnabled())) : {};
+      // And it is written down as it happens, without its secrets, as a job run in the chat is: `sumo job watch` follows it from
+      // any terminal, and with nobody at this one — piped, in a script — a stall is still on record.
+      const followed = (each) => {
+        const record = jobPrinter((t) => jobs.appendLive(each, redact(t).text), styles(false), { clean: (t) => redact(t).text });
+        return Object.fromEntries(Object.keys(record).map((heard) => [heard, (...said) => (record[heard](...said), shown[heard]?.(...said))]));
+      };
       // Ctrl-C stops the run the way Esc stops one in the chat: what it started is stopped, and how it ended is still said.
       const stop = new AbortController();
       const interrupt = () => stop.abort();
@@ -1141,8 +1152,30 @@ async function runJob(db, { args, flags }) {
           db,
           id,
           async (each, warnings = []) => {
-            last = await runJobLoop(db, each, { ...watch, signal: stop.signal, ...(process.stdout.isTTY && each === id ? { onStart: (job) => tabBegins(db, job, watch.onStart, herdr) } : {}) });
-            return [...warnings, ...runLines(last), ...last.settled];
+            const watch = followed(each);
+            // The record is this run's from the moment it starts: one refused before that — the job is being run elsewhere — writes
+            // nothing into the record of the run that holds it.
+            let started = false;
+            let ended = [];
+            try {
+              last = await runJobLoop(db, each, {
+                ...watch,
+                signal: stop.signal,
+                onStart: (job) => {
+                  jobs.startLive(each);
+                  started = true;
+                  if (process.stdout.isTTY && each === id) tabBegins(db, job, watch.onStart, herdr);
+                  else watch.onStart(job);
+                },
+              });
+              ended = runLines(last);
+              return [...warnings, ...ended, ...last.settled];
+            } catch (cause) {
+              ended = [cause.message];
+              throw cause;
+            } finally {
+              if (started) jobs.endLive(each, ended.map((line) => redact(line).text));
+            }
           },
           { signal: stop.signal },
         );
