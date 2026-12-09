@@ -1491,6 +1491,43 @@ test('a job in the background: the turn that delegates ends and the box is free;
   });
 });
 
+test('/stop says what was queued behind the job it stops, and that those are closed as not started; a job that is only queued is stopped the same way, and which one is asked when there are several', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const events = new EventEmitter();
+    const stopped = [];
+    const session = {
+      model: 'opus', effort: 'high', routed: null, contextTokens: 0, commands: [],
+      start: () => '',
+      expand: (line) => (line.startsWith('/stop') ? { control: 'stop', args: line.slice(5).trim() } : { text: line, said: line }),
+      interrupt() {}, end() {}, tell: () => false, steer() {}, unsteer: () => false, waiting: () => 0,
+      // One job at work with two queued behind it, and one queued behind something else.
+      running: () => [41], queued: () => [42, 43, 44], behind: (id) => (id === 41 ? [42, 43] : []), stop: (id) => stopped.push(id),
+      where: () => ({ cwd: '/work/here', name: 'here', branch: null }), spent: () => 0,
+    };
+    const tty = fakeTty({ columns: 120 });
+    const ui = runUi({ session, events, stdin: tty.stdin, stdout: tty.stdout, messages: ['Working'], cwd: '/work/here', logo: [], listFiles: async () => [], debug: true });
+    const shows = async (pattern, what) => {
+      for (let i = 0; i < 300; i++) {
+        if (pattern.test(tty.screen())) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.fail(`the screen never showed ${what}:\n${tty.screen()}`);
+    };
+    try {
+      await tty.type('/stop', ENTER);
+      await shows(/which one — \/stop j41 or \/stop j42 or \/stop j43 or \/stop j44/, 'the jobs it could mean, queued ones among them');
+      assert.deepEqual(stopped, []);
+      await tty.type('/stop j41', ENTER);
+      await shows(/stopping j41 — it can be picked up again: ask for it by its id · queued behind it, and closed as not started: j42,\s+j43/, 'what was queued behind the job stopped');
+      await tty.type('/stop j44', ENTER);
+      await shows(/j44 was queued, and is closed as not started\n/, 'a queued job stopped');
+      assert.deepEqual(stopped, [41, 44]);
+    } finally {
+      ui.unmount();
+    }
+  });
+});
+
 test('a job thinking in the background does not redraw the screen at every word of the thought, and its line says only that it is working', async () => {
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();

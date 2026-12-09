@@ -4,6 +4,34 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+- **The chat's model directs its jobs.** It had one tool for them, `delegate`, and after that no hand on them: a
+  job that stopped on a question waited for you, sometimes for days. A second tool, `job`, lets it see where every
+  open job stands (running and for how long, what it is doing now, its requests and cost; waiting on a question;
+  queued; stopped), stop one where it is, tell a running one something — marked as the model's word, never yours —
+  and answer a job's question and resume it. It answers itself only when memory or the code settles it; what is yours
+  to decide it asks you first and passes your answer on, recorded as yours. Neither answer is ever kept as a turn you
+  typed. A job's question now reaches the model as it is asked, whole, not only your screen.
+- **A report is never left unread.** After three turns in a row started by reports, the next report used to wait
+  until you typed. Now every report is put to the model when it comes. What stops after three such turns is new
+  work: a new `delegate` is refused, with a line telling the model to say where things stand and wait for you.
+  Continuing an open job, answering or stopping one still works. Four jobs at work at once stays the limit.
+- **A job can wait for another.** `delegate` takes `after` — job numbers, or the short `key` an earlier call gave,
+  in the same reply or before. The job is made at once and listed as `queued after j12`; code starts it when every
+  job it names has closed DONE, with their reports in its brief, and where it begins is taken then, after their work.
+  If one of them fails, is abandoned or is stopped, it is closed as not started, saying which, and the model
+  decides. Two workers in one project can run one after the other this way, in the project itself. Twelve may be
+  queued; they do not count toward the four at work. A chat that closes leaves its queued jobs open, to be picked
+  up again; `/stop` says what was queued behind the job it stops; `sumo job list` and `show` say what a job waits
+  for, and `sumo job abandon` closes what was queued behind it.
+- **Two kinds of unverified work the model may take.** A worker whose DONE could not be verified waited for you,
+  whatever the reason. The chat's model may now close it in two cases, on evidence it gives in a sentence: the
+  project has no check at all, or the only thing in the way is tests changed by somebody else's commits during the
+  run. The checks are run again first; the report says "Accepted without verification by the chat's model", why,
+  and the evidence. A check that failed or could not be compared, a secret in the change, or tests the job itself
+  changed are refused and stay yours, as does anything the job's author asks for itself.
+- **A project with no check says so when work is handed to it**, in the delegate call's answer, so the brief can
+  name one under `## Check`.
+
 ## 0.9.0 — 2026-11-30
 
 - **A refusal becomes a question you can answer.** Three things the model was told to have you do by hand are now

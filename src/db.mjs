@@ -456,6 +456,12 @@ const MIGRATIONS = [
     spec TEXT NOT NULL
   ) STRICT;
   `,
+  // 19 — the job graph, and what an open job waits on. `after_jobs`: the jobs this one was made to follow, as a JSON list of
+  // ids, kept for good so a list can say "after j12". `queued`: 1 while it has not been started — code starts it once every
+  // job it follows has closed DONE (jobs.mjs `startQueued`); null once started, or for a job made to run at once.
+  // `waits`: why a job that stopped on a question waits — `question`, or `accept:<kind>` when its DONE could not be verified
+  // and it asks for the work to be taken as it stands; null while it waits on nothing. All nullable: a job from before has none.
+  (db) => addColumnsIfMissing(db, 'jobs', ['after_jobs TEXT', 'queued INTEGER', 'waits TEXT']),
 ];
 
 /**

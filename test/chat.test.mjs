@@ -1754,9 +1754,9 @@ test('the chat offers the MCP tools behind tool search, names the servers to the
       await session.say('echo things');
 
       const first = seen[0];
-      assert.deepEqual(first.tools.map((t) => t.name).slice(0, 7), ['bash', 'str_replace_based_edit_tool', 'delegate', 'ask', 'web_search', 'web_fetch', 'tool_search_tool_regex']);
-      assert.equal(first.tools.length, 7 + 9);
-      assert.ok(first.tools.slice(7).every((t) => t.defer_loading === true && t.name.startsWith('mcp__demo__')), 'the MCP tools are deferred, so none of them sits in the context');
+      assert.deepEqual(first.tools.map((t) => t.name).slice(0, 8), ['bash', 'str_replace_based_edit_tool', 'delegate', 'job', 'ask', 'web_search', 'web_fetch', 'tool_search_tool_regex']);
+      assert.equal(first.tools.length, 8 + 9);
+      assert.ok(first.tools.slice(8).every((t) => t.defer_loading === true && t.name.startsWith('mcp__demo__')), 'the MCP tools are deferred, so none of them sits in the context');
       assert.match(first.system[0].text, /demo \(9 tools\)/, 'the model is told which servers there are');
       assert.doesNotMatch(first.system[0].text, /broken/);
       const told = watched.find((e) => e.type === 'mcp');
@@ -2277,7 +2277,7 @@ test('a file outside the project that the user let change is not the project\'s 
   });
 });
 
-test('fan-out has a ceiling: four jobs at work at once, and three turns nobody typed in a row — after that the reports wait for the user, and ride in with their next message as an event', async () => {
+test('fan-out has a ceiling of four jobs at work at once; a report is read however many turns nobody typed came before it — continuing open jobs is not what waits for the user (a new job is: test/job-control.test.mjs)', async () => {
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();
     try {
@@ -2289,7 +2289,7 @@ test('fan-out has a ceiling: four jobs at work at once, and three turns nobody t
         chat: [
           { reply: reply('tool_use', ids.slice(0, 5).map((id, i) => call(`t${i}`, 'delegate', { job: id }))) },
           { reply: reply('end_turn', [{ type: 'text', text: 'four are looking' }]) },
-          // Each turn the reports wake delegates again: a chain with no end, unless something ends it.
+          // Each turn the reports wake continues another open job: every report is read, as long as there are jobs to continue.
           { reply: reply('tool_use', [call('t5', 'delegate', { job: ids[5] })]) },
           { reply: reply('end_turn', [{ type: 'text', text: 'one more' }]) },
           { reply: reply('tool_use', [call('t6', 'delegate', { job: ids[6] })]) },
@@ -2319,7 +2319,7 @@ test('fan-out has a ceiling: four jobs at work at once, and three turns nobody t
       assert.deepEqual(session.running(), ids.slice(0, 4));
       assert.equal((await asked).text, 'four are looking');
 
-      // They report. Each wake reads what waits and delegates again; the third such turn is the last that starts on its own.
+      // They report. Each wake reads what waits and continues another job; the fourth such turn starts on its own like the first.
       working.open();
       await until(() => session.waiting() > 0 && session.running().length === 0, 'the four reports');
       assert.equal((await session.wake()).text, 'one more');
@@ -2327,20 +2327,16 @@ test('fan-out has a ceiling: four jobs at work at once, and three turns nobody t
       assert.equal((await session.wake()).text, 'and another');
       await until(() => session.waiting() === 1, 'the sixth report');
       assert.equal((await session.wake()).text, 'and one more');
-      await until(() => session.running().length === 0, 'the seventh job to end');
-      assert.equal(session.waiting(), 0, 'three turns nobody typed in a row: the next report waits for the user');
-      assert.equal(await session.wake(), null);
-      assert.equal(seen.chat.length, 8, 'no request was made for it');
-
-      // The user speaks: the report rides in with their message, as an event in their turn, and turns may wake again after it.
-      assert.equal((await session.say('what did they find')).text, 'they found things');
+      await until(() => session.running().length === 0 && session.waiting() === 1, 'the seventh report');
+      // A fourth turn nobody typed: the report is not left for the user's next message.
+      assert.equal((await session.wake()).text, 'they found things');
       const sent = seen.chat[8].messages.at(-1);
       assert.equal(sent.role, 'user');
-      assert.equal(sent.content[0].text, 'what did they find');
-      assert.match(sent.content[1].text, new RegExp(`^<event>\\nAn automated event, not a message from the user: j${ids[7]} has reported\\.[\\s\\S]*\\n</event>$`));
+      assert.match(sent.content[0].text, new RegExp(`^<event>\\nAn automated event, not a message from the user: j${ids[7]} has reported\\.[\\s\\S]*\\n</event>$`));
       assert.ok(!seen.chat.flatMap((p) => p.messages).some((m) => m.role === 'system' && /has reported/.test(m.content)), 'no report ever went in as operator text');
       assert.equal(session.waiting(), 0);
-      assert.deepEqual(db.prepare('SELECT text FROM user_turns ORDER BY id').all().map((r) => r.text), ['look everywhere', 'what did they find']);
+      assert.equal(await session.wake(), null, 'nothing waits: there is nothing to wake for');
+      assert.deepEqual(db.prepare('SELECT text FROM user_turns ORDER BY id').all().map((r) => r.text), ['look everywhere']);
       assert.ok(paired(session.params.messages));
       await session.settle();
     } finally {

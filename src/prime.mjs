@@ -162,7 +162,7 @@ function leftOff(db, now) {
 
 function jobs(db, now) {
   const rows = db.prepare(`SELECT * FROM jobs WHERE status IN ('running', 'needs_input') ORDER BY updated_at DESC LIMIT 5`).all();
-  return rows.map((j) => `Job j${j.id} ${j.project} "${clip(j.title, 60)}" ${j.status.toUpperCase()} (${ago(j.updated_at, now)}) → sumo job show ${j.id}`);
+  return rows.map((j) => `Job j${j.id} ${j.project} "${clip(j.title, 60)}" ${j.queued ? 'QUEUED' : j.status.toUpperCase()} (${ago(j.updated_at, now)}) → sumo job show ${j.id}`);
 }
 
 /**
