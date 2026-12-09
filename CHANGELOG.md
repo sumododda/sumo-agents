@@ -2,7 +2,7 @@
 
 What each release changed for you. The commit of each version has the full detail.
 
-## Unreleased
+## 0.10.0 — 2026-12-09
 
 - **Memory keeps less, and says it better: two kinds, rules and facts.** Sumo saved nearly everything you said in
   passing, searched it constantly, and a search answered with pages. Now a **rule** is how you want things done
