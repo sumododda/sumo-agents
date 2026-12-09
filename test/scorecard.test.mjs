@@ -548,7 +548,8 @@ test('Discover on the settings page asks Anthropic and Cursor, then fetches list
     page.key('up');
     for (let i = 0; i < 60 && !/› Discover\s/.test(screen()); i++) page.key('down');
     page.key('enter');
-    await new Promise((r) => setTimeout(r, 40));
+    // Three answers, each a timer away: waited for until said, not for a fixed while — a loaded machine took longer.
+    for (const end = Date.now() + 10_000; Date.now() < end && !/list prices for 7 models/.test(screen()); ) await new Promise((r) => setTimeout(r, 10));
     assert.match(screen(), /found: haiku, sonnet, opus, fable, claude-opus-4-8 — listed, but Sumo cannot run them, off: claude-haiku-4-5-20251001 — Cursor: runs composer, cursor\/gpt-5\.5 — 2 refused for this key, off — not found, turned off: grok — list prices for 7 models/);
     assert.deepEqual(order.slice(-2), ['prices asked', 'prices answered'], 'the prices are read once both lists are in');
     assert.deepEqual(order.slice(0, 2).sort(), ['anthropic asked', 'cursor asked'], 'Anthropic and Cursor are asked together');
