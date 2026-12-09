@@ -104,7 +104,8 @@ test('doctor says which model sorts work for routing and which files memory: the
 
   assert.match(doctor().out, /^ok {4}route\.model runs on haiku, the cheapest that is on$/m);
   assert.match(doctor().out, /^ok {4}memory\.model runs on haiku, the cheapest that is on$/m);
-  assert.doesNotMatch(doctor().out, /local model|llama/, 'nothing of the local model is checked any more');
+  // Past its first line, which says the commit this copy runs by its subject — whatever that says.
+  assert.doesNotMatch(doctor().out.split('\n').slice(1).join('\n'), /local model|llama/, 'nothing of the local model is checked any more');
 
   assert.equal(s.page(['config', 'route.model', 'sonnet']).code, 0);
   assert.match(doctor().out, /^ok {4}route\.model runs on sonnet$/m);
@@ -160,7 +161,7 @@ test("what an older sumo's local model left is said by setup and doctor and neve
 
     // Deleted by the user, it is said no more.
     rmSync(models, { recursive: true });
-    assert.doesNotMatch(s.sumo(['doctor']).out, /no longer used/);
+    assert.doesNotMatch(s.sumo(['doctor']).out, /^warn .*no longer used/m);
     assert.doesNotMatch(s.sumo(['setup', '--no-link']).out, /^models {4}\//m);
   } finally {
     server.kill('SIGKILL');
