@@ -147,9 +147,9 @@ test('config refuses a model that is off or that Sumo does not know, for the cha
   const pass = s.page(['config', 'memory.model', 'fable']);
   assert.equal(pass.code, 2);
   assert.match(pass.err, /fable is off — turn it on under API models, on the settings page \(sumo config\)/);
-  assert.match(s.page(['config', 'memory.model', 'gpt']).err, /no such model "gpt" — one of: local, off, haiku, sonnet, opus, fable/);
+  assert.match(s.page(['config', 'memory.model', 'gpt']).err, /no such model "gpt" — one of: cheapest, off, haiku, sonnet, opus$/m, 'the ones that can be picked now');
   assert.match(s.page(['config', 'memory.model', 'off']).out, /memory\.model = off/);
-  assert.match(s.page(['config', 'memory.model', 'local']).out, /memory\.model = local/);
+  assert.match(s.page(['config', 'memory.model', 'cheapest']).out, /memory\.model = cheapest/);
 });
 
 test('doctor says which models are on, fails when none is or when a configured one is off, and warns while nothing was checked', () => {
@@ -184,38 +184,39 @@ test('doctor says which models are on, fails when none is or when a configured o
   assert.match(noneOn.out, /^FAIL {2}models on: none; off: haiku, sonnet, opus, fable — turn one on under API models, on the settings page: sumo config$/m, noneOn.out);
 });
 
-test('the passes: a writer set to a model that is off fails without calling it; the retry after a failed local call goes to the cheapest model that is on, or nowhere', () => {
+test('the passes run on the model picked, else the cheapest that is on: one switched off since is passed over, and with none on the pass fails without a call', () => {
   const s = sandbox();
   const ops = [{ op: 'add', type: 'preference', scope: 'global', topic: 'git', body: 'Always squash merge', turn: 1, quote: 'always squash merge' }];
-  const keyed = { ANTHROPIC_API_KEY: 'sk-ant-test', STUB_LOCAL_FAILS: '1' };
+  const keyed = { ANTHROPIC_API_KEY: 'sk-ant-test' };
+  const runs = () => s.sql((db) => db.prepare('SELECT kind, model, ok, note FROM model_runs ORDER BY id').all());
 
   s.page(['config', 'memory.model', 'opus']);
-  s.page(['models', 'disable', 'opus']);
   s.hook('prompt', { session_id: 'one', prompt: 'from now on always squash merge' });
   s.modelWillSay(ops);
-  const off = s.sumo(['memory', 'run'], { extraEnv: keyed });
-  assert.match(off.out, /^failed — opus is off — turn it on under API models, on the settings page \(sumo config\), or set Memory › Filed by to local there/, off.out + off.err);
-  assert.deepEqual(s.sql((db) => db.prepare('SELECT model, ok FROM model_runs').all().map((r) => [r.model, r.ok])), [['opus', 0]], 'the refusal is in the ledger, no call was made');
+  assert.match(s.sumo(['memory', 'run'], { extraEnv: keyed }).out, /^read 1 turns/);
+  assert.equal(s.modelWasShown().model, 'opus', 'the model picked');
+  assert.deepEqual(runs().map((r) => [r.kind, r.model, r.ok]), [['scribe', 'opus', 1]], 'a paid call, in the ledger under its own kind');
 
-  // Back on the local model, with haiku off: the retry goes to sonnet, the cheapest model that is on.
-  s.page(['config', 'memory.model', 'local']);
+  // Opus switched off since: the pick reads as none, and the cheapest that is on files.
+  s.page(['models', 'disable', 'opus']);
+  s.hook('prompt', { session_id: 'two', prompt: 'and always rebase first' });
+  s.modelWillSay([]);
+  assert.match(s.sumo(['memory', 'run'], { extraEnv: keyed }).out, /^read 1 turns/);
+  assert.equal(s.modelWasShown().model, 'haiku');
   s.page(['models', 'disable', 'haiku']);
-  const retried = s.sumo(['memory', 'run'], { extraEnv: keyed });
-  assert.match(retried.out, /^read 1 turns/, retried.out + retried.err);
-  const rows = s.sql((db) => db.prepare('SELECT model, ok, note FROM model_runs ORDER BY id').all());
-  assert.deepEqual(rows.slice(1).map((r) => [r.model, r.ok]), [['local', 0], ['sonnet', 1]]);
-  assert.match(rows[1].note, /retrying on sonnet/);
-  assert.equal(s.modelWasShown().model, 'sonnet');
+  s.hook('prompt', { session_id: 'three', prompt: 'and never amend a pushed commit' });
+  assert.match(s.sumo(['memory', 'run'], { extraEnv: keyed }).out, /^read 1 turns/);
+  assert.equal(s.modelWasShown().model, 'sonnet', 'the cheapest of those still on');
 
-  // With no API model on there is nothing to retry on: the local failure is the failure.
+  // With no Claude model on there is nobody to ask: the pass fails saying so, and no call is made.
   s.page(['models', 'disable', 'sonnet']);
   s.page(['models', 'disable', 'fable']);
-  s.hook('prompt', { session_id: 'two', prompt: 'and always rebase first' });
+  s.hook('prompt', { session_id: 'four', prompt: 'and always sign the tags' });
+  const before = runs().length;
   const alone = s.sumo(['memory', 'run'], { extraEnv: keyed });
-  assert.match(alone.out, /^failed — /, alone.out + alone.err);
-  const last = s.sql((db) => db.prepare('SELECT model, ok, note FROM model_runs ORDER BY id DESC LIMIT 1').get());
-  assert.equal(last.model, 'local');
-  assert.doesNotMatch(last.note, /retrying/);
+  assert.match(alone.out, /^failed — no Claude model is on — turn one on under API models, on the settings page \(sumo config\)/, alone.out + alone.err);
+  assert.equal(s.modelWasShown().model, 'sonnet', 'nothing was asked since');
+  assert.ok(runs().slice(before).every((r) => r.model === 'none' && r.ok === 0), 'the refusal is in the ledger');
 });
 
 test('a job routed to a model that has since been turned off is not run', () => {

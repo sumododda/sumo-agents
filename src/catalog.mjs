@@ -286,6 +286,38 @@ export function onModels(db, env = process.env) {
   return allModels(db).filter((name) => states[name].on && (laneOf(name) === 'claude' || cursorKeyIn(env)));
 }
 
+/**
+ * The models that can take a question with a schema'd answer outside any conversation (`callModel`), cheapest first: Claude's
+ * that are on. One of Cursor's cannot: its SDK runs an agent, and holds an answer to no schema.
+ */
+export function askableModels(db) {
+  const states = modelStates(db);
+  return allModels(db).filter((name) => states[name].on && laneOf(name) === 'claude');
+}
+
+/** Why a model cannot take such a question, in a word for a row of choices — it is Cursor's, or off — or null while it can. */
+export function unaskable(db, name) {
+  if (laneOf(name) === 'cursor') return 'Cursor';
+  return modelStates(db)[name]?.on ? null : 'off';
+}
+
+/** What a setting that picks one of those models holds while none is picked: the cheapest of them, whichever that is now. */
+export const CHEAPEST = 'cheapest';
+
+/**
+ * The model a setting that picks one for such questions names now (`route.model`, `memory.model`): the one stored, while it
+ * is on and can take the question; else the cheapest that can — so a model since switched off, and the `local` an older
+ * Sumo stored, read as nothing picked. Null when no model can take it.
+ */
+export function pickedModel(db, key) {
+  const can = askableModels(db);
+  const stored = getMeta(db, `config.${key}`);
+  return can.includes(stored) ? stored : (can[0] ?? null);
+}
+
+/** What to do when no model can take such a question. */
+export const NONE_ASKABLE = 'no Claude model is on — turn one on under API models, on the settings page (sumo config)';
+
 /** The models a job or a chat turn may be routed to, weakest first: the ones on the job ladder (`modelLadder`) that are on and can run here. */
 export const usableJobModels = (db, env = process.env) => onModels(db, env).filter((name) => listedPrice(name));
 

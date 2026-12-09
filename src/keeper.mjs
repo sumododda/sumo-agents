@@ -13,7 +13,7 @@ const TIDY_RETRY_MS = 6 * 3_600_000;
  * raises pairs that say one thing or disagree, fills in search terms. A session starting or ending runs it by itself
  * (`auto`): finished conversations only, and no filing while filing is paused. `sumo memory run` runs it now — also
  * over conversations still going on, and through a pause — and `--tidy` tidies now whatever is due. A tidy that failed
- * is not tried again by itself for six hours: a local model that is down must not turn every pass into a failed tidy.
+ * is not tried again by itself for six hours: a model that is down must not turn every pass into a failed tidy.
  * Returns what each half did: `{ filed, tidied }`, `tidied` null when it did not tidy.
  */
 export async function runMemoryPass(db, { now = new Date().toISOString(), tidy = false, auto = false } = {}) {

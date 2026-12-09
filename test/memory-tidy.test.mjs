@@ -18,7 +18,7 @@ function seed(s, memories) {
   });
 }
 
-/** What the local model answers one kind of tidy call; the other calls get the usual answer. */
+/** What the model answers one kind of tidy call; the other calls get the usual answer. */
 const willAnswer = (s, kind, output) => writeFileSync(join(s.root, `model-answer.json.${kind}`), JSON.stringify({ is_error: false, structured_output: output, usage: { input_tokens: 900, output_tokens: 40 }, total_cost_usd: 0 }));
 
 /** Every request the stand-in was sent, in order. */
@@ -30,7 +30,7 @@ const asked = (s) => {
 /** Marks memory tidied at `at`, so a pass owes none. */
 const tidiedAt = (s, at) => s.sql((db) => db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('dream.last_tidy', ?)`).run(at));
 
-test('code picks the pairs, the local model judges them, and the user settles them: nothing is superseded or forgotten by the pass', () => {
+test('code picks the pairs, the model judges them, and the user settles them: nothing is superseded or forgotten by the pass', () => {
   const s = sandbox();
   seed(s, [
     { body: 'deploys run nightly from the mac mini in the office', at: '2026-09-21T00:00:00.000Z' },
@@ -160,22 +160,34 @@ test('the tidy is due weekly and for no other reason — conversations finishing
   }
 });
 
-test('the tidy calls the local model only, and one that could not answer leaves it owed', () => {
+test('the tidy runs on the model that files memory, does nothing while that is off, and one that could not answer leaves it owed', () => {
   const s = sandbox();
   seed(s, [
     { body: 'deploys run from the mac mini in the office' },
     { body: 'deploys run from the linux box in the office' },
   ]);
-  // On a paid model the tidy is not run at all.
-  s.sql((db) => db.prepare(`INSERT INTO meta (key, value) VALUES ('config.memory.model', 'haiku')`).run());
-  assert.match(s.sumo(['memory', 'run', '--tidy']).out, /^tidy: nothing to do — memory is tidied by the local model only/);
-  assert.deepEqual(asked(s).filter((r) => String(r.kind).startsWith('dream-')), []);
+  const set = (value) => s.sql((db) => db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config.memory.model', ?)`).run(value));
+  const tidying = () => asked(s).filter((r) => String(r.kind).startsWith('dream-'));
+  // With the pass off the tidy is not run at all.
+  set('off');
+  assert.match(s.sumo(['memory', 'run', '--tidy']).out, /^tidy: nothing to do — memory\.model is off/);
+  assert.deepEqual(tidying(), []);
 
-  s.sql((db) => db.prepare(`DELETE FROM meta WHERE key IN ('config.memory.model', 'dream.last_tidy')`).run());
-  const failing = s.sumo(['memory', 'run', '--tidy'], { extraEnv: { STUB_LOCAL_FAILS: '1' } });
+  set('sonnet');
+  s.sql((db) => db.prepare(`DELETE FROM meta WHERE key = 'dream.last_tidy'`).run());
+  const failing = s.sumo(['memory', 'run', '--tidy'], { extraEnv: { STUB_FAILS: 'dream-keys,dream-repeats,dream-pairs' } });
   assert.match(failing.out, /^tidy: failed — /);
   assert.equal(s.sql((db) => db.prepare(`SELECT value FROM meta WHERE key = 'dream.last_tidy'`).get()), undefined, 'still due');
   assert.match(s.sumo(['memory', 'status']).out, /due: the next pass tidies/);
+
+  // Answered, every step of it ran on the model picked, and each call is a row of the ledger: a tidy is paid for.
+  willAnswer(s, 'dream-keys', { memories: [] });
+  willAnswer(s, 'dream-repeats', { repeats: [] });
+  willAnswer(s, 'dream-pairs', { pairs: [{ pair: 1, label: 'unrelated' }] });
+  assert.match(s.sumo(['memory', 'run', '--tidy']).out, /^tidy: /);
+  assert.ok(tidying().length > 0);
+  assert.deepEqual([...new Set(tidying().map((r) => r.model))], ['sonnet']);
+  assert.deepEqual(s.sql((db) => db.prepare(`SELECT DISTINCT kind, model FROM model_runs WHERE ok = 1`).all().map((r) => ({ ...r }))), [{ kind: 'dream', model: 'sonnet' }]);
 });
 
 test('pairs are picked from a bounded index, never every pair: two thousand memories in a moment, and a shared topic alone makes no pair', async () => {
@@ -226,7 +238,7 @@ test('pairs are picked from a bounded index, never every pair: two thousand memo
   }
 });
 
-test('a pair the repeat check named while the local model cannot judge it waits, and the next tidy judges it first', () => {
+test('a pair the repeat check named while the model cannot judge it waits, and the next tidy judges it first', () => {
   const s = sandbox();
   seed(s, [{ body: 'I prefer short answers' }, { body: 'keep your replies brief' }]);
   willAnswer(s, 'dream-keys', { memories: [] });
@@ -306,8 +318,8 @@ test('a tidy whose model gives nothing for some memories asks about each once, a
   assert.equal(s.sumo(['memory', 'run', '--tidy']).code, 0);
   assert.equal(calls('dream-keys'), 3, 'fifty memories, each asked about once: not the same twenty five times');
 
-  writeFileSync(join(s.root, 'model-answer.json.dream-keys'), JSON.stringify({ is_error: true, result: 'the local model is not running' }));
-  writeFileSync(join(s.root, 'model-answer.json.dream-repeats'), JSON.stringify({ is_error: true, result: 'the local model is not running' }));
+  writeFileSync(join(s.root, 'model-answer.json.dream-keys'), JSON.stringify({ is_error: true, result: 'the model is not answering' }));
+  writeFileSync(join(s.root, 'model-answer.json.dream-repeats'), JSON.stringify({ is_error: true, result: 'the model is not answering' }));
   const before = { keys: calls('dream-keys'), repeats: calls('dream-repeats') };
   s.sumo(['memory', 'run', '--tidy']);
   assert.deepEqual({ keys: calls('dream-keys') - before.keys, repeats: calls('dream-repeats') - before.repeats }, { keys: 1, repeats: 1 }, 'each step asked once, not five times');

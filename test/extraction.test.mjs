@@ -82,7 +82,7 @@ test('the pass reads the journal — the user\'s turns and the replies sumo stor
   assert.deepEqual(shown.schema.properties.ops.items.anyOf[0].properties.quote, { type: 'string', description: "the user's exact words, copied from that turn letter for letter, on one line: they are stored as the memory, so do not reword, shorten or correct them" }, 'no null quote: a statement nobody said cannot be proposed');
 });
 
-test('a long conversation is read in several model calls that each fit the local model, and a 64,000-character turn is read clipped at its head and tail', () => {
+test('a long conversation is read in several model calls of a bounded size, and a 64,000-character turn is read clipped at its head and tail', () => {
   const s = sandbox();
   const trace = (i) => `turn ${i} failed:\n${'    at Object.<anonymous> (/srv/app/node_modules/x/index.js:12:34)\n'.repeat(60)}`;
   for (let i = 0; i < 20; i++) say(s, 'long', trace(i));
@@ -124,7 +124,7 @@ test('every model call is in the ledger — the turns it covered, the answer as 
   assert.deepEqual(rows(s, `SELECT memory_id, op, actor, run_id FROM memory_events WHERE op = 'added'`), [{ memory_id: 1, op: 'added', actor: 'scribe', run_id: row.id }]);
 
   // Another model is another extractor: its version differs, and what the first read is this one's to read again.
-  s.sql((db) => db.prepare(`INSERT INTO meta (key, value) VALUES ('config.memory.model', 'haiku')`).run());
+  s.sql((db) => db.prepare(`INSERT INTO meta (key, value) VALUES ('config.memory.model', 'sonnet')`).run());
   assert.notEqual(s.sql((db) => extractorVersion(db)), version);
 });
 
@@ -215,22 +215,6 @@ test('a model that answers nothing fails the pass and is not held against the ba
   assert.ok(s.sql((db) => filingState(db).lastOkAt));
 });
 
-test('a pass the hosted fallback read, because the local model could not, says so, and so does the state of filing', () => {
-  const s = sandbox();
-  say(s, 'a', 'from now on always squash merge on github');
-  end(s, 'a');
-  s.modelWillSay([SQUASH]);
-  const run = s.sumo(['memory', 'run', '--auto'], { extraEnv: { ...NO_KEY, ANTHROPIC_API_KEY: 'sk-ant-test', STUB_LOCAL_FAILS: '1' } });
-  assert.match(run.out, /^read 1 turns[\s\S]*the local model could not answer: read on haiku instead/, run.out + run.err);
-  assert.equal(s.sql((db) => filingState(db).fallbackUsed), true);
-
-  say(s, 'b', 'thanks');
-  end(s, 'b');
-  s.modelWillSay([]);
-  s.sumo(['memory', 'run', '--auto'], { extraEnv: NO_KEY });
-  assert.equal(s.sql((db) => filingState(db).fallbackUsed), false, 'the last pass ran on the local model');
-});
-
 test('a statement the model cannot quote from the turn it names is dropped with its reason and counted, never held as a guess', () => {
   const s = sandbox();
   say(s, 'a', 'from now on always squash merge on github');
@@ -281,7 +265,7 @@ test('a fact that changed is replaced as it is filed: the new statement supersed
   const judge = asked(s).find((r) => r.kind === 'dream-pairs');
   assert.match(judge.prompt, /^Pairs to judge — [^\n]*\n\[p1\]\n {2}A: m1 \(fact, global, \d{4}-\d{2}-\d{2}\): the slate project uses pnpm for every install\n {2}B: new \(fact, global, \d{4}-\d{2}-\d{2}\): the slate project uses bun for every install$/);
   assert.deepEqual(judge.schema.properties.pairs.items.properties.label.enum, ['same', 'replaces', 'conflict', 'unrelated']);
-  assert.equal(judge.model, 'local');
+  assert.equal(judge.model, 'haiku', 'the model that files, here the cheapest that is on');
 });
 
 test('a statement judged the same as one in memory is dropped as already known; one that clashes is filed and raised; one unrelated, or not answered, stands beside it', () => {
@@ -302,20 +286,20 @@ test('a statement judged the same as one in memory is dropped as already known; 
   }
 });
 
-test('with no local model to label the pair, a look-alike is put to the user as a notice, as it always was', () => {
+test('a pair the model could not label is put to the user as a notice; the model picked for memory is the one that labels', () => {
   const failing = sandbox();
   writeFileSync(join(failing.root, 'model-answer.json.dream-pairs'), JSON.stringify({ is_error: true, result: 'server busy', usage: {}, total_cost_usd: 0 }));
   assert.match(changed(failing).out, /saved m2 /);
   assert.deepEqual(notices(failing), [{ kind: 'lookalike', memory_a: 1, memory_b: 2 }]);
   assert.deepEqual(states(failing).map((m) => m.state), ['active', 'active']);
 
-  // Set to a paid model, the pair judge is not asked at all: it is the local model's alone.
-  const paid = sandbox();
-  paid.sumo(['config']);
-  paid.sql((db) => db.prepare(`INSERT INTO meta (key, value) VALUES ('config.memory.model', 'haiku')`).run());
-  assert.match(changed(paid).out, /saved m2 /);
-  assert.deepEqual(notices(paid), [{ kind: 'lookalike', memory_a: 1, memory_b: 2 }]);
-  assert.deepEqual(asked(paid).filter((r) => r.model === 'local'), []);
+  // Picked on the settings page, that model judges the pair as it files: one setting for the whole pass.
+  const picked = sandbox();
+  picked.sumo(['config']);
+  picked.sql((db) => db.prepare(`INSERT INTO meta (key, value) VALUES ('config.memory.model', 'sonnet')`).run());
+  assert.match(changed(picked, 'replaces').out, /saved m2 [^\n]* — it replaces m1/);
+  assert.deepEqual(asked(picked).map((r) => [r.kind, r.model]), [['scribe', 'sonnet'], ['dream-pairs', 'sonnet']]);
+  assert.deepEqual(rows(picked, 'SELECT kind, model, ok FROM model_runs ORDER BY id'), [{ kind: 'dream', model: 'sonnet', ok: 1 }, { kind: 'scribe', model: 'sonnet', ok: 1 }], 'each a paid call, in the ledger under its own kind');
 });
 
 test('a changed extractor does not make every conversation owed again: one read under any version is read, and only sumo memory rebuild reads it again', () => {
@@ -378,53 +362,6 @@ test('nothing is saved twice and a statement the user let go is not filed again 
   });
   s.modelWillSay([{ ...SQUASH, turn: 3 }]);
   assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m3 \[pref·global·stated\] remember: always squash merge on github/);
-});
-
-const PAID = { ...NO_KEY, ANTHROPIC_API_KEY: 'sk-ant-test', STUB_LOCAL_FAILS: '1' };
-
-test('a pass a session started by itself makes at most two calls on the hosted fallback; the rest waits for the local model, or for a pass asked for by hand', () => {
-  const s = sandbox();
-  for (let i = 0; i < 4; i++) {
-    say(s, `c${i}`, `from now on always use tool number${i} for task${i}`);
-    end(s, `c${i}`);
-  }
-  s.modelWillSay([]);
-  const auto = s.sumo(['memory', 'run', '--auto'], { extraEnv: PAID });
-  assert.match(auto.out, /^read 2 turns/, auto.out + auto.err);
-  assert.match(auto.out, /the hosted fallback read 2 batches, as many as a pass started by itself may pay for: the other conversations wait for the local model, or for sumo memory run/);
-  const paid = () => rows(s, `SELECT id FROM model_runs WHERE kind = 'scribe' AND model != 'local'`).length;
-  assert.equal(paid(), 2, 'two paid calls, and no third');
-  assert.equal(rows(s, `SELECT id FROM extractions WHERE status = 'ok'`).length, 2);
-
-  // Asked for by hand, the user is there to see what it costs.
-  const hand = s.sumo(['memory', 'run'], { extraEnv: PAID });
-  assert.match(hand.out, /^read 2 turns/, hand.out + hand.err);
-  assert.equal(paid(), 4);
-});
-
-test('that the fallback was used stays said — in the status and in the block — until a pass is read by the local model again', () => {
-  const s = sandbox();
-  say(s, 'a', 'from now on always squash merge on github');
-  end(s, 'a');
-  s.modelWillSay([SQUASH]);
-  s.sumo(['memory', 'run', '--auto'], { extraEnv: PAID });
-  const said = /in use: the fallback: the local model could not answer the last pass/;
-  assert.match(s.sumo(['memory', 'status']).out, said);
-  assert.match(s.sumo(['prime']).out, /^Warning: the memory pass last ran on the hosted fallback — the local model could not answer, and each conversation read that way is paid for\. Tell the user; sumo memory status says how the local model is\.$/m);
-
-  // A pass with nothing to read, and one in which the local model is still down, change nothing about that.
-  s.sumo(['memory', 'run', '--auto'], { extraEnv: NO_KEY });
-  say(s, 'b', 'and never force-push there');
-  end(s, 'b');
-  s.sumo(['memory', 'run', '--auto'], { extraEnv: { ...NO_KEY, STUB_LOCAL_FAILS: '1' } });
-  assert.equal(s.sql((db) => filingState(db).fallbackUsed), true);
-  assert.match(s.sumo(['memory', 'status']).out, said);
-
-  s.modelWillSay([]);
-  assert.match(s.sumo(['memory', 'run', '--auto'], { extraEnv: NO_KEY }).out, /^read 1 turns/);
-  assert.equal(s.sql((db) => filingState(db).fallbackUsed), false);
-  assert.doesNotMatch(s.sumo(['memory', 'status']).out, said);
-  assert.doesNotMatch(s.sumo(['prime']).out, /fallback/);
 });
 
 test('the block warns of failed passes as the ledger counts them: failures kept under an extractor that has since changed are not this one\'s', () => {

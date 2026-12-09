@@ -2,17 +2,24 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allModels, EFFORTS, effortsOf, labelOf, laneOf, modelId, modelStates, NAMED, nameWidth, usableModels } from './catalog.mjs';
+import { getMeta, setMeta, tx } from './db.mjs';
+import { alive } from './lock.mjs';
 import { paths, REPO_ROOT } from './paths.mjs';
+import { localMinute } from './text.mjs';
 import { WEB_TOOLS } from './web.mjs';
 
 /**
- * How good each model is at each effort, as a model read it from the benchmarks other people publish. `/scorecard` asks the
- * strongest of Claude's models switched on, at its highest effort, to search the web — CursorBench, LMArena's agent
- * leaderboard and the Artificial Analysis Intelligence Index first (prompts/scorecard.md) — and to write what they say with
- * one tool, `write_scorecard`, into one file in Sumo's home. Which of a source's names means which of Sumo's models is the
+ * How good each model is at each effort, as a model read it from the benchmarks other people publish. `/scorecard` and
+ * `sumo scorecard write` ask the strongest of Claude's models switched on, at its highest effort, to search the web —
+ * CursorBench, LMArena's agent leaderboard and the Artificial Analysis Intelligence Index first (prompts/scorecard.md) —
+ * and to write what they say with one tool, `write_scorecard`, into one file in Sumo's home. Which of a source's names means which of Sumo's models is the
  * model's to judge: no maker's or benchmark's spelling of a model is written in code. Code keeps the file honest — Sumo's
  * names only, efforts it has words for, numbers that are numbers — and, reading it, turns each source's own scale into
  * places among Sumo's models (`placed`) before anything is averaged. Routing reads the saved file and asks nothing.
+ *
+ * With no file to read, routing goes by the router's rule over Claude's models — and for weeks nobody knew a command had to
+ * be typed for it to be otherwise. So a chat that starts with none has one written in the background (`scorecardStanding`,
+ * `route.scorecard`): one writing at a time, a failed one not tried again for hours, and each said on the screen.
  */
 
 /** A model's own row, when a source scores the model and not one effort of it. */
@@ -21,6 +28,16 @@ const WRITE = 'write_scorecard';
 /** The most one writing may spend, and the longest it may take: a few dozen pages read at the top effort. */
 const BUDGET_USD = 5;
 const CLOCK_MS = 20 * 60_000;
+/** How long a chat looks for the end of a writing: as long as one may take, and a little. */
+export const WRITING_MS = CLOCK_MS + 5 * 60_000;
+/** The last writing, while it runs or once it has failed: `{ at, pid }`, with `error` when it ended without a file. Empty after one that wrote it. */
+const TRIED = 'scorecard.tried';
+/** How long after a writing that failed a chat has none written by itself again: a writer that cannot write must not be paid on every chat. */
+const RETRY_AFTER_MS = 6 * 3_600_000;
+/** How old a scorecard is before a chat says so: benchmarks move, and it is written again only when asked. */
+const OLD_AFTER_DAYS = 30;
+/** How a writing nobody asked for ended, until a chat has said it: `{ at, line }`. */
+const NEWS = 'scorecard.news';
 
 /** The one tool the writer has beside the web: the file, given whole. */
 const SCORECARD_TOOL = {
@@ -187,6 +204,81 @@ function writtenLines(card, models) {
   return lines;
 }
 
+/** The last writing as recorded, or null: none recorded, or it wrote the file. */
+function lastTried(db) {
+  try {
+    const tried = JSON.parse(getMeta(db, TRIED) || 'null');
+    return tried && typeof tried.at === 'string' ? tried : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a writing recorded as under way still is: its process lives, and it began less than a writing may take ago. */
+const underWay = (tried, now) => Boolean(tried) && !tried.error && alive(tried.pid) && Date.parse(now) - Date.parse(tried.at) < WRITING_MS;
+
+/**
+ * How the scorecard stands as a chat starts — `{ write, line }`: `write` when one should be written now, unasked; `line`
+ * what the screen says of it otherwise, or null when there is nothing to say; `writing` while another sumo writes one.
+ * None readable and nothing against it: write. Not while `route.scorecard` is off, while no Claude model is on to write it, while another writing is under way, or in the
+ * hours after one failed — said with why it failed and when it is tried again. One that is there and old is said, never
+ * written again unasked. Reads only.
+ */
+export function scorecardStanding(db, now = new Date().toISOString()) {
+  const saved = savedScorecard();
+  if (saved) {
+    const days = Math.floor((Date.parse(now) - Date.parse(saved.at)) / 86_400_000);
+    return { write: false, line: days > OLD_AFTER_DAYS ? `the scorecard routing reads is ${days} days old — /scorecard writes it again from today's benchmarks` : null };
+  }
+  // The switch is read here as it is stored — on until turned off — and not through setup.mjs, which reads this module.
+  if (getMeta(db, 'config.route.scorecard') === 'off' || !scorecardWriter(db)) return { write: false, line: null };
+  const tried = lastTried(db);
+  if (underWay(tried, now)) return { write: false, writing: true, line: 'no scorecard to read yet: another sumo is writing it now — routing goes by the rule until it is there' };
+  const since = tried ? Date.parse(now) - Date.parse(tried.at) : Infinity;
+  if (since >= 0 && since < RETRY_AFTER_MS) {
+    const why = tried.error ?? 'the sumo writing it ended before it was written';
+    return { write: false, line: `no scorecard to read: the last writing failed (${why}) — tried again by itself after ${localMinute(new Date(Date.parse(tried.at) + RETRY_AFTER_MS).toISOString())}, or now: /scorecard · routing goes by the rule` };
+  }
+  return { write: true, line: null };
+}
+
+/**
+ * A scorecard written because there was none, by a sumo of its own (`sumo scorecard write --unasked`, started by a chat and let
+ * go of, so it ends whether or not the chat is still open): nothing unless one is due as this is asked (`scorecardStanding`),
+ * and none while another writes. How it ended, with what it cost, is kept for a chat to say once (`scorecardNews`). Returns
+ * the writing's result, or null when none was started.
+ */
+export async function writeUnasked(db, { send, now = () => new Date().toISOString() } = {}) {
+  if (!scorecardStanding(db, now()).write) return null;
+  const result = await refreshScorecard(db, { send, now });
+  if (result.busy) return null;
+  setMeta(db, NEWS, JSON.stringify({ at: now(), line: `${scorecardSummary(result)}${result.ok ? ' — jobs and turns on auto are routed by it from now on' : ' — routing goes by the rule; /scorecard tries again'}` }));
+  return result;
+}
+
+/** How the last writing nobody asked for ended, said once: the line, or null when there is none or it has been said. */
+export function scorecardNews(db) {
+  // Looked for every few seconds by a chat that waits for it: nothing is locked while there is nothing to take.
+  if (!getMeta(db, NEWS)) return null;
+  return tx(db, () => {
+    let news = null;
+    try {
+      news = JSON.parse(getMeta(db, NEWS) || 'null');
+    } catch {
+      news = null;
+    }
+    if (typeof news?.line !== 'string') return null;
+    setMeta(db, NEWS, '');
+    return news.line;
+  });
+}
+
+/** What a chat says as a writing nobody asked for starts: who writes, what it may cost, how routing goes meanwhile, and the switch. */
+export function unaskedLine(db) {
+  const writer = scorecardWriter(db);
+  return `no scorecard to read: ${writer.model}/${writer.effort} is writing one in the background, from the benchmarks on the web ($${BUDGET_USD} at most) — routing goes by the rule until it is there · Routing › Scorecard, on the settings page (/config), turns this off`;
+}
+
 /** Why a writing ended with no file, in words. */
 const NOT_WRITTEN = {
   interrupted: 'stopped: the scorecard saved before is kept',
@@ -200,11 +292,32 @@ const NOT_WRITTEN = {
  * problem said, and writes nothing, so the writer can fix it; one that passes replaces the file whole, with the day and who
  * wrote it. The calls go to `onTool` and `onResult` as a chat's do. `signal` stops it; the file saved before is kept unless
  * a call that passed came first. Never throws for what the model did: `ok` is whether a file was written. `send` stands in
- * for the API in tests.
+ * for the API in tests. One writing at a time, whoever asked: while another is under way, here or in another sumo, nothing is
+ * started. How it ended is recorded for `scorecardStanding`: a failure there, nothing once the file is written.
  */
 export async function refreshScorecard(db, { send, signal = null, onTool = null, onResult = null, now = () => new Date().toISOString() } = {}) {
   const writer = scorecardWriter(db);
   if (!writer) return { ok: false, error: 'no Claude model is switched on to write it — API models › Discover, on the settings page (sumo config)' };
+  // Looked at and claimed in one transaction: two sumos starting at once start one writing between them.
+  const began = now();
+  const mine = tx(db, () => {
+    if (underWay(lastTried(db), began)) return false;
+    setMeta(db, TRIED, JSON.stringify({ at: began, pid: process.pid }));
+    return true;
+  });
+  if (!mine) return { ok: false, busy: true, error: 'a scorecard is being written already — its end is said in the chat' };
+  let result;
+  try {
+    result = await write(db, writer, { send, signal, onTool, onResult, now });
+  } catch (cause) {
+    result = { ok: false, by: `${writer.model}/${writer.effort}`, error: String(cause?.message ?? cause).replace(/\s+/g, ' ').slice(0, 300) };
+  }
+  setMeta(db, TRIED, result.ok ? '' : JSON.stringify({ at: began, pid: process.pid, error: result.error }));
+  return result;
+}
+
+/** One writing, start to end (see `refreshScorecard`). */
+async function write(db, writer, { send, signal, onTool, onResult, now }) {
   const models = scoredModels(db);
   const by = `${writer.model}/${writer.effort}`;
   const { converse, paramsFor } = await import('./loop.mjs');
@@ -363,12 +476,12 @@ function fromLine(card, now) {
   return `written ${card.at.slice(0, 10)}${now ? ageOf(card, now) : ''}${card.by ? ` by ${card.by}` : ''} from ${names.join('; ') || 'no source that places a model'}`;
 }
 const reading = (card, source) => `a score is where a model falls among ${NAMED.join(', ')}, 0 to 1, averaged over the sources; a cost is one task's${source ? ` on ${card.sources[source].name}` : ''}`;
-const UNREADABLE = (fault) => `scorecard: the file is there and cannot be read (${fault}) — jobs and auto are routed by the router's rule, over Claude's models alone; /scorecard, in a chat, writes it again`;
-const NONE_YET = "scorecard: none written — jobs and auto are routed by the router's rule, over Claude's models alone; /scorecard, in a chat, has the strongest Claude model on read the benchmarks and write one";
+const UNREADABLE = (fault) => `scorecard: the file is there and cannot be read (${fault}) — jobs and auto are routed by the router's rule, over Claude's models alone; sumo scorecard write, or /scorecard in a chat, writes it again`;
+const NONE_YET = "scorecard: none written — jobs and auto are routed by the router's rule, over Claude's models alone; sumo scorecard write, or /scorecard in a chat, has the strongest Claude model on read the benchmarks and write one";
 
 /** Why routing goes by the rule in spite of the scorecard, and for whom: jobs (`aside`), auto (`auto`), or both. */
 function setAside(aside, auto) {
-  if (aside && auto) return [`  set aside: ${aside === auto ? aside : `${aside}; ${auto}`} — jobs and auto are routed by the router's rule until /scorecard, in a chat, writes it again`];
+  if (aside && auto) return [`  set aside: ${aside === auto ? aside : `${aside}; ${auto}`} — jobs and auto are routed by the router's rule until sumo scorecard write, or /scorecard in a chat, writes it again`];
   if (aside) return [`  set aside for jobs: ${aside} — jobs are routed by the router's rule, auto by the scorecard`];
   return auto ? [`  set aside for auto: ${auto} — auto is routed by the router's rule, jobs by the scorecard`] : [];
 }

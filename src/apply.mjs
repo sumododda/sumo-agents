@@ -360,7 +360,7 @@ function addStated(db, op, ctx, { supersedes, beside, why = ctx.refused, pending
 
   // A look-alike is a fact that may have changed ("slate uses pnpm" / "slate uses bun"). Code picked the pair; what it
   // is was asked of the model before this call (`ctx.labels`, by the operation's place in the answer). Not asked — no
-  // local model to ask — it is put to the user as a notice. Asked and not answered, both stand.
+  // model to ask — it is put to the user as a notice. Asked and not answered, both stand.
   const alike = twin && !twin.same ? twin.memory : null;
   // Read late — a rebuild, a pass that was paused — an old turn's statement meets the memory of a later one that looks
   // like it. It never replaces that memory ("quartz uses yarn" once replaced a later "quartz uses deno"); whether it is

@@ -361,7 +361,7 @@ function askedBefore(db, slug, title, now) {
  * Creates a job and its brief. The brief carries what memory knows about the
  * project, so the sub-agent starts with its context instead of spending turns
  * finding it — and the main agent's conversation never has to hold it. Its
- * model and effort are the local router's answer under the route policy
+ * model and effort are the router's answer under the route policy
  * (`chooseRoute`, src/route.mjs), asked before the row is written: no answer, no job.
  * A worker that finds another one open in its git project is given a worktree of its
  * own (src/worktree.mjs), as is each of several `attempts` (`ownTree`, the route they

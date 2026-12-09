@@ -250,7 +250,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   let stopDetail = null;
   let stopped = null;
   let run = null;
-  /** The request a result was last watched at: the local model's look and the plan come once a request, not once a call. */
+  /** The request a result was last watched at: the circling look and the plan come once a request, not once a call. */
   let watchedAt = -1;
   const cancel = (why) => {
     stop ??= why;

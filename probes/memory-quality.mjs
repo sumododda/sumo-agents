@@ -3,19 +3,18 @@
 // it is over and tidies at the end, and what memory ends up holding is judged. It answers one question — over time, does
 // memory stay right: a correction replaces what it corrects and stays in history, a thing said twice is one memory, two
 // that cannot both be true are raised, a request for work is never filed, nothing is held as a guess, and every memory
-// cites words from the turn it names and is that turn's own sentence, as typed? On the local model it costs $0.
-//   node probes/memory-quality.mjs                 → the configured memory.model, once
+// cites words from the turn it names and is that turn's own sentence, as typed? Every call is paid for: cents a run on a small model.
+//   node probes/memory-quality.mjs                 → the cheapest model that is on, once
 //   node probes/memory-quality.mjs --runs 3        → three fresh homes: pass^3 says what holds every time
 //   node probes/memory-quality.mjs --model haiku   → another model for the memory pass, to compare
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { ENTRY, paths } from '../src/paths.mjs';
+import { ENTRY } from '../src/paths.mjs';
 import { leaveNothing } from './throwaway.mjs';
-import { modelFileOfUrl } from '../src/setup.mjs';
 import { overlap } from '../src/text.mjs';
 
 /** The conversations, in order: [session, what the user types]. Each scenario below judges what came of its turns. */
@@ -175,12 +174,19 @@ export function summary(runs, counts = []) {
 /** One fresh home: the conversations through the real hooks, the memory pass when each is over, a tidy at the end. */
 function runOnce(model) {
   const root = mkdtempSync(join(tmpdir(), 'sumo-agents-memprobe-'));
-  // Its llama-server stopped and its home removed, however the run ends.
+  // Its home removed, however the run ends.
   try {
     return runIn(root, model);
   } finally {
     leaveNothing(root);
   }
+}
+
+/** A setting stored as the settings page stores it: no command sets one by name. */
+function setting(home, key, value) {
+  const db = new DatabaseSync(join(home, 'memory.db'));
+  db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(`config.${key}`, value);
+  db.close();
 }
 
 function runIn(root, model) {
@@ -189,26 +195,10 @@ function runIn(root, model) {
   delete env.SUMO_AGENTS_MODEL_CMD;
   const sumo = (args, input) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ENTRY, ...args], { env, input, encoding: 'utf8' });
 
-  // The local model and llama-server live in the real home; the throwaway one is pointed at the same files.
-  const real = paths();
-  if (existsSync(real.db)) {
-    const realDb = new DatabaseSync(real.db, { readOnly: true });
-    const llama = realDb.prepare(`SELECT value FROM meta WHERE key = 'llama.path'`).get()?.value;
-    const file = modelFileOfUrl(realDb.prepare(`SELECT value FROM meta WHERE key = 'config.model.url'`).get()?.value);
-    realDb.close();
-    if (llama && existsSync(join(real.models, file))) {
-      sumo(['config']);
-      mkdirSync(join(env.SUMO_AGENTS_HOME, 'models'), { recursive: true });
-      symlinkSync(join(real.models, file), join(env.SUMO_AGENTS_HOME, 'models', file));
-      const db = new DatabaseSync(join(env.SUMO_AGENTS_HOME, 'memory.db'));
-      db.prepare(`INSERT INTO meta (key, value) VALUES ('llama.path', ?)`).run(llama);
-      db.close();
-    }
-  }
   mkdirSync(join(root, 'slate'));
   writeFileSync(join(root, 'slate', 'package.json'), '{"name":"slate"}\n');
   sumo(['project', 'add', join(root, 'slate')]);
-  if (model) sumo(['config', 'memory.model', model]);
+  if (model) setting(env.SUMO_AGENTS_HOME, 'memory.model', model);
 
   const said = [];
   let session = null;

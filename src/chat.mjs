@@ -21,8 +21,9 @@ import { openInBrowser, servePage } from './page.mjs';
 import { getProject, projectAt, scratchDir } from './projects.mjs';
 import { redact } from './redact.mjs';
 import { chooseChatRoute, EFFORTS } from './route.mjs';
-import { refreshScorecard, scorecardReport } from './scorecard.mjs';
+import { refreshScorecard, scorecardNews, scorecardReport, scorecardStanding, unaskedLine, WRITING_MS } from './scorecard.mjs';
 import { verifyCommands } from './scan.mjs';
+import { spawnDetached } from './scribe.mjs';
 import { passLines, runMemoryPass } from './keeper.mjs';
 import { currentProject, describeSaved, findSaved, loadState, lockFile, noteSessionOutside, saveState, savedSessions, sessionLine, shortId, withoutThinking } from './sessions.mjs';
 import { ASK_TOOL, BASH_TOOL, cap, capRedacted, DELEGATE_TOOL, EDITOR_TOOL, INTERRUPTED, nextUndoTurn, runCommand, sessionStarts, undoLast } from './tools.mjs';
@@ -302,6 +303,8 @@ export function contextReport({ contextTokens = 0, rows = [], turns = 0, calls =
 /** A session past its budget, in one line: what it has cost, how to start afresh, and how to move the line. */
 const budgetLine = (cost) => `this session has cost $${cost.toFixed(2)} — /new starts a fresh one; Spend notice, on the settings page (/config), changes when this is said`;
 
+/** How often a chat looks for the end of a scorecard being written in the background. */
+const CARD_LOOK_MS = 5_000;
 /** Where the context is large enough that quality drops, and where it is time for /handoff: the bands the session is told about. */
 const CONTEXT_LARGE = 60_000;
 const CONTEXT_FULL = 150_000;
@@ -369,6 +372,8 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   let registry = null;
   /** Whether the servers' tools have joined the requests: once, at the first turn after they connected. */
   let joined = false;
+  /** The look, every few seconds, for the end of a scorecard being written in the background (`scorecardUnasked`). */
+  let cardWatch = null;
   const connecting = mcpReady().then((r) => {
     registry = r;
   });
@@ -1259,6 +1264,35 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     return scorecardReport(db, result, EFFORTS);
   }
 
+  /**
+   * As the chat opens on a screen: with no scorecard to read, one is written in the background by a sumo of its own, which
+   * outlives this chat (src/scorecard.mjs, `route.scorecard`). Said through `watch`, as a `note`: that it started, and once
+   * how it ended, with what it cost — looked for every `lookMs` until then, and no longer than a writing may take; or why
+   * none is being written.
+   */
+  function scorecardUnasked({ lookMs = CARD_LOOK_MS } = {}) {
+    const say = (text) => watch({ type: 'note', text });
+    const news = scorecardNews(db);
+    if (news) say(news);
+    const standing = scorecardStanding(db, now());
+    if (standing.line && !news) say(standing.line);
+    // A stand-in marks a hermetic run: nothing there is to reach the API by itself.
+    const starts = standing.write && !env.SUMO_AGENTS_MODEL_CMD;
+    if (starts) {
+      spawnDetached(['scorecard', 'write', '--unasked']);
+      say(unaskedLine(db));
+    }
+    if (!starts && !standing.writing) return;
+    const until = Date.now() + WRITING_MS;
+    cardWatch = setInterval(() => {
+      const ended = scorecardNews(db);
+      if (ended) say(ended);
+      // A writing that died says nothing: past the time one may take, nobody is waited for.
+      if (ended || Date.now() > until) clearInterval(cardWatch);
+    }, lookMs);
+    cardWatch.unref();
+  }
+
   /** `/mcp`: the servers as `sumo mcp` lists them. They connect once, while the first turn is typed, so an early look waits for them. */
   async function mcp() {
     await connecting;
@@ -1315,6 +1349,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     // Kept as it stands, reports not yet read with it, before the session is let go.
     if (sessionId) keepQuietly();
     event('session-end', {});
+    clearInterval(cardWatch);
     if (lock) rmSync(lock, { force: true });
     lock = null;
   }
@@ -1343,6 +1378,7 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     changes,
     shellRun,
     scorecard,
+    scorecardUnasked,
     expand,
     memoryPage,
     mcp,
@@ -1400,6 +1436,12 @@ async function screen(db, { model, effort, resume }) {
     approve: (ask) => new Promise((resolve) => events.emit('approve', { ...ask, resolve })),
     // So does a question of the model's: its options are shown, and a pick or what is typed in the box answers it.
     ask: (question) => new Promise((resolve) => events.emit('ask', { ...question, resolve })),
+  });
+  // Once the screen listens for notes: how the scorecard stands, and one written in the background when there is none.
+  events.on('newListener', function listening(name) {
+    if (name !== 'note') return;
+    events.off('newListener', listening);
+    setImmediate(() => session.scorecardUnasked());
   });
   try {
     await runUi({ session, events, resume, notify: configured(db, 'chat.notify') !== 'off', motion: configured(db, 'chat.screen') === 'full', plain: configured(db, 'chat.screen') === 'plain' }).waitUntilExit();

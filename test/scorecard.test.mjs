@@ -13,12 +13,13 @@ import { costOf } from '../src/model.mjs';
 import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
 import { chooseChatRoute, chooseRoute, EFFORTS, explainRoute, ledgerCost, pickRoute, routePolicy, routingBy } from '../src/route.mjs';
-import { activeScorecard, costSource, readWritten, refreshScorecard, routeScore, savedScorecard, scorecardLines, scorecardReport, scorecardSummary, scorecardWriter } from '../src/scorecard.mjs';
+import { activeScorecard, costSource, readWritten, refreshScorecard, routeScore, savedScorecard, scorecardLines, scorecardNews, scorecardReport, scorecardStanding, scorecardSummary, scorecardWriter, writeUnasked } from '../src/scorecard.mjs';
+import { localMinute } from '../src/text.mjs';
 import { settingsPage } from '../src/settings.mjs';
 import { runUi } from '../src/ui.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 import { fakeTty } from './fixtures/fake-tty.mjs';
-import { sandbox } from './helpers.mjs';
+import { sandbox, sorterOn } from './helpers.mjs';
 
 const STUB = join(REPO_ROOT, 'test', 'fixtures', 'model-stub.mjs');
 const entry = (model, effort, score, cost = null) => ({ model, effort, score, cost });
@@ -241,7 +242,7 @@ test('code picks the cheapest route that clears the kind\'s bar, at the effort t
   });
 });
 
-test('where the APIs give no cost, the ledger prices a route: what a job done on it has cost, else its typical job at the model\'s prices', async () => {
+test('where the APIs give no cost, the ledger prices a route: the benchmarks\' cost scaled to what its jobs have cost, else its typical job at the model\'s prices', async () => {
   await withCard(SOURCES, async (db, { root }) => {
     const card = savedScorecard();
     assert.equal(ledgerCost(db, 'worker'), null, 'no finished job: the benchmarks\' cost stands');
@@ -261,8 +262,8 @@ test('where the APIs give no cost, the ledger prices a route: what a job done on
     assert.deepEqual(ledger.typical, { input: 30_000, cached: 24_000, written: 0, output: 1500 }, 'what a job done took, the failed one\'s requests with it');
     const pick = pickRoute({ card, usable: ['haiku', 'sonnet', 'opus'], kind: 'routine', surface: 'one spot', highest: 'high', ledger });
     assert.equal(`${pick.model}/${pick.effort}`, 'sonnet/low');
-    assert.match(pick.why, /at \$0\.06 a job, by its 1 done in the ledger, the cheapest of/);
-    // A route with no jobs of its own: the benchmarks' cost, scaled by how the ledger's routes compare with them (here $0.06 against
+    assert.match(pick.why, /at \$0\.06 a job, from the benchmarks scaled to the ledger's \(×0\.16\), the cheapest of/, 'with one route run, the scale is that route\'s: it is priced at what its job cost');
+    // Every route the benchmarks price: their cost, scaled by how the ledger's routes compare with them (here $0.06 against
     // $0.37), so a dearer effort stays dearer — opus at medium costs more than opus at low, though neither was run.
     const hard = pickRoute({ card, usable: ['haiku', 'sonnet', 'opus'], kind: 'hard', surface: 'a few files', highest: 'high', ledger });
     assert.equal(`${hard.model}/${hard.effort}`, 'opus/medium');
@@ -370,7 +371,7 @@ test('routes of equal cost, or any of unknown cost, go to the lower rung — the
   });
 });
 
-test("with a ledger every route is priced per job — its own jobs, the benchmarks scaled to the ledger's, or the typical job at its prices — and never by a benchmark task's cost", async () => {
+test("with a ledger every route is priced per job — the benchmarks scaled to the ledger's, its own jobs where they price no route of the ledger's, or the typical job at its prices — and never by a benchmark task's cost", async () => {
   await withCard({ cursorbench: { error: 'answered 503' }, arena: SOURCES.arena, intelligence: SOURCES.intelligence }, async (db, { root }) => {
     const card = savedScorecard();
     const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
@@ -384,6 +385,8 @@ test("with a ledger every route is priced per job — its own jobs, the benchmar
         assert.doesNotMatch(why, /a task on the benchmarks/, why);
       }
     }
+    // With no scale to be had, a route that has done jobs is priced by them.
+    assert.match(pickRoute({ card, usable: ['haiku'], kind: 'mechanical', surface: 'one spot', highest: 'low', ledger }).why, /haiku\/low scores \d\.\d\d at \$0\.15 a job, by its 1 done in the ledger/);
   });
 });
 
@@ -478,7 +481,7 @@ test("a model that takes no effort is priced by all its jobs, whatever effort th
     assert.deepEqual([...ledger.own.keys()].sort(), ['composer/*', 'grok/xhigh', 'haiku/medium']);
     const pick = pickRoute({ card: savedScorecard(), usable: ['haiku', 'composer', 'grok', 'opus'], kind: 'mechanical', surface: 'a few files', ledger });
     assert.equal(`${pick.model}/${pick.effort}`, 'composer/medium', pick.why);
-    assert.match(pick.why, /at \$0\.03 a job, by its 2 done in the ledger/);
+    assert.match(pick.why, /at \$0\.03 a job, from the benchmarks scaled to the ledger's \(×0\.60\)/, 'the middle of the three runs\' ratios: three runs, not four routes');
   });
 });
 
@@ -493,20 +496,24 @@ test('a scorecard written for another version of a model the router may pick is 
     const route = await chooseRoute(db, { agent: 'worker', project, task: 'fix the flag', title: 'fix' });
     assert.equal(`${route.model}/${route.effort}`, 'sonnet/low', 'sonnet is not left out of routing for want of a score');
     assert.equal(route.reason, 'router: a fix; scorecard set aside (it scores another version of sonnet): by the rule', 'and the route says so');
-    assert.ok(scorecardLines(db, EFFORTS, { aside: routingBy(db, ['haiku', 'sonnet', 'opus']).aside }).includes("  set aside: it scores another version of sonnet — jobs and auto are routed by the router's rule until /scorecard, in a chat, writes it again"), 'so does sumo models, over the table it still draws');
+    assert.ok(scorecardLines(db, EFFORTS, { aside: routingBy(db, ['haiku', 'sonnet', 'opus']).aside }).includes("  set aside: it scores another version of sonnet — jobs and auto are routed by the router's rule until sumo scorecard write, or /scorecard in a chat, writes it again"), 'so does sumo models, over the table it still draws');
     assert.ok(JSON.parse(readFileSync(join(root, 'router-saw.json'), 'utf8')).schema.properties.model, 'the router was asked to choose');
   }, routerEnv);
 });
 
-test('setup writes no scorecard, and sumo models shows the one /scorecard wrote under the models', () => {
+test('setup writes no scorecard and says who will, and sumo models and sumo scorecard show the one that was written', () => {
   const s = sandbox();
   const binDir = join(s.root, 'bin');
   mkdirSync(binDir);
   const none = s.sumo(['models']);
-  assert.match(none.out, /^scorecard: none written — jobs and auto are routed by the router's rule, over Claude's models alone; \/scorecard, in a chat, has the strongest Claude model on read the benchmarks and write one$/m, none.out);
+  const NONE = /^scorecard: none written — jobs and auto are routed by the router's rule, over Claude's models alone; sumo scorecard write, or \/scorecard in a chat, has the strongest Claude model on read the benchmarks and write one$/m;
+  assert.match(none.out, NONE, none.out);
+  assert.match(s.sumo(['scorecard']).out, NONE, 'the same line, by its own command');
   const first = s.sumo(['setup', '--bin-dir', binDir, '--no-model']);
   assert.equal(first.code, 0, first.err);
-  assert.match(first.out, /^scorecard none written — \/scorecard, in a chat, has the strongest Claude model on write it; until then routing goes by its rule$/m, first.out);
+  assert.match(first.out, /^scorecard none written — the next chat has the strongest Claude model on write it, in the background, or now: sumo scorecard write; until then routing goes by its rule$/m, first.out);
+  s.page(['config', 'route.scorecard', 'off']);
+  assert.match(s.sumo(['setup', '--bin-dir', binDir]).out, /^scorecard none written — sumo scorecard write, or \/scorecard in a chat, has the strongest Claude model on write it; until then routing goes by its rule$/m, 'with the switch off, no chat is promised to');
 
   writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile(SOURCES)));
   const listed = s.sumo(['models']).out;
@@ -516,8 +523,9 @@ test('setup writes no scorecard, and sumo models shows the one /scorecard wrote 
   assert.match(listed, /^ {2}opus {3}low \d\.\d\d \$1\.17 · medium \d\.\d\d \$2\.91 · high 1\.00 \$3\.97 · xhigh 1\.00 · max 1\.00$/m, 'an effort no source prices has no cost');
   assert.match(listed, /^ {2}fable {2}not listed by any source$/m);
   assert.doesNotMatch(listed, /^ {2}composer /m, 'a model switched off — Cursor\'s, before Discover — is not on it');
+  assert.equal(s.sumo(['scorecard']).out, listed.slice(listed.indexOf('scorecard: ')), 'sumo scorecard prints the scorecard alone');
   const again = s.sumo(['setup', '--bin-dir', binDir, '--no-model']);
-  assert.match(again.out, /^scorecard written 2026-11-18 — \/scorecard, in a chat, writes it again$/m, again.out);
+  assert.match(again.out, /^scorecard written 2026-11-18 — sumo scorecard write, or \/scorecard in a chat, writes it again$/m, again.out);
 });
 
 test('Discover on the settings page asks Anthropic and Cursor, then fetches list prices for the models they listed, and says all three — the scorecard is not touched', async () => {
@@ -686,7 +694,7 @@ test('a job that failed makes its route dearer, never cheaper — in this projec
     assert.deepEqual([...ledger.own.keys()], ['sonnet/high'], 'opus at high effort has got no job done: no price of its own');
     const after = await chooseRoute(db, { agent: 'worker', project: b, task: 'x', title: 'x' });
     assert.equal(`${after.model}/${after.effort}`, 'sonnet/high', `not opus at high effort at two cents a job: ${after.reason}`);
-    assert.match(after.reason, /sonnet\/high scores \d\.\d\d at \$1\.20 a job, by its 4 done in the ledger/);
+    assert.match(after.reason, /sonnet\/high scores \d\.\d\d at \$1\.20 a job, from the benchmarks scaled to the ledger's \(×1\.0\)/, 'the scale is still sonnet\'s four jobs: a run with none done says nothing of it');
     // A failure on a run that does get jobs done is what those jobs cost.
     jobOn(db, a.slug, { model: 'sonnet', effort: 'high', status: 'failed', cost: 0.8 });
     assert.ok(Math.abs(ledgerCost(db, 'worker').own.get('sonnet/high').cost - 1.4) < 1e-9, '$5.60 spent, four done');
@@ -795,8 +803,12 @@ test("with only Cursor's models on and a scorecard saved, a turn on auto is rout
   await withCard(WITH_CURSOR, async (db, { root }) => {
     setMeta(db, 'models.state', JSON.stringify(Object.fromEntries(['haiku', 'sonnet', 'opus', 'fable', 'composer', 'grok'].map((m) => [m, { on: ['composer', 'grok'].includes(m), note: 'set 2026-11-18' }]))));
     routerSays(join(root, 'router-answer.json'), { kind: 'mechanical', surface: 'one spot', risky: false, reason: 'a typo' });
+    // Sorting is asked of a Claude model, and none is on: said as that, with the switch, never as a route with no model in it.
+    await assert.rejects(chooseChatRoute(db, { project: null, text: 'fix the typo in the README heading' }), /^Error: the router failed: no Claude model is on — turn one on under API models, on the settings page \(sumo config\)$/);
+    sorterOn(db);
     const turn = await chooseChatRoute(db, { project: null, text: 'fix the typo in the README heading' });
     assert.equal(`${turn.model}/${turn.effort}`, 'composer/low', turn.reason);
+    assert.equal(JSON.parse(readFileSync(join(root, 'router-saw.json'), 'utf8')).model, 'claude-sorter-1', 'the one model that can take the question sorts; the route is Cursor\'s');
   }, (root) => ({ ...routerEnv(root), CURSOR_API_KEY: 'stand-in' }));
 });
 
@@ -857,6 +869,7 @@ test('a model that stops below the effort the work asks for is routed at its top
   await withCard({ bench }, async (db, { root }) => {
     listShort(db);
     onlyOn(db, ['cursor/gpt-5.5']);
+    sorterOn(db);
     const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
     // Hard, risky, many interacting parts asks for xhigh: GPT takes high at most.
     routerSays(join(root, 'router-answer.json'), { kind: 'hard', surface: 'many interacting parts', risky: true, reason: 'touches auth' });
@@ -972,7 +985,7 @@ test('a scorecard file that is there and cannot be read is said to be unreadable
   await withCard(null, async (db, { root }) => {
     writeFileSync(paths().scorecard, JSON.stringify(cardFile(SOURCES)).slice(0, 80));
     assert.equal(savedScorecard(), null);
-    assert.match(scorecardLines(db, EFFORTS)[0], /^scorecard: the file is there and cannot be read \(it is not JSON\) — jobs and auto are routed by the router's rule, over Claude's models alone; \/scorecard, in a chat, writes it again$/);
+    assert.match(scorecardLines(db, EFFORTS)[0], /^scorecard: the file is there and cannot be read \(it is not JSON\) — jobs and auto are routed by the router's rule, over Claude's models alone; sumo scorecard write, or \/scorecard in a chat, writes it again$/);
     assert.equal(routingBy(db, ['haiku']).rule, 'scorecard unreadable (it is not JSON): by the rule');
     writeFileSync(paths().scorecard, JSON.stringify({ by: 'me', sources: {} }));
     assert.match(scorecardLines(db, EFFORTS)[0], /cannot be read \(it has no "at" or no "sources"\)/);
@@ -1023,7 +1036,7 @@ test("sumo models says which of Cursor's models cannot run here: one switched on
 test('sumo route explain says the route code would pick for a sorting, for a job and for a turn on auto, and why — with no router asked and no job made', () => {
   const s = sandbox();
   s.sumo(['config']);
-  assert.match(s.sumo(['route', 'explain', 'hard', 'a', 'few', 'files']).out.trim(), /^no scorecard: by the rule — the router chooses, among Claude's models; \/scorecard, in a chat, writes one$/);
+  assert.match(s.sumo(['route', 'explain', 'hard', 'a', 'few', 'files']).out.trim(), /^no scorecard: by the rule — the router chooses, among Claude's models; sumo scorecard write, or \/scorecard in a chat, writes one$/);
   writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile(SOURCES)));
   const run = s.sumo(['route', 'explain', 'hard', 'a', 'few', 'files']);
   assert.equal(run.code, 0, run.err);
@@ -1067,6 +1080,7 @@ test('a retry on the scorecard is never stepped up the price ladder onto a route
   await withCard({ bench: { entries: [entry('haiku', '*', 10, 0.1), entry('composer', '*', 50, 0.2), entry('opus', '*', 100, 4)] } }, async (db, { root }) => {
     setMeta(db, 'models.state', JSON.stringify({ composer: { on: true, note: 'found 2026-11-18' } }));
     for (const m of ['haiku', 'sonnet', 'opus', 'fable']) setModel(db, m, false, '2026-11-18T12:00:00.000Z');
+    sorterOn(db);
     const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
     routerSays(join(root, 'router-answer.json'), { kind: 'routine', surface: 'a few files', risky: false, reason: 'a fix' });
     const failed = jobOn(db, project.slug, { model: 'composer', effort: 'low', status: 'failed' });
@@ -1211,6 +1225,7 @@ test('a model whose every effort is above a first attempt\'s cap is routed at it
     setMeta(db, 'models.listed', JSON.stringify({ claude: [], cursor: [{ id: 'big', label: 'Big', base: [], efforts: ['xhigh', 'max'], at: {} }] }));
     setMeta(db, 'models.prices', JSON.stringify({ 'cursor/big': { input: 4, output: 20, cacheRead: 0.1 } }));
     onlyOn(db, ['cursor/big']);
+    sorterOn(db);
     const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
     const work = jobOn(db, project.slug, { model: 'cursor/big', effort: 'xhigh' });
     routerSays(join(root, 'router-answer.json'), { kind: 'novel', surface: 'many interacting parts', risky: true, reason: 'a new subsystem' });
@@ -1243,4 +1258,196 @@ test('a reviewer sorted for a large surface still reaches what the judged job sc
     // A job that is no review of another is weighed at the surface's effort, as before.
     assert.equal(pickRoute({ card: activeScorecard(db), usable: ['haiku'], kind: 'routine', surface: 'many interacting parts', highest: 'high' }).effort, 'high');
   }, routerEnv);
+});
+
+test('a chat that starts with no scorecard to read has one written unasked — not with the switch off, with no Claude model on, or in the hours after a writing failed, which says why and when it is tried again', async () => {
+  await withCard(null, async (db) => {
+    const AT = '2026-12-08T10:00:00.000Z';
+    const later = (hours) => new Date(Date.parse(AT) + hours * 3_600_000).toISOString();
+    assert.deepEqual(scorecardStanding(db, AT), { write: true, line: null }, 'none written, nothing against it');
+    setMeta(db, 'config.route.scorecard', 'off');
+    assert.deepEqual(scorecardStanding(db, AT), { write: false, line: null }, 'the switch is off: only when asked');
+    setMeta(db, 'config.route.scorecard', 'on');
+
+    // A writing that ends without a file is not tried again by itself for six hours: a writer that cannot write is not paid on every chat.
+    const failed = await writeUnasked(db, { send: canned([reply('end_turn', [{ type: 'text', text: 'I could not reach the sources.' }])]).send, now: () => AT });
+    assert.equal(failed.ok, false);
+    const resting = scorecardStanding(db, later(1));
+    assert.equal(resting.write, false);
+    assert.equal(resting.line, `no scorecard to read: the last writing failed (fable/max finished without writing it) — tried again by itself after ${localMinute(later(6))}, or now: /scorecard · routing goes by the rule`);
+    assert.equal(await writeUnasked(db, { send: canned([]).send, now: () => later(1) }), null, 'and none is started meanwhile');
+    assert.deepEqual(scorecardStanding(db, later(6.1)), { write: true, line: null }, 'six hours on it is due again');
+    // How it ended is kept for a chat to say, once.
+    assert.match(scorecardNews(db), /^scorecard not written — fable\/max finished without writing it — \$\d+\.\d\d — routing goes by the rule; \/scorecard tries again$/);
+    assert.equal(scorecardNews(db), null, 'said once');
+
+    // Asked for by hand, a writing does not wait out the rest: the user is there.
+    const { send } = canned([reply('tool_use', [writeCall('w1', [CURSORBENCH])]), reply('end_turn', [{ type: 'text', text: 'Written.' }])]);
+    assert.equal((await refreshScorecard(db, { send, now: () => later(2) })).ok, true);
+    assert.deepEqual(scorecardStanding(db, later(2)), { write: false, line: null }, 'one to read, and new: nothing to say');
+    assert.equal(scorecardNews(db), null, 'a writing that was asked for is said where it was asked');
+
+    // One that is there and old is said, never written again unasked.
+    assert.deepEqual(scorecardStanding(db, later(2 + 31 * 24)), { write: false, line: "the scorecard routing reads is 31 days old — /scorecard writes it again from today's benchmarks" });
+    assert.equal(await writeUnasked(db, { send: canned([]).send, now: () => later(2 + 31 * 24) }), null);
+  });
+  await withCard(null, async (db) => {
+    for (const m of ['haiku', 'sonnet', 'opus', 'fable']) setModel(db, m, false);
+    assert.deepEqual(scorecardStanding(db), { write: false, line: null }, 'nobody to write it');
+  });
+});
+
+test('one scorecard is written at a time: while a writing is under way another is not started, by hand or by itself, and a chat is told one is being written', async () => {
+  await withCard(null, async (db) => {
+    const AT = '2026-12-08T10:00:00.000Z';
+    let answer;
+    const slow = () => new Promise((resolve) => (answer = resolve));
+    const first = refreshScorecard(db, { send: slow, now: () => AT });
+    for (const end = Date.now() + 5000; Date.now() < end && !answer; ) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(answer, 'the first writing has asked the model');
+
+    const second = await refreshScorecard(db, { send: canned([]).send, now: () => AT });
+    assert.deepEqual({ ok: second.ok, busy: second.busy, error: second.error }, { ok: false, busy: true, error: 'a scorecard is being written already — its end is said in the chat' });
+    assert.deepEqual(scorecardStanding(db, AT), { write: false, writing: true, line: 'no scorecard to read yet: another sumo is writing it now — routing goes by the rule until it is there' });
+    assert.equal(await writeUnasked(db, { send: canned([]).send, now: () => AT }), null);
+
+    answer({ model: MODEL_IDS.fable, ...reply('end_turn', [{ type: 'text', text: 'Nothing found.' }]) });
+    assert.equal((await first).ok, false);
+    assert.equal(scorecardStanding(db, AT).writing, undefined, 'ended, it holds nobody back');
+
+    // A writing whose sumo died mid-way holds nobody back either: its process is gone.
+    setMeta(db, 'scorecard.tried', JSON.stringify({ at: AT, pid: 2 ** 22 + 12345 }));
+    const died = scorecardStanding(db, AT);
+    assert.equal(died.writing, undefined);
+    assert.match(died.line, /^no scorecard to read: the last writing failed \(the sumo writing it ended before it was written\) — tried again by itself after /);
+  });
+});
+
+test('a chat on a screen with no scorecard has a sumo of its own write one, says so, and says once how it ended and what it cost; under a stand-in nothing is started', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sumo-agents-scorecard-unasked-'));
+  const log = join(root, 'spawned.log');
+  const AT = '2026-12-08T10:00:00.000Z';
+  const chat = (db, notes) => createChat(db, { model: 'opus', effort: 'high', cwd: tmpdir(), send: canned([]).send, watch: (e) => e.type === 'note' && notes.push(e.text), now: () => AT });
+  await withHome(freshHome(), { SUMO_AGENTS_MODEL_CMD: '', SUMO_AGENTS_SPAWN_LOG: log }, async () => {
+    const db = openDb();
+    try {
+      const notes = [];
+      chat(db, notes).scorecardUnasked({ lookMs: 10 });
+      assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['scorecard write --unasked'], 'started and let go of: it ends whether or not this chat is still open');
+      assert.deepEqual(notes, ['no scorecard to read: fable/max is writing one in the background, from the benchmarks on the web ($5 at most) — routing goes by the rule until it is there · Routing › Scorecard, on the settings page (/config), turns this off']);
+
+      // That sumo, as `sumo scorecard write --unasked` runs it.
+      const { send } = canned([reply('tool_use', [writeCall('w1', [CURSORBENCH])]), reply('end_turn', [{ type: 'text', text: 'Written.' }])]);
+      assert.equal((await writeUnasked(db, { send, now: () => AT })).ok, true);
+      for (const end = Date.now() + 5000; Date.now() < end && notes.length < 2; ) await new Promise((r) => setTimeout(r, 5));
+      assert.match(notes[1], /^scorecard written by fable\/max from CursorBench, via Epoch AI — \$\d+\.\d\d — jobs and turns on auto are routed by it from now on$/);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(notes.length, 2, 'said once, and the looking has stopped');
+
+      // The next chat finds a scorecard, and has nothing to say or start.
+      const next = [];
+      chat(db, next).scorecardUnasked({ lookMs: 10 });
+      assert.deepEqual(next, []);
+      assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1);
+    } finally {
+      db.close();
+    }
+  });
+  // A chat that closed before the writing ended: the next one says how it went, once, before anything else.
+  await withHome(freshHome(), { SUMO_AGENTS_MODEL_CMD: '', SUMO_AGENTS_SPAWN_LOG: join(root, 'second.log') }, async () => {
+    const db = openDb();
+    try {
+      await writeUnasked(db, { send: canned([reply('end_turn', [{ type: 'text', text: 'No.' }])]).send, now: () => AT });
+      const notes = [];
+      chat(db, notes).scorecardUnasked({ lookMs: 10 });
+      assert.equal(notes.length, 1, 'the end, and not the same failure said a second time');
+      assert.match(notes[0], /^scorecard not written — fable\/max finished without writing it — /);
+      assert.equal(existsSync(join(root, 'second.log')), false, 'and none is started: it failed this hour');
+    } finally {
+      db.close();
+    }
+  });
+  await withHome(freshHome(), { SUMO_AGENTS_MODEL_CMD: STUB, SUMO_AGENTS_SPAWN_LOG: join(root, 'third.log') }, async () => {
+    const db = openDb();
+    try {
+      const notes = [];
+      chat(db, notes).scorecardUnasked({ lookMs: 10 });
+      assert.deepEqual(notes, []);
+      assert.equal(existsSync(join(root, 'third.log')), false, 'a stand-in marks a run that reaches no API by itself');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('what the chat has to say of a scorecard written in the background is drawn as a note, between turns or in one', async () => {
+  await withHome(freshHome(), { TERM: 'xterm-256color', NO_COLOR: '', SUMO_AGENTS_MODEL_CMD: '' }, async () => {
+    const db = openDb();
+    try {
+      const events = new EventEmitter();
+      const session = createChat(db, { model: 'opus', effort: 'high', cwd: tmpdir(), send: canned([]).send, out: (t) => events.emit('text', t), watch: (e) => events.emit(e.type, e), now: () => '2026-11-18T12:00:00.000Z' });
+      const tty = fakeTty({ columns: 120 });
+      const ui = runUi({ session, events, stdin: tty.stdin, stdout: tty.stdout, messages: ['Working'], cwd: '/work/here', logo: [], debug: true, progress: false });
+      try {
+        events.emit('note', { type: 'note', text: 'scorecard written by fable/max from CursorBench — $1.20 — jobs and turns on auto are routed by it from now on' });
+        for (const end = Date.now() + 10_000; Date.now() < end && !/scorecard written by/.test(tty.screen()); ) await new Promise((r) => setTimeout(r, 10));
+        assert.match(tty.screen().replace(/\s+/g, ' '), /scorecard written by fable\/max from CursorBench — \$1\.20 — jobs and turns on auto are routed by it from now on/);
+        await tty.type('\x04');
+      } finally {
+        ui.unmount();
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('sumo scorecard write is the user\'s to run: refused from the model\'s shell, a failure exits 1 and is said with the scorecard as it stands; --unasked writes nothing when none is due', () => {
+  const s = sandbox();
+  s.sumo(['config']);
+  const none = { SUMO_AGENTS_MODEL_CMD: '', ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: '', ANTHROPIC_AUTH_TOKEN: '' };
+  const fromShell = s.sumo(['scorecard', 'write'], { extraEnv: { ...none, SUMO_TOOL: '1' } });
+  assert.equal(fromShell.code, 1);
+  assert.match(fromShell.err, /writing the scorecard is the user's to ask for — it spends up to \$5: they run sumo scorecard write, or \/scorecard in the chat/);
+  assert.equal(s.sumo(['scorecard'], { extraEnv: { SUMO_TOOL: '1' } }).code, 0, 'reading it is anyone\'s');
+
+  // With no credential the writer cannot be asked: said, exit 1, and what routing goes by meanwhile.
+  const failed = s.sumo(['scorecard', 'write'], { extraEnv: none });
+  assert.equal(failed.code, 1, failed.out + failed.err);
+  assert.match(failed.out, /^scorecard not written — fable\/max: .*credential/);
+  assert.match(failed.out, /^scorecard: none written — /m);
+  assert.equal(s.sumo(['scorecard', 'write', 'now']).code, 2, 'a word more is refused');
+
+  // A writing by hand that failed is no reason for a chat not to try: --unasked, as a chat starts it, is held back only by its own.
+  writeFileSync(join(s.home, 'scorecard.json'), JSON.stringify(cardFile(SOURCES)));
+  const due = s.sumo(['scorecard', 'write', '--unasked'], { extraEnv: none });
+  assert.deepEqual([due.code, due.out.trim(), due.err], [0, '', ''], 'one is there to read: nothing is written, nothing asked, nothing said');
+  assert.match(s.sumo(['help', 'scorecard']).out, /^sumo scorecard write \(the strongest Claude model that is on reads the benchmarks/m);
+  assert.doesNotMatch(s.sumo(['help', 'scorecard']).out, /unasked/, 'a chat\'s own flag is not offered');
+});
+
+test("a route's own few jobs never make it cheaper than the routes the benchmarks ran on the same tasks: routine work in many parts goes to sonnet, though the ledger's opus jobs happened to be the smaller ones", async () => {
+  await withCard(SOURCES, async (db, { root }) => {
+    const { project } = addProject(db, root, { slug: 'simba', now: '2026-11-18T12:00:00.000Z' });
+    // The owner's ledger of Dec 8 2026: five workers done on opus at high effort, small fixes among them, and two on sonnet
+    // at high — one a lint clean-up of 145 requests. Read route by route, sonnet at high "cost" more a job than opus at high.
+    for (const cost of [3.8, 0.62, 0.77, 1.16, 1.34]) jobOn(db, project.slug, { model: 'opus', effort: 'high', cost });
+    for (const cost of [0.92, 2.94]) jobOn(db, project.slug, { model: 'sonnet', effort: 'high', cost });
+    jobOn(db, project.slug, { model: 'sonnet', effort: 'low', cost: 0.05 });
+    const ledger = ledgerCost(db, 'worker');
+    assert.ok(ledger.own.get('sonnet/high').cost > ledger.own.get('opus/high').cost, 'as the ledger has it');
+    const card = savedScorecard();
+    const pick = (kind, surface, risky = false) => pickRoute({ card, usable: ['sonnet', 'opus'], kind, surface, risky, highest: 'high', ledger });
+    const route = (p) => `${p.model}/${p.effort}`;
+    assert.equal(route(pick('routine', 'many interacting parts')), 'sonnet/high', pick('routine', 'many interacting parts').why);
+    assert.equal(route(pick('mechanical', 'many interacting parts')), 'sonnet/high');
+    assert.equal(route(pick('routine', 'a few files')), 'sonnet/medium');
+    // More thought on one model never costs less: hard work in a few files is opus at medium, not at high.
+    assert.equal(route(pick('hard', 'a few files')), 'opus/medium', pick('hard', 'a few files').why);
+    assert.equal(route(pick('hard', 'many interacting parts')), 'opus/high');
+    // Every route the benchmarks price is priced by them, scaled to what this ledger's jobs cost: one measure, so the order holds.
+    assert.match(pick('routine', 'many interacting parts').why, /sonnet\/high scores \d\.\d\d at \$\d+\.\d\d a job, from the benchmarks scaled to the ledger's \(×\d\.\d+\), the cheapest of 2 that do$/);
+    const prices = ['low', 'medium', 'high'].map((effort) => Number(/at \$(\d+\.\d\d) a job/.exec(pickRoute({ card, usable: ['opus'], kind: 'mechanical', surface: 'one spot', lowest: effort, highest: effort, ledger }).why)[1]));
+    assert.deepEqual([...prices].sort((a, b) => a - b), prices, `opus at low, medium, high: ${prices.join(', ')}`);
+  });
 });

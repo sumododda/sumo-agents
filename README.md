@@ -7,7 +7,7 @@ you tell it, and hands big work to background jobs that are checked before they 
 - **Memory that lasts.** Your preferences, project rules and where you left off are kept locally and
   loaded into every new session. You never explain the same thing twice.
 - **Background jobs.** Big, parallel or reading-heavy work goes to scout, worker and reviewer jobs. A
-  local model sorts each one and code picks the cheapest model and effort that published benchmarks score high
+  cheap model sorts each one and code picks the cheapest model and effort that published benchmarks score high
   enough for it, so the dearest model is never the default.
 - **Checked results.** A worker cannot report done until the project's own tests and linters agree.
 - **Its own loop.** Sumo talks to the Anthropic API directly and owns its prompt, tools, context and cost. With a
@@ -18,13 +18,12 @@ and a personal one learn separately.
 
 ## Install
 
-You need Node 24.6+, [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp`)
-for the local model, and `ANTHROPIC_API_KEY` or a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in
+You need Node 24.6+ and `ANTHROPIC_API_KEY` or a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in
 your environment. `CURSOR_API_KEY` is optional: it adds Cursor's models.
 
 ```sh
 npm install -g sumo-agents
-sumo setup      # creates ~/.sumo-agents and downloads the 2.5 GB local model (routes jobs, runs the memory pass)
+sumo setup      # creates ~/.sumo-agents and asks the API which models your login can use
 sumo doctor     # every line should say ok
 sumo chat
 ```
@@ -109,20 +108,27 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   `sumo completion zsh > ~/.zfunc/_sumo` (with `~/.zfunc` on `$fpath`), or `source <(sumo completion zsh)` in `~/.zshrc`.
 - `!command` in the chat runs a command yourself; one that fails is shown red with its exit code, and the model reads it.
 - Only your words become memory. Web pages, files and tool output are never filed as yours.
-- The local model, Qwen3-4B through llama.cpp, sorts jobs for routing and writes memory for $0 and sleeps when idle.
-- Routing reads a scorecard of published benchmarks, written by a model: `/scorecard` in the chat has the strongest Claude model
-  you have on, at its highest effort, search the web — [CursorBench](https://cursor.com/cursorbench) as [Epoch AI](https://epoch.ai/benchmarks)
+- Sumo has no local model any more. Two small jobs it did are now calls to a model of yours, each picked on the settings
+  page from the models that are on, and each the cheapest that is on until you pick: **Routing › Sorted by** sorts a job or a
+  turn on auto (its kind, its size, whether it is risky), and **Memory › Filed by** files what you say and tidies memory.
+  Both are paid, a fraction of a cent a call, and `sumo cost` shows them as `router` and `memory pass`. If an earlier Sumo
+  left `~/.sumo-agents/models` behind (2.5 GB), `sumo doctor` says so and prints the `rm -r` that frees it; Sumo deletes nothing there.
+- Routing reads a scorecard of published benchmarks, written by a model: `sumo scorecard write`, or `/scorecard` in the chat, has
+  the strongest Claude model you have on, at its highest effort, search the web — [CursorBench](https://cursor.com/cursorbench) as [Epoch AI](https://epoch.ai/benchmarks)
   collects it, [LMArena](https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset)'s agent board and [Artificial Analysis](https://artificialanalysis.ai)'s
   Intelligence Index first — and write each source's numbers for your models to `~/.sumo-agents/scorecard.json`. Which of a
   vendor's names is which of your models is the model's to judge; Sumo checks every entry and refuses what it cannot use.
-  A model switched off is left off the scorecard and out of the local router's rule.
-  The local model sorts the work; code picks the cheapest model and effort, Claude's or Cursor's, that scores high enough, at the
+  A model switched off is left off the scorecard and out of the router's rule.
+  The sorting model sorts the work; code picks the cheapest model and effort, Claude's or Cursor's, that scores high enough, at the
   effort the work's size asks for. Harder, larger or risky work never gets a lower-scoring route than easier work of its kind, and a
-  retry climbs above the route that failed, by a margin. A route is priced by what its finished jobs cost over the ones it got
-  done, from the ledger, else by the benchmarks. A route your project's last five jobs of that kind went badly on is passed over
+  retry climbs above the route that failed, by a margin. A route is priced by what the benchmarks say a task on it costs, scaled
+  to what your own finished jobs cost; one they do not price, by its own jobs. A route your project's last five jobs of that kind went badly on is passed over
   while another clears the bar. `sumo models` shows the scores and every route says why; `sumo route explain <kind> <surface> [--risky]`
   prints the route code would pick for work sorted so, with no router asked and no job made; `/scorecard` shows each search, page and write as it
-  happens, then the table. Without a scorecard the router picks Claude's models by its old rule, and the route's reason and `sumo models` say so.
+  happens, then the table. Without a scorecard the router picks Claude's models by its old rule, and the route's reason and `sumo models` say so —
+  so a chat that starts with none has one written in the background, by a sumo of its own, and says when it started, how it ended and what
+  it cost (Routing › Scorecard turns that off; a failed writing waits six hours; one over 30 days old is said, not rewritten). `sumo scorecard`
+  shows it outside a chat.
   On auto a chat keeps its route: it goes up at once and comes down only after three lower picks in a row (or when a switch
   costs next to nothing), and a turn of a few words is still put to the router but only moves the route up, never down (`kept: follow-up` on the status row; kept too if the router fails). To have a job
   run on a model, name it: "have haiku list the yaml files"; the router still says whether the work is risky, so it is reviewed all the same.
@@ -173,9 +179,10 @@ first. Piped, with a key (`sumo config jobs.review`) or `--json`, `sumo config` 
 | Jobs › Smallest model (`jobs.floor`) | `haiku` | The smallest model a job may run on, up the ladder: every model that has a price, cheapest first, as `sumo models` lists them. `sonnet` keeps every job off the models cheaper than Sonnet, `opus` off all but Opus and dearer. |
 | Jobs › Time limit (`jobs.minutes`) | `60` | Minutes one job may run before it is stopped; `0` for no limit. |
 | Jobs › Review (`jobs.review`) | `risky` | Which verified work gets a reviewer without asking: `risky`, `all` or `off`. |
-| Memory › Filed by (`memory.model`) | `local` | What the memory pass runs on: `local`, a model name, or `off` (the chat then saves what lasts itself). |
-| Memory › Local model (`model.url`) | `https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf` | The local model's download address, a `.gguf` file — a mirror's too. Downloaded first: the model in use stays until it is here, and a failed download changes nothing. |
+| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what lasts itself). Every pass is a paid call. |
 | Projects › New ones go in (`projects.home`) | `~` | Where new projects are created. |
+| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema. |
+| Routing › Scorecard (`route.scorecard`) | `on` | With no scorecard to read, a chat has one written in the background and says what it cost. `off`: only when you ask. |
 | Shell › Network (`shell.network`) | `on` | `off` keeps the sandboxed shell to this machine. |
 | Shell › Sandbox (`shell.sandbox`) | `on` | The agent's shell in the macOS sandbox. Read when a chat or job starts. |
 
@@ -199,12 +206,12 @@ npm uninstall -g sumo-agents
 ```
 
 `sumo uninstall` copies your memory out first, beside `~/.sumo-agents` (after a reinstall,
-`sumo backup restore <that file> --yes` puts it back; `--discard-memory` skips the copy). Then it stops the local
-model's server, removes the `sumo` links on your PATH that run this sumo, and removes what `sumo setup` made in
+`sumo backup restore <that file> --yes` puts it back; `--discard-memory` skips the copy). Then it removes the `sumo` links on your PATH that run this sumo, and removes what `sumo setup` made in
 `~/.sumo-agents` — anything else you put there is left, and named. It refuses a home that is your home folder or above.
 
 Sumo writes nothing else: no shell profile, no other tool's settings. If you added `sumo hook` to a harness's hook
-configuration yourself, remove those lines there. llama.cpp stays installed: `brew uninstall llama.cpp` if you want.
+configuration yourself, remove those lines there. If you installed llama.cpp for an earlier Sumo's local model, nothing here
+uses it now: `brew uninstall llama.cpp` if you want.
 
 ## Learn more
 
@@ -215,7 +222,7 @@ The [wiki](https://github.com/sumododda/sumo-agents/wiki) has the detail:
 - [Jobs](https://github.com/sumododda/sumo-agents/wiki/Jobs): delegation, routing, coding guides, verifying DONE, reviews
 - [Web search and MCP](https://github.com/sumododda/sumo-agents/wiki/Web-search-and-MCP)
 - [Safety](https://github.com/sumododda/sumo-agents/wiki/Safety): what is enforced by code and what is only asked
-- [How it works](https://github.com/sumododda/sumo-agents/wiki/How-it-works): a turn, the local model, costs
+- [How it works](https://github.com/sumododda/sumo-agents/wiki/How-it-works): a turn, the models behind it, costs
 
 What each release changed is in [CHANGELOG.md](CHANGELOG.md); what is enforced, its limits and how to report a
 vulnerability are in [SECURITY.md](SECURITY.md).

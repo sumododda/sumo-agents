@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { APPLY_RULES } from './apply.mjs';
+import { pickedModel } from './catalog.mjs';
 import { getMeta, setMeta } from './db.mjs';
 import { REPO_ROOT } from './paths.mjs';
-import { CONFIG_DEFAULTS } from './setup.mjs';
 
 /**
  * The extraction ledger, read without a model: which extractor is filing, and how its filing is going. Every model
@@ -25,10 +25,12 @@ const JUNK_WITHIN_MS = 30 * 86_400_000;
 const FAILURES = 'scribe.failures';
 const FAILURES_VERSION = 'scribe.failures_version';
 const LAST_ERROR = 'scribe.last_error';
-const FALLBACK_USED = 'scribe.fallback_used';
 
-/** The model the memory pass is set to: `memory.model`, the one setting — 'off' when the pass is turned off. */
-export const memoryModel = (db) => getMeta(db, 'config.memory.model') ?? CONFIG_DEFAULTS['memory.model'];
+/**
+ * The model the memory pass runs on: `memory.model`, the one setting — 'off' when the pass is turned off, else the model
+ * picked there, or the cheapest that is on while none is (`pickedModel`). Null when no model is on to run it.
+ */
+export const memoryModel = (db) => (getMeta(db, 'config.memory.model') === 'off' ? 'off' : pickedModel(db, 'memory.model'));
 
 /**
  * The extractor's version: a short hash of what decides what gets filed — the prompt the model reads, the model
@@ -90,7 +92,6 @@ export function emptyRun(db) {
  * How filing stands, for the pass and for whoever reports on it:
  * - `failures`: passes of this extractor that failed in a row;
  * - `quarantined`: turns set aside after failing three times alone;
- * - `fallbackUsed`: a pass ran on the hosted fallback because the local model could not answer, and none has been read on the local model since;
  * - `junkRate`: see `junkRate`;
  * - `paused` with its `reason`: three failures in a row, or more than half of what it filed thrown out. A paused pass
  *   files nothing by itself until `sumo memory run` is asked by hand or the extractor changes;
@@ -108,20 +109,17 @@ export function filingState(db) {
     failures >= FAILURES_TO_PAUSE ? `the last ${failures} passes failed (${getMeta(db, LAST_ERROR) ?? 'no reason kept'}) — ${by}`
     : junk !== null && junk > JUNK_TO_PAUSE ? `${Math.round(junk * 100)}% of what this extractor filed was forgotten or rejected within 30 days — ${by}, and a changed prompt or model starts afresh`
     : null;
-  return { paused: reason !== null, reason, failures, quarantined, junkRate: junk, fallbackUsed: getMeta(db, FALLBACK_USED) === '1', lastOkAt };
+  return { paused: reason !== null, reason, failures, quarantined, junkRate: junk, lastOkAt };
 }
 
 /**
  * How a pass went, written where `filingState` reads it: a pass that read something clears the count, one that only
- * failed adds to it. That the hosted fallback was used stays said until a pass reads a conversation on the model as
- * set (`direct`): a pass that had nothing to read, or that failed, has not shown the local model is back.
+ * failed adds to it.
  */
-export function notePass(db, { ok, error = null, fallbackUsed = false, direct = false }) {
+export function notePass(db, { ok, error = null }) {
   const version = extractorVersion(db);
   const before = getMeta(db, FAILURES_VERSION) === version ? Number(getMeta(db, FAILURES) ?? 0) : 0;
   setMeta(db, FAILURES_VERSION, version);
   setMeta(db, FAILURES, ok ? 0 : before + 1);
   if (!ok) setMeta(db, LAST_ERROR, error ?? 'no reason given');
-  if (fallbackUsed) setMeta(db, FALLBACK_USED, '1');
-  else if (direct) setMeta(db, FALLBACK_USED, '');
 }

@@ -3,11 +3,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Box, render, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { createElement as h, useReducer } from 'react';
-import { allModels, cursorSummary, discoverCursor, discoverModels, discoverySummary, fetchListedPrices, labelOf, laneOf, listedPrice, modelId, modelLadder, MODELS, modelStates, pricesSummary, setModel } from './catalog.mjs';
-import { getMeta, openDb } from './db.mjs';
+import { allModels, askableModels, CHEAPEST, cursorSummary, discoverCursor, discoverModels, discoverySummary, fetchListedPrices, labelOf, laneOf, listedPrice, modelId, modelLadder, MODELS, modelStates, pricesSummary, setModel, unaskable } from './catalog.mjs';
+import { openDb } from './db.mjs';
 import { addServer, allowedBy, CLAUDE_CODE_TOKEN, connect, readConfig, removeServer, setAllow } from './mcp.mjs';
 import { redact } from './redact.mjs';
-import { CHAT_EFFORTS, CONFIG_DEFAULTS, config, fetchModel, modelUrlOrRefuse } from './setup.mjs';
+import { CHAT_EFFORTS, CONFIG_DEFAULTS, config, settingOf } from './setup.mjs';
 
 /**
  * The settings page: every setting Sumo has, on one page, changed with the arrow keys and saved the moment it changes —
@@ -154,7 +154,7 @@ export function keyName(input, key) {
 /**
  * The page. `live` is what the chat lends it: `route(args)` switches the chat's model and effort as the page changes, `current()` is the route it is on,
  * them, `servers()` says how its MCP servers connected, `left()` is the status line's left side. Without it (`sumo
- * config`) a change is for the next chat. `toolsOf`, `download`, `discover`, `cursor`, `prices` and `claude` are the slow or outside parts,
+ * config`) a change is for the next chat. `toolsOf`, `discover`, `cursor`, `prices` and `claude` are the slow or outside parts,
  * passed in so a test can stand in for them.
  */
 /** What a model's row says it is for: one of Claude's four, Composer and Grok by their lane; any other by its maker's name and price. */
@@ -165,12 +165,12 @@ function modelRowHint(m) {
   return `${labelOf(m) ?? m}${price ? ` · $${price.input}/$${price.output} per million tokens` : ' · no price known: run only when picked by name'} — ${use}`;
 }
 
-export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNames, download = fetchModel, discover = discoverModels, cursor = discoverCursor, prices = fetchListedPrices, claude = () => claudeCodeServers(cwd), onChange = () => {} } = {}) {
+export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNames, discover = discoverModels, cursor = discoverCursor, prices = fetchListedPrices, claude = () => claudeCodeServers(cwd), onChange = () => {} } = {}) {
   const db = openDb();
-  const values = () => Object.fromEntries(Object.keys(CONFIG_DEFAULTS).map((k) => [k, getMeta(db, `config.${k}`) ?? CONFIG_DEFAULTS[k]]));
+  const values = () => Object.fromEntries(Object.keys(CONFIG_DEFAULTS).map((k) => [k, settingOf(db, k)]));
   const switches = () => Object.fromEntries(Object.entries(modelStates(db)).map(([m, state]) => [m, state.on]));
   const serversNow = () => Object.entries(readConfig().mcpServers).map(([name, spec]) => ({ name, spec }));
-  const S = { v: values(), on: switches(), servers: [], view: 'page', f: 0, tf: 0, sv: 0, edit: null, msg: null, ask: null, add: null, tools: null, busy: 0, scroll: {}, log: [], closed: false, fetching: null };
+  const S = { v: values(), on: switches(), servers: [], view: 'page', f: 0, tf: 0, sv: 0, edit: null, msg: null, ask: null, add: null, tools: null, busy: 0, scroll: {}, log: [], closed: false };
   try {
     S.servers = serversNow();
   } catch (cause) {
@@ -197,6 +197,19 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       });
   };
 
+  /**
+   * A row that picks the model for a question asked outside any conversation — the router's sorting, memory's filing:
+   * `cheapest`, then every model that is on. One of Cursor's is shown and cannot be picked: it holds an answer to no schema.
+   */
+  const picker = (id, label, { also = [], when, does }) => ({
+    id, label, type: 'choice', when,
+    opts: () => [CHEAPEST, ...allModels(db).filter((m) => S.on[m] || m === S.v[id]), ...also],
+    disabled: (o) => (o === CHEAPEST || also.includes(o) ? null : unaskable(db, o)),
+    // Read when it is shown: which model is the cheapest is asked of the database, and the page's summary is made after it has closed.
+    get hint() {
+      return `${does} — cheapest: the cheapest that is on, ${askableModels(db)[0] ?? 'none'} now${allModels(db).some((m) => S.on[m] && laneOf(m) === 'cursor') ? " · Cursor's cannot be picked: they hold an answer to no schema" : ''}`;
+    },
+  });
   const sections = () => [
     ['Chat', [
       { id: 'chat.model', label: 'Model', type: 'choice', opts: () => ['auto', ...allModels(db).filter((m) => S.on[m] || m === S.v['chat.model'])], disabled: (o) => o !== 'auto' && !S.on[o], when: live.route ? 'this chat too' : 'from the next chat', hint: 'the model chats run on — auto: the router picks one each turn' },
@@ -212,10 +225,11 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       { id: 'jobs.review', label: 'Review', type: 'choice', opts: () => ['risky', 'all', 'off'], when: 'jobs from now on', hint: 'which workers that finish DONE are reviewed unasked: the risky ones, every one, or none' },
       { id: 'jobs.advisor', label: 'Advisor', type: 'toggle', when: 'jobs from now on', hint: 'a job asking the next model up for advice, from inside its own request' },
     ]],
-    ['Memory', [
-      { id: 'memory.model', label: 'Filed by', type: 'choice', opts: () => ['local', ...MODELS, 'off'], disabled: (o) => MODELS.includes(o) && !S.on[o], when: 'from the next pass', hint: 'the model that files what you say and tidies memory — local runs on this Mac for $0' },
-      { id: 'model.url', label: 'Local model', type: 'url', action: 'enter: change', ph: 'paste the address of a .gguf file', hint: 'the .gguf file the local model comes from — a new one is downloaded as it is set' },
+    ['Routing', [
+      picker('route.model', 'Sorted by', { when: 'from the next job or turn on auto', does: 'the model that sorts a job or a turn on auto — its kind, its size, whether it is risky — before a route is picked' }),
+      { id: 'route.scorecard', label: 'Scorecard', type: 'toggle', when: 'from the next chat', hint: 'on: with no scorecard to read, a chat has one written in the background and says what it cost · off: only when you ask — /scorecard, sumo scorecard write' },
     ]],
+    ['Memory', [picker('memory.model', 'Filed by', { also: ['off'], when: 'from the next pass', does: 'the model that files what you say and tidies memory' })]],
     ['Shell', [
       { id: 'shell.sandbox', label: 'Sandbox', type: 'toggle', when: 'from the next chat', hint: "the model's shell writes only in the project, the temporary folders and the tool caches" },
       { id: 'shell.network', label: 'Network', type: 'toggle', when: 'from the next chat', hint: 'the sandboxed shell reaching past this machine — off: only loopback and local sockets' },
@@ -275,7 +289,6 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
   const show = (r, v) => {
     if (r.type === 'money') return Number(v) === 0 ? r.zero : `$${Number(v).toFixed(2)}`;
     if (r.type === 'minutes') return Number(v) === 0 ? r.zero : `${v} min`;
-    if (r.type === 'url') return String(v).split('/').pop().replace(/\.gguf$/i, '');
     return String(v);
   };
   let plain = false;
@@ -304,7 +317,6 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         return [[Number(v) === 0 ? r.zero : `$${Number(v).toFixed(2)} ${r.unit}`, ch.trim()]];
       case 'minutes':
         return [[Number(v) === 0 ? r.zero : `${v} min`, ch.trim()]];
-      case 'url':
       case 'path':
         return [[show(r, v), ch.trim()]];
       case 'model': {
@@ -343,7 +355,9 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     const out = [];
     opts.forEach((o, i) => {
       if (i) out.push([' · ', 'd']);
-      out.push([o + (r.disabled?.(o) ? ' (off)' : ''), o === cur ? '' : 'd']);
+      // Why one cannot be picked, in its own words where the row gives them: off, or run through Cursor.
+      const why = r.disabled?.(o);
+      out.push([o + (why ? ` (${why === true ? 'off' : why})` : ''), o === cur ? '' : 'd']);
     });
     return out;
   };
@@ -431,7 +445,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     const r = focused();
     if (!r) return [[]];
     let hint = r.hint ?? '';
-    if (S.view === 'page' && S.edit) hint = r.type === 'path' ? 'a folder that is there, absolute or under ~' : r.type === 'url' ? 'the whole address of a .gguf file, https://…' : `${r.type === 'money' ? 'dollars, like 5 or 2.50' : 'whole minutes'} — 0 for ${r.zero}`;
+    if (S.view === 'page' && S.edit) hint = r.type === 'path' ? 'a folder that is there, absolute or under ~' : `${r.type === 'money' ? 'dollars, like 5 or 2.50' : 'whole minutes'} — 0 for ${r.zero}`;
     // The default goes first: a long hint is cut at the window's edge, and this is what ⌫ would do.
     else if (r.id in CONFIG_DEFAULTS && S.v[r.id] !== CONFIG_DEFAULTS[r.id]) hint = `default ${show(r, CONFIG_DEFAULTS[r.id])} (⌫) · ${hint}`;
     // The row is what is saved; a chat that /model moved is on something else, and changing the row here moves it too.
@@ -454,7 +468,6 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
   function set(r, value) {
     const old = S.v[r.id];
     if (old === value) return;
-    if (r.id === 'model.url') return fetchFirst(r, old, value);
     try {
       config(r.id, value);
     } catch (cause) {
@@ -475,34 +488,6 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         S.msg = { warn: `saved for new chats; this one did not switch: ${cause.message}` };
       }
     }
-  }
-  /**
-   * A new local model, downloaded first and stored only once it is here (`download` stores it then, and stops the
-   * server that ran the old one): until then, and for good if it never comes, the model in use stays in use.
-   */
-  function fetchFirst(r, old, value) {
-    try {
-      modelUrlOrRefuse(value);
-    } catch (cause) {
-      return err(cause.message);
-    }
-    S.msg = { info: `downloading ${show(r, value)}… — the model in use stays until it is here` };
-    const done = Promise.resolve(download(value)).then(
-      (got) => {
-        if (got?.ok) S.v[r.id] = value;
-        S.fetching = null;
-        return got;
-      },
-      (cause) => {
-        S.fetching = null;
-        throw cause;
-      },
-    );
-    S.fetching = { from: show(r, old), to: show(r, value), done };
-    later(done, (got, cause) => {
-      const said = String(cause?.message ?? got?.line ?? '').replace(/^model\s+/, '');
-      S.msg = got?.ok ? { ok: `saved · ${r.label.toLowerCase()}: ${show(r, old)} → ${show(r, value)} · ${said}` } : { err: said || 'the download failed' };
-    });
   }
   function change(r, d) {
     if (r.type === 'choice') {
@@ -529,7 +514,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
   }
   function flipModel(m) {
     if (S.on[m]) {
-      const users = [['chat.model', "the chat's model"], ['jobs.floor', "the jobs' smallest model"], ['memory.model', 'the model that files memory']].filter(([k]) => S.v[k] === m);
+      const users = [['chat.model', "the chat's model"], ['jobs.floor', "the jobs' smallest model"], ['route.model', 'the model that sorts work for routing'], ['memory.model', 'the model that files memory']].filter(([k]) => S.v[k] === m);
       if (users.length > 0) return err(`${m} is ${users[0][1]} — pick another there first`);
       // A Claude model stays on: the chat and the memory pass run on nothing else. Cursor's are for jobs, and may all be off.
       if (MODELS.includes(m) && MODELS.filter((x) => S.on[x]).length === 1) return err('one model stays on: chats and jobs need one');
@@ -563,7 +548,6 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         return change(r, 1);
       case 'money':
       case 'minutes':
-      case 'url':
         S.edit = { id: r.id, text: '' };
         return;
       case 'path':
@@ -604,7 +588,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
   /** What was typed into a row, saved — or refused with why, the row still open to put it right. */
   function commit(r, raw) {
     const t = raw.trim();
-    if (!t) return err(r.type === 'url' ? 'paste the whole address of a .gguf file, https://…/<file>.gguf' : 'nothing typed — esc puts it back as it was');
+    if (!t) return err('nothing typed — esc puts it back as it was');
     const number = (r.type === 'money' || r.type === 'minutes') && /^\d+(\.\d+)?$/.test(t);
     set(r, r.type === 'path' && t.length > 1 ? t.replace(/\/+$/, '') : number ? String(Number(t)) : t);
     if (!S.msg?.err) S.edit = null;
@@ -914,12 +898,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         for (const r of rows) if (r.id in snap.v && snap.v[r.id] !== S.v[r.id]) out.push(`${r.label.toLowerCase()} ${show(r, snap.v[r.id])} → ${show(r, S.v[r.id])}`);
       }
       for (const m of Object.keys(S.on)) if (snap.on[m] !== S.on[m]) out.push(`${m} ${S.on[m] ? 'on' : 'off'}`);
-      if (S.fetching) out.push(`local model ${S.fetching.from} → ${S.fetching.to} once it has downloaded — the one in use stays until then`);
       return [...out, ...S.log];
-    },
-    /** A local model still downloading — what it is, and the promise of how it went — or null. */
-    get fetching() {
-      return S.fetching;
     },
     get closed() {
       return S.closed;
@@ -937,8 +916,7 @@ export function SettingsView({ page, columns, rows, plain = false }) {
 }
 
 /**
- * `sumo config` at a terminal: the page on its own, until Esc; then what changed, said once. A local model still
- * downloading is said and waited for — Ctrl-C stops it, and the model in use stays. `options` are the page's.
+ * `sumo config` at a terminal: the page on its own, until Esc; then what changed, said once. `options` are the page's.
  */
 export async function runSettings({ stdin = process.stdin, stdout = process.stdout, plain = false, ...options } = {}) {
   let wake = () => {};
@@ -961,15 +939,7 @@ export async function runSettings({ stdin = process.stdin, stdout = process.stdo
   const page = settingsPage({ ...options, onChange: () => wake() });
   const app = render(h(App), { stdin, stdout, exitOnCtrlC: false, interactive: Boolean(stdout.isTTY) });
   await app.waitUntilExit();
-  const pending = page.fetching;
-  let failed = null;
-  if (pending) {
-    stdout.write(`still downloading ${pending.to} — the model in use stays until it is here; Ctrl-C stops it and changes nothing\n`);
-    const got = await pending.done.catch((cause) => ({ ok: false, line: cause.message }));
-    if (!got?.ok) failed = `not saved: local model ${pending.to} — ${String(got?.line ?? '').replace(/^model\s+/, '')}`;
-  }
   const changed = page.summary().map((c) => `saved: ${c}`);
-  if (failed) changed.push(failed);
   return changed.length > 0 ? changed : ['nothing changed'];
 }
 

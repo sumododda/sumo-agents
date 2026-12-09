@@ -2,8 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyOps } from './apply.mjs';
-import { resolveAnthropicCredential } from './auth.mjs';
-import { MODELS, offLine, usableModels } from './catalog.mjs';
+import { NONE_ASKABLE } from './catalog.mjs';
 import { openDb, tx } from './db.mjs';
 import { judgeNewPairs } from './dream.mjs';
 import { extractorVersion, filingState, memoryModel, notePass } from './ledger.mjs';
@@ -21,12 +20,10 @@ const MAX_RELATED = 10;
 /** Conversations one pass reads, and model calls it makes: the rest wait for the next pass, which is a session away. */
 const MAX_SESSIONS = 5;
 const MAX_CALLS = 8;
-/** Calls on the hosted fallback a pass started by itself may make: nobody is there to see what a longer run costs. */
-const MAX_PAID_AUTO = 2;
 /**
- * How much of a conversation one model call reads, so a batch always fits the local model's 32k context with room to
- * think and answer. Counted in characters, which a pasted log turns into more tokens than prose does — the room is
- * left for that. A long conversation is read in several calls.
+ * How much of a conversation one model call reads, so a batch is read with room to think and answer. Counted in
+ * characters, which a pasted log turns into more tokens than prose does — the room is left for that. A long
+ * conversation is read in several calls.
  */
 const BATCH_CHARS = 40_000;
 /** How often one batch is tried before it is split in half, and one turn alone before it is set aside. */
@@ -334,40 +331,21 @@ export function buildBundle(db, { now = new Date().toISOString() } = {}) {
   return null;
 }
 
-/** The API model a call is retried on when the local one could not answer: the cheapest one that is on, or none. */
-const fallbackModel = (db) => usableModels(db)[0] ?? null;
 const EXTRACTS = ['add', 'supersede', 'gotcha', 'checkpoint'];
 
 /**
- * One batch put to the model `memory.model` names: `{ ok, error, ops, usage, model, result, fallbackUsed }`. A local
- * model that could not answer (server down, bundle past its context, answer cut off) is one failed row of the model
- * ledger, then one more try on the hosted fallback — when a credential is there to pay for it and a model is on to
- * take it — and `fallbackUsed` says so; `fallback: false` keeps the call on the model as set, for a pass that has
- * paid for as much as it may. `quiet` keeps the local model's calls out of the ledger, for a run that files nothing —
- * never a hosted model's: what was paid for is always in the ledger, the answer that came back noted `said`.
+ * One batch put to the model `memory.model` names: `{ ok, error, ops, usage, result, log }`. Every call is paid for,
+ * and is a row of the model ledger whatever came back: for a run that files nothing (`quiet`), noted `said`.
  */
-async function ask(db, { bundle, now, quiet = false, fallback: mayPay = true, said = 'read for a run that files nothing' }) {
-  let model = memoryModel(db);
-  let paid = false;
-  const log = (result, note) => {
-    if (!quiet || paid) logRun(db, { kind: 'scribe', model, result, note, now });
-  };
+async function ask(db, { bundle, now, quiet = false, said = 'read for a run that files nothing' }) {
+  const model = memoryModel(db);
+  // A row names a model: with none on to ask, `none`.
+  const log = (result, note) => logRun(db, { kind: 'scribe', model: model ?? 'none', result, note, now });
   const system = readFileSync(join(REPO_ROOT, 'prompts', 'scribe.md'), 'utf8').trim();
   const schema = opsSchema(db, EXTRACTS);
-  // A writer set to a model the user has since turned off is not called: the refusal is the pass's failure, in the ledger like any other.
-  const off = MODELS.includes(model) ? offLine(db, model, 'set Memory › Filed by to local there') : null;
-  let result = off ? failure(off) : await callModel(db, { system, prompt: bundle.prompt, schema, model, kind: 'scribe' });
-  paid = !off && model !== 'local';
-  // A local answer that failed (server down, bundle past its context, answer cut off) is one failed row, then one more try —
-  // when a credential is there to pay for it and a model is on to take it.
-  const fallback = mayPay && !result.ok && model === 'local' && resolveAnthropicCredential() ? fallbackModel(db) : null;
-  if (fallback) {
-    log(result, `${result.error} — retrying on ${fallback}`);
-    model = fallback;
-    result = await callModel(db, { system, prompt: bundle.prompt, schema, model, kind: 'scribe' });
-    paid = true;
-  }
-  const answered = { usage: result.usage, model, result, fallbackUsed: Boolean(fallback), log };
+  // With no model on to read it, nothing is called: the refusal is the pass's failure, in the ledger like any other.
+  const result = model === null ? failure(NONE_ASKABLE) : await callModel(db, { system, prompt: bundle.prompt, schema, model, kind: 'scribe' });
+  const answered = { usage: result.usage, result, log };
   if (!result.ok) {
     log(result, result.error);
     return { ...answered, ok: false, error: result.error, ops: null };
@@ -384,11 +362,11 @@ async function ask(db, { bundle, now, quiet = false, fallback: mayPay = true, sa
 
 /**
  * What the pair judge says of each statement in `ops` that has a look-alike in memory — a fact that may have changed.
- * Code picks the pairs (a dry run of the rules); the local model only labels them. `labels` is undefined when nobody
- * could be asked: the rules then put each pair to the user as a notice. Only the local model judges, never a paid one.
+ * Code picks the pairs (a dry run of the rules); the model `memory.model` names only labels them. `labels` is undefined
+ * when nobody could be asked — the pass is off, or no model is on: the rules then put each pair to the user as a notice.
  */
 export async function labelsFor(db, ops, ctx) {
-  if (memoryModel(db) !== 'local') return { labels: undefined, usage: NO_USAGE };
+  if ([null, 'off'].includes(memoryModel(db))) return { labels: undefined, usage: NO_USAGE };
   const { pairs } = applyOps(db, ops, { ...ctx, dry: true });
   if (pairs.length === 0) return { labels: undefined, usage: NO_USAGE };
   return judgeNewPairs(db, pairs, ctx.now);
@@ -404,7 +382,7 @@ async function fileOps(db, ops, ctx) {
  * One batch read and filed, with its row of the extraction ledger: written `running` before the model is called, so a
  * pass that dies leaves the attempt behind it; closed `ok` with the model's answer as it came, or `failed` with why.
  */
-async function readBatch(db, { sessionId, batch, attempts, version, now, at, fallback }) {
+async function readBatch(db, { sessionId, batch, attempts, version, now, at }) {
   const bundle = bundleOf(db, sessionId, batch, { now });
   const ids = batch.map((u) => u.turn.id);
   const runId = Number(
@@ -415,10 +393,10 @@ async function readBatch(db, { sessionId, batch, attempts, version, now, at, fal
   const close = (status, { ops = null, error = null } = {}) =>
     db.prepare('UPDATE extractions SET status = ?, ops_json = ?, error = ?, ended_at = ? WHERE id = ?').run(status, ops === null ? null : JSON.stringify(ops), error, at(), runId);
 
-  const asked = await ask(db, { bundle, now, fallback });
+  const asked = await ask(db, { bundle, now });
   if (!asked.ok) {
     close('failed', { error: asked.error });
-    return { ok: false, error: asked.error, usage: asked.usage, fallbackUsed: asked.fallbackUsed, attempts, runId };
+    return { ok: false, error: asked.error, usage: asked.usage, attempts, runId };
   }
   let outcome;
   try {
@@ -436,7 +414,7 @@ async function readBatch(db, { sessionId, batch, attempts, version, now, at, fal
   asked.log(asked.result, `applied=${outcome.applied.length} dropped=${outcome.dropped.length}`);
   for (const reason of outcome.dropped) appendLog('scribe.log', `${now}   dropped — ${reason}\n`);
   if (outcome.refused) appendLog('scribe.log', `${now}   nothing retired — ${outcome.refused}\n`);
-  return { ok: true, error: null, ...outcome, usage: added(asked.usage, outcome.usage), fallbackUsed: asked.fallbackUsed, model: asked.model, turns: ids.length };
+  return { ok: true, error: null, ...outcome, usage: added(asked.usage, outcome.usage), turns: ids.length };
 }
 
 /** A turn that failed three times alone is set aside, in the ledger and counted, so the turns after it are read. */
@@ -455,22 +433,15 @@ function quarantine(db, { sessionId, turn, attempts, version, at }) {
 /**
  * Whether the model answers at all: one turn that says nothing, put to it as any batch is. A batch that fails while
  * this is answered failed by its own fault; one that fails while this fails too says nothing about the batch.
- * `{ ok, fallbackUsed }`.
  */
-async function modelAnswers(db, now, fallback) {
+async function modelAnswers(db, now) {
   const turn = { id: 0, session_id: '', ts: now, text: 'hello', project: null };
   const bundle = bundleOf(db, '', [{ turn, text: turn.text, replies: [] }], { now, related: false });
-  const asked = await ask(db, { bundle, now, quiet: true, fallback, said: 'asked whether the model answers at all: it does' });
-  // In the model ledger when it read something (a hosted model's call is there already); a call that reached no model
-  // is the failed row already there.
-  if (asked.model === 'local' && asked.usage.inputTokens + asked.usage.outputTokens > 0) {
-    logRun(db, { kind: 'scribe', model: asked.model, result: asked.ok ? asked.result : { ...asked.result, ok: false }, note: `asked whether the model answers at all: ${asked.ok ? 'it does' : asked.error}`, now });
-  }
-  return { ok: asked.ok, fallbackUsed: asked.fallbackUsed };
+  return (await ask(db, { bundle, now, quiet: true, said: 'asked whether the model answers at all: it does' })).ok;
 }
 
 /**
- * The filing half of the memory pass: each finished conversation read once, in batches that fit the local model, and
+ * The filing half of the memory pass: each finished conversation read once, a batch at a time, and
  * what the user stated in it filed. `auto` is a pass a session started by itself: it reads only conversations that
  * are over, and nothing while filing is paused (ledger.mjs). Asked for by hand it also reads conversations still
  * going on, and is how a paused filing is tried again.
@@ -496,12 +467,9 @@ export async function runScribe(db, { now = new Date().toISOString(), auto = fal
     const sessions = sessionsAwaitingExtraction(db, { now, limit: MAX_SESSIONS, includeOpen: !auto });
     if (sessions.length === 0) return { skipped: 'nothing new was said' };
 
-    const pass = { applied: [], dropped: [], notes: [], usage: NO_USAGE, turns: 0, stuck: 0, down: false, error: null, fallbackUsed: false, direct: false, written: [] };
+    const pass = { applied: [], dropped: [], notes: [], usage: NO_USAGE, turns: 0, stuck: 0, down: false, error: null, written: [] };
     let calls = 0;
     let alive = false;
-    // What the hosted fallback was asked, answered or not: a pass nobody asked for pays for two such calls and no more.
-    let paid = 0;
-    const mayPay = () => !auto || paid < MAX_PAID_AUTO;
     reading: for (const session of sessions) {
       while (calls < MAX_CALLS) {
         const next = nextBatch(db, session.id, version);
@@ -510,32 +478,20 @@ export async function runScribe(db, { now = new Date().toISOString(), auto = fal
           pass.notes.push(quarantine(db, { sessionId: session.id, turn: next.batch[0].turn, attempts: next.attempts, version, at }));
           continue;
         }
-        if (!mayPay()) {
-          pass.notes.push(`the hosted fallback read ${paid} batches, as many as a pass started by itself may pay for: the other conversations wait for the local model, or for sumo memory run`);
-          break reading;
-        }
         calls++;
-        const outcome = await readBatch(db, { sessionId: session.id, batch: next.batch, attempts: next.attempts, version, now, at, fallback: true });
-        if (outcome.fallbackUsed) paid++;
+        const outcome = await readBatch(db, { sessionId: session.id, batch: next.batch, attempts: next.attempts, version, now, at });
         pass.usage = added(pass.usage, outcome.usage);
-        pass.fallbackUsed ||= outcome.fallbackUsed;
         if (outcome.ok) {
           alive = true;
-          pass.direct ||= !outcome.fallbackUsed;
           pass.turns += outcome.turns;
           pass.applied.push(...outcome.applied);
           pass.dropped.push(...outcome.dropped);
           pass.written.push(...outcome.written);
-          if (outcome.fallbackUsed) pass.notes.push(`the local model could not answer: read on ${outcome.model} instead`);
           continue;
         }
         pass.error = outcome.error;
         // Nothing has shown the model answers in this pass: is it this batch, or is the model not answering anything?
-        if (!alive) {
-          const answers = await modelAnswers(db, now, mayPay());
-          if (answers.fallbackUsed) paid++;
-          alive = answers.ok;
-        }
+        if (!alive) alive = await modelAnswers(db, now);
         if (!alive) {
           db.prepare('UPDATE extractions SET attempts = attempts - 1 WHERE id = ?').run(outcome.runId);
           pass.down = true;
@@ -549,7 +505,7 @@ export async function runScribe(db, { now = new Date().toISOString(), auto = fal
       }
     }
 
-    notePass(db, { ok: !pass.down, error: pass.error, fallbackUsed: pass.fallbackUsed, direct: pass.direct });
+    notePass(db, { ok: !pass.down, error: pass.error });
     if (pass.down) return { ok: false, error: pass.error, applied: [], dropped: [], notes: pass.notes, usage: pass.usage };
     if (pass.stuck > 0) pass.notes.push(`${pass.stuck} conversation${pass.stuck === 1 ? '' : 's'} could not be read and wait${pass.stuck === 1 ? 's' : ''} for the next pass — ${pass.error}`);
     return { ok: true, error: null, applied: pass.applied, dropped: pass.dropped, notes: [...new Set(pass.notes)], usage: pass.usage, turns: pass.turns, written: pass.written };
@@ -561,11 +517,10 @@ export async function runScribe(db, { now = new Date().toISOString(), auto = fal
  * memory stands. `{ ok, error, wouldFile, dropped, batches }` — `wouldFile` as `applyOps` gives `filed`, `dropped`
  * the proposals the rules refused; `batches` what was read, as `{ sessionId, turnIds, ops }`, for whoever then applies it (rebuild.mjs).
  * The model is shown the conversation and no memory, so the answer is the conversation's alone. Only what the user
- * stated is asked of it here: a trap or a checkpoint drawn from a reply cites no turn to be rebuilt from. `fallback:
- * false` asks the model as set alone, never the hosted fallback: for a run the user did not ask for. A hosted call made
+ * stated is asked of it here: a trap or a checkpoint drawn from a reply cites no turn to be rebuilt from. Every call made
  * is in the ledger of model runs.
  */
-export async function extract(db, { turnIds, now = new Date().toISOString(), fallback = true }) {
+export async function extract(db, { turnIds, now = new Date().toISOString() }) {
   const out = { ok: true, error: null, wouldFile: [], dropped: [], batches: [], usage: NO_USAGE };
   if (writerOff(db)) return { ...out, ok: false, error: 'memory.model is off' };
   const wanted = [...new Set(turnIds)].filter(Number.isInteger);
@@ -580,7 +535,7 @@ export async function extract(db, { turnIds, now = new Date().toISOString(), fal
       const batch = naturalBatch(rest);
       rest = rest.slice(batch.length);
       const bundle = bundleOf(db, sessionId, batch, { now, related: false });
-      const asked = await ask(db, { bundle, now, quiet: true, fallback });
+      const asked = await ask(db, { bundle, now, quiet: true });
       out.usage = added(out.usage, asked.usage);
       if (!asked.ok) {
         out.ok = false;

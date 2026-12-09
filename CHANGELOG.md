@@ -4,6 +4,37 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+- **The local model is gone.** Sumo no longer downloads or runs a model on your Mac: no llama.cpp to install, no 2.5 GB
+  file, no server to keep up. Its two jobs are now calls to a model of yours, each picked on the settings page from the
+  models that are on, and each the cheapest that is on until you pick one — no model's name is written in code.
+  **Routing › Sorted by** (`route.model`) sorts a job or a turn on auto: its kind, its size, whether it is risky; the
+  check for a job going round in circles asks it too. **Memory › Filed by** (`memory.model`) files what you say, and now
+  also tidies memory and judges look-alikes, which only the local model did before. One of Cursor's models is shown
+  there and cannot be picked: it holds an answer to no schema. These calls cost money, a fraction of a cent each, and
+  `sumo cost` shows them under their own names: `router`, `circling check`, `memory pass`. A pick you made that is
+  switched off since, and the `local` an earlier Sumo stored, read as cheapest. With no Claude model on there is nobody
+  to sort: a job or a turn on auto is refused saying so.
+- **What the local model left is yours to delete.** `sumo doctor` and `sumo setup` say that `~/.sumo-agents/models` is
+  no longer used, how big it is, and the `rm -r` that frees it; Sumo removes nothing there. A llama-server an earlier
+  Sumo left running is stopped once. `sumo setup --no-model` is still taken, and does nothing; `model.url` is no
+  longer a setting, and says so when named.
+- **A scorecard without knowing a command.** Since 0.8.2 the scorecard was written only when you typed `/scorecard`
+  in a chat; nothing else wrote one, so with none every job went by the router's old rule over Claude's models. Now a
+  chat that starts with no scorecard to read has one written in the background — by a sumo of its own, so it finishes
+  even if you close the chat — and says so, then says once how it ended and what it cost. One is written at a time; a
+  writing that fails is not tried again for six hours, and the chat says why and when; a scorecard over 30 days old is
+  said, never rewritten unasked. **Routing › Scorecard** (`route.scorecard`) turns this off. `sumo scorecard` shows
+  the scorecard outside a chat and `sumo scorecard write` writes it again.
+- **Routine work stops landing on Opus at high effort.** With a scorecard, a route's price came first from that
+  route's own finished jobs. Those are whatever work happened to be sent there: on one ledger five small fixes on Opus
+  at high effort ($1.54 a job) priced it under Sonnet at high ($1.93: two jobs, one a 145-request lint clean-up) and
+  under Opus at medium, so routine work in many parts — and hard work in a few files — went to Opus at high as "the
+  cheapest". A route the benchmarks price is now priced by them, scaled to what your jobs cost: they ran every route
+  on the same tasks, so a dearer model or effort stays dearer. Your ledger says how big your jobs are, never which
+  route is cheaper; a route the benchmarks do not price is still priced by its own jobs.
+- **A job on a Cursor model is not checked for circling at its first call.** Cursor counts a request when it ends, and
+  the check ran while the count was still none — on every such job.
+
 ## 0.9.0 — 2026-11-30
 
 - **A refusal becomes a question you can answer.** Three things the model was told to have you do by hand are now

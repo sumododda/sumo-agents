@@ -1,5 +1,5 @@
 // What a long job is given beyond the loop's own notes: what code knows of its work after a summary, the user's answers kept
-// through every clear, a limit in minutes, the same error said once it keeps coming back, and the local model's look at whether
+// through every clear, a limit in minutes, the same error said once it keeps coming back, and the sorting model's look at whether
 // the last calls go round in circles.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -262,7 +262,7 @@ test("after a job's summary, the line that follows carries what code recorded: t
   });
 });
 
-test('every thirty requests a job asks the local model whether its last twelve calls go round in circles; a yes is said once with why; a no, a failure or a slow answer is not said at all', async () => {
+test('every thirty requests a job asks the sorting model whether its last twelve calls go round in circles — a paid call, in the ledger as its own kind; a yes is said once with why; a no, a failure or a slow answer is not said at all', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sumo-agents-extras-'));
   const answer = join(dir, 'answer.json');
   const capture = join(dir, 'capture.json');
@@ -280,7 +280,7 @@ test('every thirty requests a job asks the local model whether its last twelve c
           return reply('tool_use', [call(`t${n}`, 'bash', { command: n === 20 ? `echo ${'y'.repeat(400)}` : `echo ${n}` })]);
         };
         const outcome = await runJob(db, id, { send, now: () => NOW });
-        return { outcome, said: answers(seen.at(-1)) };
+        return { outcome, said: answers(seen.at(-1)), id };
       };
 
       writeFileSync(answer, envelope({ stuck: true, why: `it echoes one number after another and learns nothing new ${'z'.repeat(300)}` }));
@@ -290,8 +290,9 @@ test('every thirty requests a job asks the local model whether its last twelve c
       assert.match(stuck.said[29], /^30\n\[sumo: your last 12 calls look to be going round in circles: it echoes one number after another and learns nothing new z+ — step back and find what blocks you, or stop and say so\.\]$/);
       assert.ok(/: (it echoes[^—]*) —/.exec(stuck.said[29])[1].length <= 200, 'why is capped');
       const asked = JSON.parse(readFileSync(capture, 'utf8'));
-      assert.equal(asked.model, 'local');
-      assert.equal(asked.kind, 'loop');
+      assert.equal(asked.model, 'haiku', 'the model that sorts work for routing: here the cheapest that is on');
+      assert.equal(asked.kind, 'circles');
+      assert.deepEqual(db.prepare(`SELECT kind, model, ok, job_id FROM model_runs WHERE kind = 'circles'`).all().map((r) => ({ ...r })), [{ kind: 'circles', model: 'haiku', ok: 1, job_id: stuck.id }], 'one look, one row, held against the job');
       assert.deepEqual(Object.keys(asked.schema.properties), ['stuck', 'why']);
       const shown = asked.prompt.split('\n');
       assert.equal(shown.length, 12, 'the last twelve calls');
@@ -303,11 +304,11 @@ test('every thirty requests a job asks the local model whether its last twelve c
       assert.deepEqual(notedAt((await run(seed(db).id)).said), []);
       writeFileSync(answer, envelope({ answer: 'not the shape asked for' }));
       assert.deepEqual(notedAt((await run(seed(db).id)).said), []);
-      process.env.STUB_LOCAL_FAILS = '1';
+      process.env.STUB_FAILS = 'circles';
       try {
         assert.deepEqual(notedAt((await run(seed(db).id)).said), []);
       } finally {
-        delete process.env.STUB_LOCAL_FAILS;
+        delete process.env.STUB_FAILS;
       }
 
       // A check that does not answer in time, or fails outright, holds the turn no longer than its cap, and is not said.
