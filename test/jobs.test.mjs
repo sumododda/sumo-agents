@@ -29,8 +29,8 @@ function withSimba(s) {
   // A worker's DONE runs this for real, so it has to be something every machine can pass.
   writeFileSync(join(dir, 'Makefile'), 'test:\n\t@true\n');
   s.sumo(['project', 'add', dir, '--alias', 'simba']);
-  s.sumo(['add', 'preference', 'never push to main; always open a PR', '--project', 'simba']);
-  s.sumo(['add', 'gotcha', 'time-zone tests need SIMBA_TZ exported', '--project', 'simba']);
+  s.sumo(['add', 'rule', 'never push to main; always open a PR', '--project', 'simba']);
+  s.sumo(['add', 'fact', 'time-zone tests need SIMBA_TZ exported', '--project', 'simba']);
   return dir;
 }
 
@@ -38,7 +38,7 @@ test('a brief carries the task, what memory knows about the project, and how to 
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
   const dir = withSimba(s);
-  s.sumo(['add', 'preference', 'Never add AI attribution to commits']);
+  s.sumo(['add', 'rule', 'Never add AI attribution to commits']);
 
   const created = s.sumo(['job', 'new', '--project', 'simba', '--title', 'migrate to pnpm', '--agent', 'worker'], { input: TASK });
   assert.equal(created.code, 0, created.err);
@@ -50,8 +50,8 @@ test('a brief carries the task, what memory knows about the project, and how to 
   assert.match(brief, /^# Job j1 — migrate to pnpm/);
   assert.match(brief, /You are a worker/);
   assert.ok(brief.includes(`Work only inside: ${dir}`) || brief.includes('Work only inside: /private' + dir), brief);
-  assert.match(brief, /rule m\d+: never push to main; always open a PR/);
-  assert.match(brief, /gotcha m\d+: time-zone tests need SIMBA_TZ exported/);
+  assert.match(brief, /^rules — they hold for all work here:\n- m\d+ never push to main; always open a PR$/m);
+  assert.doesNotMatch(brief, /SIMBA_TZ/, 'a fact is looked up with the memory tool, never carried in the brief');
   assert.match(brief, /commands: test `make test`/);
   assert.match(brief, /## Goal\nMigrate the project from npm to pnpm\./);
   assert.match(brief, /close the job, or nobody knows it ended: `finish` with DONE/);
@@ -121,7 +121,7 @@ test('cold restart: the brief replays the answers and the progress notes', () =>
   assert.equal(s.sumo(['job', 'answer', '1'], { input: 'again' }).code, 1, 'nothing is waiting for an answer any more');
 });
 
-test('finishing files the traps the worker hit — as observed gotchas in that project only — and leaves a checkpoint', () => {
+test('finishing files the traps the worker hit — as observed facts in that project only — and leaves a checkpoint', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
   withSimba(s);
@@ -142,7 +142,7 @@ package-lock.json — removed
   pastCheck(s, '1');
   const done = s.sumo(['job', 'finish', '1', '--status', 'done'], { input: report });
   assert.equal(done.code, 0, done.err);
-  assert.match(done.out, /^STATUS: DONE — j1\n {2}saved m\d+ \[gotcha·proj-simba·observed\] pnpm needs `shamefully-hoist=true`/);
+  assert.match(done.out, /^STATUS: DONE — j1\n {2}saved m\d+ \[fact·proj-simba·observed\] pnpm needs `shamefully-hoist=true`/);
   assert.equal(done.out.trim().split('\n').length, 2, 'the trap memory already knew is not filed twice, and "none" is not a trap');
 
   const written = s.sql((db) => db.prepare(`SELECT written_by, scope, provenance FROM memories WHERE body LIKE 'pnpm needs%'`).get());
@@ -187,10 +187,10 @@ test('a rule stated a minute ago is filed before the brief is built, so the work
   s.routerWillSay('sonnet', 'medium');
   withSimba(s);
   s.hook('prompt', { session_id: 'now', prompt: 'in simba, never touch the vendored ios directory' });
-  s.modelWillSay([{ op: 'add', type: 'preference', scope: 'project:proj-simba', body: 'Never touch the vendored ios directory', turn: 1, quote: 'never touch the vendored ios directory' }]);
+  s.modelWillSay([{ op: 'add', kind: 'rule', scope: 'project:proj-simba', topic: 'vendored-ios', sentence: 'Never touch the vendored ios directory.', turn: 1, quote: 'never touch the vendored ios directory', keys: [] }]);
 
   s.sumo(['job', 'new', '--project', 'simba', '--title', 'tidy imports'], { input: TASK });
-  assert.match(s.sumo(['job', 'brief', '1']).out, /rule m\d+: in simba, never touch the vendored ios directory/);
+  assert.match(s.sumo(['job', 'brief', '1']).out, /^- m\d+ Never touch the vendored ios directory\.$/m);
 });
 
 test('while filing is paused a new job does not ask the model again: its brief is built from memory as it stands', () => {
@@ -483,18 +483,18 @@ test('a worker is handed the guide its title and goal ask for; told none, or a s
   assert.match(brief(make('fix the paging', ['--agent', 'worker', '--guide', 'fix'], TASK, off)), /## How this kind of work is done here/, 'off: a named guide still rides');
 });
 
-test('a trap wrapped over several lines is one memory; what stands after the traps is not one; and a trap memory holds in other words is not filed again', () => {
+test('a trap wrapped over several lines is one memory; what stands after the traps is not one; and a trap memory already holds, said the same, is not filed again', () => {
   const s = sandbox();
   s.routerWillSay('sonnet', 'medium');
   withSimba(s);
-  s.sumo(['add', 'gotcha', '`make lint` needs `PATH=$HOME/go/bin:$PATH`.', '--project', 'simba']);
+  s.sumo(['add', 'fact', '`make lint` needs `PATH=$HOME/go/bin:$PATH`.', '--project', 'simba']);
   s.sumo(['job', 'new', '--project', 'simba', '--title', 'add the column'], { input: TASK });
   const listed = `## Summary
 Added the column.
 ## Learned
 - the scan list in internal/store/paws.go is positional: a column added to the SQL
   without touching scanPawsRun misaligns every later field
-- \`golangci-lint\` is installed in \`~/go/bin\`, not on the default PATH; \`make lint\` fails unless \`export PATH=$PATH:$HOME/go/bin\`
+- \`make lint\` needs \`PATH=$HOME/go/bin:$PATH\`
 
 Model/effort: not visible to me.
 `;

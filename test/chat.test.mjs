@@ -50,7 +50,7 @@ test('a session: the memory block opens it, a project card rides in once, a gate
       const root = mkdtempSync(join(tmpdir(), 'sumo-agents-chat-'));
       writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'simba' }));
       addProject(db, root, { slug: 'simba', now: NOW });
-      add(db, { type: 'preference', body: 'Always squash before merging', now: NOW });
+      add(db, { type: 'rule', body: 'Always squash before merging', now: NOW });
 
       const printed = [];
       const activity = [];
@@ -1237,7 +1237,8 @@ test('the commands of the menu work from inside a project: the guide comes with 
       assert.equal(session.expand('/toString').error, 'no command /toString — one of: /fix /feature /review /model /memory /mcp /resume /copy /undo /diff /stop /context /scorecard /export /thinking /config /help /handoff /new /exit');
 
       await session.say('tidy my memory');
-      assert.match(seen[1].messages.at(-1).content[0].content, /^(?:tidy: )?(?:nothing to do — |read \d+ sessions)/m, 'the pass ran in this process, and tidied when asked');
+      // The tidy has work of its own now: this test's clock is months back, so its one turn is past the journal's thirty days.
+      assert.match(seen[1].messages.at(-1).content[0].content, /^(?:tidy: )?(?:nothing to do — |read \d+ sessions|went over memory)/m, 'the pass ran in this process, and tidied when asked');
     } finally {
       db.close();
     }
@@ -1515,7 +1516,7 @@ test('memory answers a question only when the model ended its turn on one: after
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();
     try {
-      add(db, { type: 'preference', body: 'Use the Atlas tracker board for every story', now: NOW });
+      add(db, { type: 'rule', body: 'Use the Atlas tracker board for every story', now: NOW });
       const seen = [];
       const answers = [reply('tool_use', [{ type: 'text', text: 'Which tracker board should I use for the story?' }, call('t1', 'bash', { command: 'true' })])];
       const send = async (params) => {

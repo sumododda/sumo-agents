@@ -35,7 +35,7 @@ test('setup can be run again without changing anything', () => {
   const binDir = join(s.root, 'bin');
   mkdirSync(binDir);
   s.sumo(['setup', '--bin-dir', binDir]);
-  s.sumo(['add', 'preference', 'be concise']);
+  s.sumo(['add', 'fact', 'be concise']);
 
   const again = s.sumo(['setup', '--bin-dir', binDir]);
   assert.equal(again.code, 0, again.err);

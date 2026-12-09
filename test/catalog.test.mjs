@@ -186,7 +186,7 @@ test('doctor says which models are on, fails when none is or when a configured o
 
 test('the passes run on the model picked, else the cheapest that is on: one switched off since is passed over, and with none on the pass fails without a call', () => {
   const s = sandbox();
-  const ops = [{ op: 'add', type: 'preference', scope: 'global', topic: 'git', body: 'Always squash merge', turn: 1, quote: 'always squash merge' }];
+  const ops = [{ op: 'add', kind: 'rule', scope: 'global', topic: 'merge-style', sentence: 'Always squash merge.', turn: 1, quote: 'always squash merge', keys: [] }];
   const keyed = { ANTHROPIC_API_KEY: 'sk-ant-test' };
   const runs = () => s.sql((db) => db.prepare('SELECT kind, model, ok, note FROM model_runs ORDER BY id').all());
 

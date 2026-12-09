@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tx } from './db.mjs';
 import { heldBy } from './lock.mjs';
 import { Refusal, UsageError, wordsHeld } from './memory.mjs';
 import { paths } from './paths.mjs';
@@ -140,9 +141,10 @@ const listOf = (version) => (version === undefined || version === null ? [] : Ar
  * `running` row covers nothing: the turn is still owed.
  *
  * With no `version` an extraction under any extractor covers, which is what the pass asks: a changed prompt, model
- * or rule must not make every conversation owed again and have them all read anew by themselves — reading again under
- * the current extractor is `sumo memory rebuild`, which shows its difference first. `version`, one or several,
- * counts only those extractors' rows. `includeOpen` is for a pass the user asked for by hand, which waits for nothing.
+ * or rule must not make every conversation owed again and have them all read anew by themselves. `version`, one or
+ * several, counts only those extractors' rows. `includeOpen` is for a pass the user asked for by hand, which waits
+ * for nothing. Only sumo's own chat is read: what Claude Code's hooks wrote before they were removed stays in the
+ * journal until it is pruned, and is nobody's to file now.
  */
 export function sessionsAwaitingExtraction(db, { version, now, limit = 5, includeOpen = false }) {
   const versions = listOf(version);
@@ -150,7 +152,7 @@ export function sessionsAwaitingExtraction(db, { version, now, limit = 5, includ
   return db
     .prepare(
       `SELECT s.* FROM sessions s
-       WHERE (? = 1 OR s.ended_at IS NOT NULL
+       WHERE s.harness = 'sumo' AND (? = 1 OR s.ended_at IS NOT NULL
               OR MAX(COALESCE(s.last_turn_at, s.started_at), COALESCE((SELECT MAX(r.ts) FROM replies r WHERE r.session_id = s.id), '')) < ?)
          AND EXISTS (SELECT 1 FROM user_turns t WHERE t.session_id = s.id AND NOT ${COVERED(versions)})
        ORDER BY s.started_at, s.id LIMIT ?`,
@@ -239,6 +241,31 @@ export function currentProject(db, sessionId) {
 export function addCheckpoint(db, { sessionId = null, project, done, next = null, now }) {
   db.prepare('INSERT INTO checkpoints (session_id, project, done, next_step, ts) VALUES (?, ?, ?, ?, ?)').run(sessionId, project, done, next, now);
   db.prepare('UPDATE projects SET last_touched_at = ? WHERE slug = ?').run(now, project);
+}
+
+/** How long the journal keeps what was said. A memory carries its quote, so it does not need its turn. */
+export const JOURNAL_DAYS = 30;
+
+/**
+ * Turns and replies older than JOURNAL_DAYS, taken out of the journal — or, with `dry`, only counted: `{ turns,
+ * replies, unread, before }`. `unread` are the turns among them that sumo's chat heard and no pass ever read: they go
+ * like the rest, and whoever prunes says how many. `before` is the time nothing older than is kept.
+ */
+export function pruneJournal(db, { now = new Date().toISOString(), dry = false } = {}) {
+  const before = new Date(Date.parse(now) - JOURNAL_DAYS * 86_400_000).toISOString();
+  const count = (sql) => db.prepare(sql).get(before).n;
+  const found = {
+    turns: count('SELECT COUNT(*) AS n FROM user_turns WHERE ts < ?'),
+    replies: count('SELECT COUNT(*) AS n FROM replies WHERE ts < ?'),
+    unread: count(`SELECT COUNT(*) AS n FROM user_turns t JOIN sessions s ON s.id = t.session_id AND s.harness = 'sumo' WHERE t.ts < ? AND NOT ${COVERED([])}`),
+    before,
+  };
+  if (dry || found.turns + found.replies === 0) return found;
+  tx(db, () => {
+    db.prepare('DELETE FROM user_turns WHERE ts < ?').run(before);
+    db.prepare('DELETE FROM replies WHERE ts < ?').run(before);
+  });
+  return found;
 }
 
 /** The two halves of the journal, and the letter each one's ids are typed with: `t481` is a turn, `r3` a reply. */

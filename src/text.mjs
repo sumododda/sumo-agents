@@ -108,218 +108,21 @@ export function overlap(a, b) {
 }
 
 /**
- * Share of `text`'s own stems also found in `source`: 0..1. Not `overlap`, which takes the smaller text's share: a
- * long sentence is not about a three-word one because those three words are in it.
- */
-export function coverage(text, source) {
-  const its = new Set(words(text).map(stem));
-  const theirs = new Set(words(source).map(stem));
-  if (its.size === 0) return 0;
-  let shared = 0;
-  for (const s of its) if (theirs.has(s)) shared++;
-  return shared / its.size;
-}
-
-/** How much of what a memory says must be in the user's own words for it to be theirs. */
-const SAID_SHARE = 0.8;
-/**
- * The words that turn a rule round: "never" is not "always", "don't" is not "do". Only a negation counts: an "always"
- * a model adds to what was said changes how firmly, never which way.
- */
-const NEGATION = /\b(?:never|not|no|none|avoid|without|cannot|dont|doesnt|didnt|wont|cant|isnt|arent|shouldnt|mustnt)\b|\b\w+n['’]t\b/i;
-/** A trailing "…, not B" or "…, never B", B a word or three: the alternative a statement is chosen over. */
-const ALTERNATIVE = /[,;]\s*(?:but\s+)?(?:not|never)\s+([\w.@/+-]+(?:\s+[\w.@/+-]+){0,2})\s*\.?\s*$/i;
-/** Whether a text sets `alt` aside itself: moved "from" it, chose "instead of", "rather than" or "over" it, or said "not" it. */
-const setsAside = (text, alt) => {
-  const said = alt.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`);
-  return new RegExp(`\\b(?:from|instead of|rather than|over|not|never|no)\\s+(?:the\\s+)?${said}\\b`, 'i').test(text);
-};
-/** The text without its trailing alternative, when the other text sets that alternative aside too. */
-const withoutAlternative = (text, other) => {
-  const m = ALTERNATIVE.exec(text);
-  return m && setsAside(other, m[1].replace(/\.+$/, '')) ? text.slice(0, m.index) : text;
-};
-/** "on" or "off" as a switch's state — turned on, kept off, "is off" ending its clause — never the "on" of "on fridays". */
-const switched = (state) =>
-  new RegExp(`\\b(?:turn(?:ed|s|ing)?|switch(?:ed|es|ing)?)\\s+(?:[\\w-]+\\s+){0,3}?${state}\\b|\\b(?:is|are|be|stays?|left|leave|keeps?|kept)\\s+(?:[\\w-]+\\s+){0,3}?${state}\\b(?=\\s+(?:in|by|for|at|when|while|during|everywhere)\\b|\\s*[,.;!?]|\\s*$)`, 'i');
-/**
- * Words that turn a rule round with no negation between them: "disabled" filed from "enabled" is as much the opposite
- * as "never" from "always" (an independent review, Nov 18 2026, filed each of these from the user's own quote).
- */
-const OPPOSITES = [
-  [/\benabl(?:e|es|ed|ing)\b/i, /\bdisabl(?:e|es|ed|ing)\b/i],
-  [/\b(?:allow(?:s|ed|ing)?|permit(?:s|ted|ting)?)\b/i, /\b(?:forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|disallow(?:s|ed|ing)?|block(?:s|ed|ing)?)\b/i],
-  [/\bbefore\b/i, /\bafter\b/i],
-  [/\badd(?:s|ed|ing)?\b/i, /\bremov(?:e|es|ed|ing)\b/i],
-  [switched('on'), switched('off')],
-  [/\b(?:stop(?:s|ped|ping)?|quit(?:s|ting)?)\b/i, /\b(?:keep(?:s|ing)?|kept|continu(?:e|es|ed|ing)|start(?:s|ed|ing)?)\b/i],
-  [/\bskip(?:s|ped|ping)?\b/i, /\b(?:run(?:s|ning)?|ran)\b/i],
-  [/\baccept(?:s|ed|ing)?\b/i, /\breject(?:s|ed|ing)?\b/i],
-  [/\binclud(?:e|es|ed|ing)\b/i, /\bexclud(?:e|es|ed|ing)\b/i],
-];
-/** Whether one text holds one side of a pair and the other text only the other side: both sides in one text is no turn. */
-const opposite = (a, b) =>
-  OPPOSITES.some(([one, other]) => {
-    const [a1, a2, b1, b2] = [one.test(a), other.test(a), one.test(b), other.test(b)];
-    return (a1 && !a2 && b2 && !b1) || (a2 && !a1 && b1 && !b2);
-  });
-
-/** A text's words with what a name or a version is written with kept in them: `3.12`, `feature/login`, `node-22`. */
-const named = (text) => (text.toLowerCase().match(/[\p{L}\p{N}_][\p{L}\p{N}_./+-]*/gu) ?? []).map((w) => w.replace(/[./+-]+$/, ''));
-const DETERMINERS = new Set(['the', 'a', 'an', 'our', 'my', 'your', 'their']);
-/**
- * The values a text names where one can be told from prose: the word before "branch", a word with a digit (with the
- * word before it — "node 22"), and what is used ("uses pnpm"). Narrow on purpose: a synonym elsewhere is a paraphrase.
- */
-function valuesNamed(text) {
-  const all = named(text);
-  const out = { branch: [], version: [], tool: [] };
-  all.forEach((w, i) => {
-    if (w === 'branch' && i > 0 && !STOPWORDS.has(all[i - 1])) out.branch.push({ value: all[i - 1], after: '' });
-    if (/\d/.test(w) && i > 0) out.version.push({ value: w, after: stem(all[i - 1]) });
-    if (/^us(?:e|es|ed|ing)$/.test(w)) {
-      let next = i + 1;
-      while (DETERMINERS.has(all[next])) next++;
-      if (all[next] && !STOPWORDS.has(all[next])) out.tool.push({ value: all[next], after: '' });
-    }
-  });
-  return { all: new Set(all.map(stem)), ...out };
-}
-/**
- * Whether `a` names a branch, a version or a tool that `b` nowhere holds, where `b` names another: "the release
- * branch" from "the main branch", "node 20" from "node 22", "uses npm" from "uses pnpm". A value `b` holds anywhere is
- * the user's own — "uses bun" from "we moved from pnpm to bun".
- */
-function namesAnother(a, b) {
-  const [its, theirs] = [valuesNamed(a), valuesNamed(b)];
-  return ['branch', 'version', 'tool'].some((kind) => its[kind].some((v) => !theirs.all.has(stem(v.value)) && theirs[kind].some((t) => t.after === v.after)));
-}
-
-/**
- * A text as the parts a negation is weighed in: `{ text, negated }` each. A "but", a semicolon, a dash or a sentence's
- * end starts afresh; a comma does not — "never, under any circumstances, push to main" negates the push — so between
- * those a part is negated when it or one before it holds a negation, never for one that comes after it.
- */
-function clausesOf(text) {
-  const out = [];
-  for (const span of text.split(/\bbut\b|;|[.!?](?:\s+|$)|\s[—–-]\s/i)) {
-    let negated = false;
-    for (const part of span.split(',')) {
-      if (!part.trim()) continue;
-      negated ||= NEGATION.test(part);
-      out.push({ text: part, stems: new Set(words(part).map(stem)), negated });
-    }
-  }
-  return out;
-}
-/**
- * Whether `a` negates what `b` negates and nothing else: each part of `a` is held against the part of `b` that shares
- * the most words with it — on a tie the negated one — and the two must agree. A negation in a part of `b` that `a`
- * says nothing of is not about `a`: "I don't care about formatting, but always run the linter" does not say "never
- * run the linter". A negated part of `a` that `b` says nothing of is `a`'s own, and no agreement.
- */
-function sameNegation(a, b) {
-  const theirs = clausesOf(b);
-  return clausesOf(a).every((mine) => {
-    let best = null;
-    for (const other of theirs) {
-      const shared = [...mine.stems].filter((s) => other.stems.has(s)).length;
-      if (shared === 0) continue;
-      const score = shared * 2 + (other.text.trim().toLowerCase() === mine.text.trim().toLowerCase() ? 1 : 0);
-      if (!best || score > best.score || (score === best.score && other.negated && !best.other.negated)) best = { other, score };
-    }
-    return best ? best.other.negated === mine.negated : !mine.negated;
-  });
-}
-
-/**
- * Whether two texts say a thing the same way round: both negate it, or neither does. "slate uses bun, not pnpm" from "we
- * moved from pnpm to bun" is not a turn — the "not" sets aside what they moved from; "never force-push" is, from "force-push
- * freely", which set nothing aside. Nor is it the same way round when one says the opposite in a word (`OPPOSITES`) or
- * names another value (`namesAnother`). `aside` is the whole of what was said, when `b` is only part of it: where
- * `a`'s alternative and the values it names are looked for.
- */
-export const sameWayRound = (a, b, aside = b) => {
-  const [said, typed] = [withoutAlternative(a, aside), withoutAlternative(b, a)];
-  return sameNegation(said, typed) && !opposite(said, typed) && !namesAnother(a, aside);
-};
-
-/** Words whoever writes a memory down adds to the user's own: none stands where a word of theirs stood. */
-const ADDED = new Set(['user', 'prefer', 'want', 'should', 'must', 'alway']);
-/**
- * A word without what tense and number put on it: "stopped" and "stopping" are "stopp", "branches" is "branch",
- * "replies" is "reply", "uses" and "using" are "us". A word with a digit in it is a value, and stays as written.
- */
-function rootOf(word) {
-  if (/\d/.test(word)) return word;
-  let out = word;
-  if (out.length > 4 && out.endsWith('ies')) out = `${out.slice(0, -3)}y`;
-  else if (out.length >= 5 && out.endsWith('ing')) out = out.slice(0, -3);
-  else if ((out.length >= 5 || out === 'used') && out.endsWith('ed')) out = out.slice(0, -2);
-  else if (/(?:ss|x|z|ch|sh)es$/.test(out)) out = out.slice(0, -2);
-  else if (out.length >= 3 && out.endsWith('s') && !out.endsWith('ss')) out = out.slice(0, -1);
-  return out.length >= 3 && out.endsWith('e') ? out.slice(0, -1) : out;
-}
-/**
- * Two forms of one word: the same root, or one the other with its last letter doubled ("stop" and "stopp", "commit"
- * and "committ"). Never two words that only start alike: counted by shared letters, "may" was "main" and "ten" was
- * "two", and a memory naming another branch or another hour was the user's own.
- */
-const sameRoot = (a, b) => {
-  const [x, y] = [rootOf(a), rootOf(b)].sort((p, q) => p.length - q.length);
-  return x === y || (!/\d/.test(x + y) && x.length >= 3 && y === `${x}${x.at(-1)}`);
-};
-/**
- * Whether a word of `memory` that `typed` lacks stands where `typed` has another: between the same two words, before
- * the same first one, or after the same last. Four words of five the same is coverage enough, and the fifth is the
- * rule: "skip the linter before commits" from "run the linter before commits".
- */
-function putInPlace(memory, typed) {
-  const [mine, theirs] = [words(memory).map(stem), words(typed).map(stem)];
-  const [has, had] = [new Set(mine), new Set(theirs)];
-  const other = (w) => w !== undefined && !has.has(w) && !sameRoot(w, mine.find((m) => !had.has(m) && sameRoot(m, w)) ?? '\0\0\0\0');
-  return mine.some((w, i) => {
-    if (had.has(w) || ADDED.has(w) || theirs.some((t) => sameRoot(t, w))) return false;
-    const [prev, next] = [mine[i - 1], mine[i + 1]];
-    return theirs.some((t, j) => {
-      if (prev !== undefined && next !== undefined) return t === prev && theirs[j + 2] === next && other(theirs[j + 1]);
-      if (next !== undefined) return t === next && j > 0 && other(theirs[j - 1]) && !ADDED.has(theirs[j - 1]);
-      return prev !== undefined && t === prev && other(theirs[j + 1]);
-    });
-  });
-}
-
-/**
- * Whether two statements say nearly the same thing: nearly all of `a`'s words are in `b`, the same way round, none
- * put where another stood. For telling one memory from another — what the user let go, what a replay filed — never
- * for whether the user said a thing: that is `saysAs`, which wants one sentence of theirs to say it.
- */
-export function saysNearly(a, b, share = SAID_SHARE) {
-  const theirs = new Set(words(b).map(stem));
-  const its = [...new Set(words(a).map(stem))];
-  if (its.length === 0) return false;
-  const covered = its.filter((w) => theirs.has(w)).length / its.length;
-  return covered >= share && sameWayRound(a, b) && !putInPlace(a, b);
-}
-
-/**
  * Where a line ends, in every way a text can end one: \r\n, \r, \n, the vertical tab and form feed, NEL (U+0085) and
  * Unicode's own line and paragraph separators — and those as the journal writes a control character it keeps
  * (`⟨U+000B⟩`). A turn with any of them has more than one line.
  */
 export const LINE_ENDS = /\r\n|[\r\n\u000b\u000c\u0085\u2028\u2029]|⟨U\+(?:000B|000C|000D|0085|2028|2029)⟩/;
 
-/** What stands for a line break in a memory's one line: a paragraph of several lines is kept as it was typed, on one. */
-export const LINE_BREAK = ' / ';
 /** A turn of this many lines or more holds something pasted: only its first and last line are taken as the user's own. */
 export const PASTED_LINES = 3;
-/** Runs of space made one, and nothing else: how the user's words are stored. */
+/** Runs of space made one, and nothing else. */
 export const spaced = (text) => text.replace(/\s+/g, ' ').trim();
 
 /**
  * A turn as its paragraphs — the blocks between blank lines, the whole turn when it has none — each with its lines
- * (their spaces made one, and where each starts in the turn), whether it holds something pasted (a fenced code
- * block, a line quoted with `>`), and its `body`: the paragraph whole, as typed, its line breaks written " / ".
+ * (their spaces made one, and where each starts in the turn) and whether it holds something pasted (a fenced code
+ * block, a line quoted with `>`).
  */
 export function paragraphsOf(text) {
   const paragraphs = [];
@@ -341,7 +144,6 @@ export function paragraphsOf(text) {
     if (fence) fenced = !fenced;
     if (raw.trim()) current.lines.push({ start, text: spaced(raw) });
   }
-  for (const p of paragraphs) p.body = p.lines.map((l) => l.text).join(LINE_BREAK);
   return paragraphs;
 }
 
@@ -420,12 +222,6 @@ export function saysAs(memory, message) {
   const saved = asTyped(mine);
   const ofThem = /^the user (prefer|want|like|hate|need)s (.+)$/s.exec(saved);
   return [saved, saved.replace(/^user: ?/, ''), ...(ofThem ? [`i ${ofThem[1]} ${ofThem[2]}`] : [])].some((x) => x && bare.includes(x));
-}
-
-/** How many distinct stems two texts have in common. */
-export function sharedStems(a, b) {
-  const sb = new Set(words(b).map(stem));
-  return [...new Set(words(a).map(stem))].filter((s) => sb.has(s)).length;
 }
 
 /**

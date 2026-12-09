@@ -48,7 +48,11 @@ function snapshot(db) {
     machine: getMeta(db, 'machine'),
     sections: SECTIONS,
     projects: db.prepare('SELECT slug, name, path FROM projects ORDER BY slug').all(),
-    memories: db.prepare(`SELECT * FROM memories WHERE state IN ('active', 'unconfirmed') ORDER BY id`).all(),
+    // One that waits to take another's place is shown with it: a yes on the page is a yes to both.
+    memories: db.prepare(`SELECT * FROM memories WHERE state IN ('active', 'unconfirmed') ORDER BY id`).all().map((m) => {
+      const old = m.state === 'unconfirmed' ? memory.waitsToReplace(db, m.id) : null;
+      return old ? { ...m, replaces: { id: old.id, body: old.body } } : m;
+    }),
   };
 }
 

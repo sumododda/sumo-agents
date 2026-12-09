@@ -75,7 +75,7 @@ test('nothing raises the router\'s answer: no reviewer floor, no security floor'
 
 test('a project rule no longer decides — the router does', async () => {
   await withRouter({ model: 'sonnet', effort: 'medium', reason: 'routine' }, async (db, project) => {
-    memory.add(db, { type: 'decision', project: project.slug, body: 'worker model opus effort xhigh' });
+    memory.add(db, { type: 'rule', project: project.slug, body: 'worker model opus effort xhigh' });
     const route = await chooseRoute(db, { agent: 'worker', project, title: 'x', task: 'y' });
     assert.deepEqual(route, { model: 'sonnet', effort: 'medium', reason: 'router: routine; no scorecard: by the rule', risky: false });
   });

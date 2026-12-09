@@ -35,7 +35,17 @@ test('a question memory has nothing close to goes straight to the user', () => {
   // One shared word ("board") is an accident, exactly as it is for a workflow's gate.
   assert.equal(stop(s, ASKED).out, '');
   assert.equal(s.sql((db) => db.prepare('SELECT hits FROM memories WHERE id = 1').get().hits), 0, 'a memory that was not shown was not used');
-  assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM search_misses').get().n), 0, "the question is the assistant's words, and nothing of them is kept");
+});
+
+test('what is looked up before a question is a fact: a rule is in the block already, and one put away is not in force', () => {
+  const s = sandbox();
+  s.sumo(['add', 'rule', 'Always file tickets on the tracker board Atlas']);
+  s.sumo(['add', 'fact', 'The old tracker board for tickets was called Hermes']);
+  s.sql((db) => db.prepare(`UPDATE memories SET state = 'archived' WHERE id = 2`).run());
+  say(s, 'list my open tickets');
+  assert.equal(stop(s, ASKED).out, '', 'neither holds the question back');
+  assert.equal(s.sql((db) => db.prepare('SELECT SUM(hits) AS n FROM memories').get().n), 0);
+  assert.equal(s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = 2').get().state), 'archived', 'a search nobody asked for brings nothing back');
 });
 
 test('a memory handed over counts as used once, not each time the same question comes round', () => {
