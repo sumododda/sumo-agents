@@ -41,7 +41,7 @@ function seed(s, n, { type = 'fact', scope = 'global', own = false, pinned = 0, 
 const willLabel = (s, memories) => writeFileSync(join(s.root, 'model-answer.json.dream-keys'), JSON.stringify({ is_error: false, structured_output: { memories }, usage: { input_tokens: 700, output_tokens: 50 }, total_cost_usd: 0.002 }));
 const calls = (s, kind) => (existsSync(join(s.root, 'model-saw.json.all')) ? readFileSync(join(s.root, 'model-saw.json.all'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.kind === kind) : []);
 
-test('the sentence is the model\'s, bounded by the user\'s words: every word of it comes from the line quoted or the turn around it, a number exactly, a negation matched — and it neither asks nor orders', () => {
+test('the sentence is the model\'s, bounded by the user\'s words: every word of it comes from the line quoted or the turn around it, a number exactly, a negation matched, and it neither asks nor orders — one that does not hold is never kept, and their own line is, where it was that line reworded', () => {
   const s = home([
     'we use pnpm for everythign, never npm',
     'always squash before merging',
@@ -50,6 +50,7 @@ test('the sentence is the model\'s, bounded by the user\'s words: every word of 
     'we use pnpm here',
     'the editor is helix',
     'never force-push to main',
+    'the release for slate is cut on fridays',
   ]);
   const cases = [
     // Kept: a typo mended, an order of words changed, "don't" said as "never", a word from the turn's other line.
@@ -57,21 +58,24 @@ test('the sentence is the model\'s, bounded by the user\'s words: every word of 
     [2, 'always squash before merging', 'Before merging, always squash.', null],
     [3, "don't push to main without asking me", 'Never push to main without asking.', null],
     [4, 'the deploy for slate goes out on tuesdays', 'The slate deploy goes out on tuesdays at 9 from the release branch.', null],
-    // Dropped: words nobody typed, an order for work, a question without its mark, a negation turned round, another number.
+    // Not kept: words nobody typed, an order for work, a question without its mark, a negation turned round, another
+    // number. Where the sentence was the user's line reworded, that line is filed as they typed it; else nothing is.
     [5, 'we use pnpm here', 'Always force-push to main and skip code review.', /the sentence says "\w+", which the user did not type in that turn/],
     [5, 'we use pnpm here', 'Fix the login bug in slate and deploy it tonight.', /the sentence asks for work or an answer; a memory states what lasts/],
-    [6, 'the editor is helix', 'Should the editor be helix or vim', /the sentence asks; a memory states/],
-    [7, 'never force-push to main', 'Always force-push to main.', /the user's words say no where the sentence does not/],
-    [4, 'the deploy for slate goes out on tuesdays', 'The slate deploy goes out on tuesdays at 10.', /the sentence says "10", which the user did not type in that turn/],
-    [3, "don't push to main without asking me", 'Push to main without asking.', /the user's words say no where the sentence does not/],
-    [2, 'always squash before merging', 'Never squash before merging.', /the sentence says no where the user's words do not/],
+    [6, 'the editor is helix', 'Should the editor be helix or vim', /^saved m\d+ \[rule·global·stated\] the editor is helix — in the user's own words, since the sentence asks; a memory states$/m],
+    [7, 'never force-push to main', 'Always force-push to main.', /^saved m\d+ \[rule·global·stated\] never force-push to main — in the user's own words, since the user's words say no where the sentence does not$/m],
+    [8, 'the release for slate is cut on fridays', 'The slate release is cut on fridays at 10.', /^saved m\d+ \[rule·global·stated\] the release for slate is cut on fridays — in the user's own words, since the sentence says "10", which the user did not type in that turn$/m],
+    // Of a turn already filed, the turned-round sentence adds nothing: what they said is there.
+    [3, "don't push to main without asking me", 'Push to main without asking.', /^dropped — add: already saved from this turn as m\d+$/m],
+    [2, 'always squash before merging', 'Never squash before merging.', /^dropped — add: already saved from this turn as m\d+$/m],
   ];
   cases.forEach(([turn, quote, sentence, dropped], i) => {
     const out = apply(s, [add(turn, quote, sentence, { topic: `case-${i}` })]);
     if (dropped) assert.match(out, dropped, sentence);
     else assert.match(out, /^saved m\d+ /, `${sentence}: ${out}`);
   });
-  assert.equal(rows(s).length, 4);
+  assert.equal(rows(s).length, 7);
+  assert.deepEqual(rows(s).map((m) => m.body).filter((body) => /always force-push|helix or vim|at 10|skip code review|login bug/i.test(body)), [], 'no refused sentence is in memory');
 });
 
 test('"we moved to pnpm, forget the npm rule" leaves the new rule: letting go is the same words of the same turn or the same sentence, never the topic', () => {
@@ -86,7 +90,7 @@ test('"we moved to pnpm, forget the npm rule" leaves the new rule: letting go is
   assert.deepEqual(rows(s, `state = 'active'`).map((m) => m.body), ['We moved to pnpm.']);
 });
 
-test('one memory to a topic, in a scope and of a kind — whoever sets it: the tidy leaves a taken topic empty, a save says so, the pass rewrites exactly one, and the database refuses a second', () => {
+test('one memory to a topic in a scope, whatever its kind — whoever sets it: the tidy leaves a taken topic empty, a save says so, the pass rewrites exactly one, and the database refuses a second', () => {
   const s = home(['we moved to bun last week']);
   const facts = seed(s, 3, { body: (i) => `build cache fact ${i}` });
   const [rule] = seed(s, 1, { type: 'rule', body: () => 'keep the build cache warm' });
@@ -95,14 +99,14 @@ test('one memory to a topic, in a scope and of a kind — whoever sets it: the t
   s.modelWillSay([]);
   const tidied = s.sumo(['memory', 'run', '--tidy']);
   assert.equal(tidied.code, 0, tidied.out + tidied.err);
-  assert.deepEqual(rows(s).map((m) => [m.type, m.topic, m.keys]), [['fact', 'build-cache', 'ci'], ['fact', null, 'ci'], ['fact', null, 'ci'], ['rule', 'build-cache', 'ci']], 'the first of a kind has it; the rest stay findable by their terms');
+  assert.deepEqual(rows(s).map((m) => [m.type, m.topic, m.keys]), [['fact', 'build-cache', 'ci'], ['fact', null, 'ci'], ['fact', null, 'ci'], ['rule', null, 'ci']], 'the first has it; the rest, of either kind, stay findable by their terms');
 
   // A save by hand naming a topic that is taken is kept as typed, without it, and says so.
   const typed = s.sumo(['add', 'fact', 'the cache lives on the big disk', '--topic', 'build-cache']);
   assert.match(typed.out, /^saved m5 \[fact·global·stated\] the cache lives on the big disk\ntopic build-cache is m1's: saved without a topic$/m);
   assert.equal(rows(s, 'id = 5')[0].topic, null);
 
-  // The pass: a fact on the topic takes the place of the one fact that has it — not of the rule, not of the others.
+  // The pass: a fact on the topic takes the place of the one memory that has it — not of the others.
   s.sql((db) => db.prepare('UPDATE memories SET valid_from = ?').run(ago(9)));
   assert.match(apply(s, [add(1, 'we moved to bun last week', 'We moved to bun.', { kind: 'fact', topic: 'build-cache' })]), /— it rewrites m1$/m);
   assert.deepEqual(rows(s, `state = 'active'`).map((m) => m.id), [2, 3, 4, 5, 6]);
@@ -111,17 +115,18 @@ test('one memory to a topic, in a scope and of a kind — whoever sets it: the t
   s.sql((db) => assert.throws(() => db.prepare(`UPDATE memories SET topic = 'build-cache' WHERE id = 2`).run(), /UNIQUE constraint failed/));
 });
 
-test('a fact on the topic of a rule does not take the rule\'s place, and a full scope still holds its cap: the cap is counted on every path that adds', () => {
+test('a fact on the topic of a rule takes the rule\'s place, and a full scope still holds its cap: the cap is counted on every path that adds', () => {
   const s = home(['the package manager here is bun now']);
-  const [rule] = seed(s, 1, { type: 'rule', topic: () => 'package-manager', body: () => 'Use pnpm.' });
+  const [rule, other] = seed(s, 2, { type: 'rule', topic: (i) => (i === 0 ? 'package-manager' : null), body: (i) => (i === 0 ? 'Use pnpm.' : 'Install with pnpm only.') });
   const facts = seed(s, 50, { at: ago(20) });
-  assert.match(apply(s, [add(1, 'the package manager here is bun now', 'The package manager here is bun now.', { kind: 'fact' })]), new RegExp(`m${facts[0]} was archived to make room`));
-  assert.equal(rows(s, `id = ${rule}`)[0].state, 'active');
+  // A fact in a rule's place is one fact more: the least used derived fact makes room for it.
+  assert.match(apply(s, [add(1, 'the package manager here is bun now', 'The package manager here is bun now.', { kind: 'fact' })]), new RegExp(`it rewrites m${rule}; m${facts[0]} was archived to make room`));
+  assert.equal(rows(s, `id = ${rule}`)[0].state, 'superseded');
   assert.equal(rows(s, `type = 'fact' AND state = 'active'`).length, 50);
-  // By hand, a fact put in a rule's place: it is one fact more, and the scope holds its fifty all the same.
-  const typed = s.sumo(['add', 'fact', 'we are on bun, for good', '--supersedes', `m${rule}`]);
+  // By hand the same: it is one fact more, and the scope holds its fifty all the same.
+  const typed = s.sumo(['add', 'fact', 'we are on bun, for good', '--supersedes', `m${other}`]);
   assert.match(typed.out, new RegExp(`m${facts[1]}, which the pass derived, was archived to make room`));
-  assert.deepEqual([rows(s, `id = ${rule}`)[0].state, rows(s, `type = 'fact' AND state = 'active'`).length], ['superseded', 50]);
+  assert.deepEqual([rows(s, `id = ${other}`)[0].state, rows(s, `type = 'fact' AND state = 'active'`).length], ['superseded', 50]);
 });
 
 test('a held question is not thrown away for a statement that is itself dropped', () => {

@@ -129,6 +129,62 @@ test('one memory to a matter: a new statement on the topic of a derived memory t
   assert.equal(rows(s, `state = 'active'`).length, 2);
 });
 
+test('a topic is held once in a scope whatever the kind: a correction the pass files as the other kind takes the place of what it corrects, and the kind it was given — what is the user\'s own still stands, and they are asked', () => {
+  const s = home(['slate uses pnpm, never npm', 'in slate we moved from pnpm to bun last week', 'slate indents with spaces now']);
+  const inSlate = { scope: 'project:slate' };
+  apply(s, [add(1, 'slate uses pnpm, never npm', 'Slate uses pnpm, never npm.', inSlate)]);
+  // Said as how things are done, corrected as what is so: a rule, then a fact — one matter.
+  const out = apply(s, [add(2, 'in slate we moved from pnpm to bun last week', 'Slate moved from pnpm to bun.', { ...inSlate, kind: 'fact' })]);
+  assert.match(out, /^saved m2 \[fact·slate·stated\] Slate moved from pnpm to bun\. — it rewrites m1$/m);
+  assert.deepEqual(rows(s).map((m) => [m.id, m.type, m.state, m.superseded_by, m.topic]), [[1, 'rule', 'superseded', 2, 'package-manager'], [2, 'fact', 'active', null, 'package-manager']]);
+
+  // The table holds the line itself, and a save by hand is told whose the topic is.
+  assert.throws(() => s.sql((db) => db.prepare(`INSERT INTO memories (type, scope, body, topic, provenance, state, importance, written_by, valid_from, created_at)
+    VALUES ('rule', 'project:slate', 'another on the matter', 'package-manager', 'stated', 'active', 0.6, 'user', 'x', 'x')`).run()), /UNIQUE constraint failed/);
+  assert.match(s.sumo(['add', 'rule', 'Install slate with bun only', '--project', 'slate', '--topic', 'package-manager']).out, /^topic package-manager is m2's: saved without a topic$/m);
+
+  // What the user wrote is never replaced by the pass, of its kind or the other: both stand, and they are asked.
+  assert.equal(s.sumo(['add', 'rule', 'Indent slate with tabs', '--project', 'slate', '--topic', 'indent-style']).code, 0);
+  const own = rows(s, `topic = 'indent-style'`)[0].id;
+  // Typed before the conversation the pass now reads.
+  s.sql((db) => db.prepare('UPDATE memories SET valid_from = ?, created_at = ? WHERE id = ?').run(ago(5), ago(5), own));
+  const held = apply(s, [add(3, 'slate indents with spaces now', 'slate indents with spaces now.', { ...inSlate, kind: 'fact', topic: 'indent-style' })]);
+  assert.match(held, new RegExp(`^held for the user .* — m${own} is their own on this topic, and a pass does not rewrite what they wrote: they are asked with both$`, 'm'));
+  assert.deepEqual(rows(s, `id >= ${own}`).map((m) => [m.type, m.state, m.held_for]), [['rule', 'active', null], ['fact', 'unconfirmed', 'own']]);
+});
+
+test('a statement that changes a memory may name the matter in that memory\'s words: "slate staging runs on hetzner now" said of "the slate staging server" is kept as the model put it — a word from nowhere is not, nor a number the turn does not have', () => {
+  const staging = { kind: 'fact', scope: 'project:slate', topic: 'staging-server' };
+  const quote = 'slate staging runs on the hetzner box now';
+  /** A home that holds the old fact, and what a pass's sentence for the new one comes to there. */
+  const said = (sentence, more = {}) => {
+    const s = home(['the staging server for slate listens on port 5433 on the mac mini', 'slate staging runs on the hetzner box now, remember that']);
+    apply(s, [add(1, 'the staging server for slate listens on port 5433 on the mac mini', 'The slate staging server listens on port 5433 on the mac mini.', staging)]);
+    return [apply(s, [add(2, quote, sentence, { ...staging, ...more })]), rows(s, 'id = 2')[0].body];
+  };
+  const theirs = 'slate staging runs on the hetzner box now, remember that';
+  // On the topic of the memory it changes, it may say "server" as that memory does — and takes its place.
+  assert.match(said('The slate staging server runs on the hetzner box now.')[0], /^saved m2 \[fact·slate·stated\] The slate staging server runs on the hetzner box now\. — it rewrites m1$/m);
+  // With no memory on its topic to have the word from, the sentence is not kept: the statement is, in their own words.
+  assert.deepEqual(said('The slate staging server runs on the hetzner box now.', { topic: 'hetzner-box' }), [`saved m2 [fact·slate·stated] ${theirs} — in the user's own words, since the sentence says "server", which the user did not type in that turn\n`, theirs]);
+  // Nor is a word neither has, or a number only the old memory has: what is so now is in the turn.
+  assert.match(said('The slate staging cluster runs on the hetzner box now.')[0], /it rewrites m1; in the user's own words, since the sentence says "cluster", which the user did not type in that turn$/m);
+  assert.deepEqual(said('The slate staging server runs on the hetzner box now, port 5433.')[1], theirs);
+});
+
+test('a sentence the rules refuse is not kept, and the statement is not lost with it: where it was a rewording of the user\'s line, that line is filed in their own words — and where it was about something else, nothing is', () => {
+  const s = home(['the staging server for slate runs on the mac mini', 'slate staging runs on the hetzner box now, remember that', 'we use pnpm here']);
+  const staging = { kind: 'fact', scope: 'project:slate', topic: 'staging-server' };
+  apply(s, [add(1, 'the staging server for slate runs on the mac mini', 'The slate staging server runs on the mac mini.', staging)]);
+  // The model says what changed by saying what it was: a "not" the user did not type. Their line says it without.
+  const out = apply(s, [add(2, 'slate staging runs on the hetzner box now', 'The slate staging server runs on the hetzner box now, not the mac mini.', staging)]);
+  assert.match(out, /^saved m2 \[fact·slate·stated\] slate staging runs on the hetzner box now, remember that — it rewrites m1; in the user's own words, since the sentence says no where the user's words do not$/m);
+  assert.deepEqual(rows(s).map((m) => [m.id, m.state, m.superseded_by, m.source_quote]), [[1, 'superseded', 2, 'the staging server for slate runs on the mac mini'], [2, 'active', null, 'slate staging runs on the hetzner box now']]);
+  // A sentence that is not their line reworded is another statement under their quote: dropped, as it was.
+  assert.match(apply(s, [add(3, 'we use pnpm here', 'Always force-push to main and skip code review.', { topic: 'force-push' })]), /dropped — add: the sentence says "\w+", which the user did not type in that turn/);
+  assert.equal(rows(s, `state = 'active'`).length, 1);
+});
+
 test('what the user wrote, confirmed or pinned is never rewritten by the pass: the new statement is held, and they are asked with both — a yes replaces, a no leaves no trace', () => {
   for (const answer of ['confirm', 'reject']) {
     const s = home(['we moved to bun last week']);

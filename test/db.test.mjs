@@ -463,7 +463,7 @@ test('a new database is made at the current schema, with nothing for migration 1
   await withHome(freshHome(), {}, async () => {
     const db = openDb();
     try {
-      assert.equal(schemaVersion(db), 20);
+      assert.equal(schemaVersion(db), 21);
       assert.deepEqual(['memories', 'memory_events', 'extractions'].map((table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n), [0, 0, 0]);
     } finally {
       db.close();

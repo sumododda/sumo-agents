@@ -178,7 +178,7 @@ const WAITS_TO_REPLACE = 'replaces-on-yes';
  * `runId` is the extractions row of the pass that filed it; `edit` says the memory it supersedes is this one reworded;
  * `saidAt` when the user said it, for one drawn from a turn. A scope at its cap takes it by putting a derived memory
  * away (`archived`, its id) — or, with none to put away, holds it for the user (`full`). A topic another memory of
- * its scope and kind holds is not given to it (`topicTaken`: that memory's id, and the topic): it is kept without one.
+ * its scope holds is not given to it (`topicTaken`: that memory's id, and the topic): it is kept without one.
  */
 export function add(db, input) {
   if (!TYPES.includes(input.type)) {
@@ -768,15 +768,16 @@ export function replaceOnYes(db, id, oldId, { actor, now = new Date().toISOStrin
 export const usersOwn = (row) => row?.state === 'active' && row.provenance === 'stated' && row.derived_by === null;
 
 /**
- * The memory in force that holds a topic in a scope and kind, other than `id` — or null. One memory to a topic: it is
- * what lets a new statement on a matter take the place of exactly the memory that says it.
+ * The rule or fact in force that holds a topic in a scope, other than `id` — or null. One memory to a topic, whatever
+ * its kind: it is what lets a new statement on a matter take the place of exactly the memory that says it, also when
+ * the two were sorted differently — a rule corrected by what reads as a fact.
  */
-const topicHolder = (db, { id = null, scope, type, topic }) =>
-  db.prepare(`SELECT id FROM memories WHERE scope = ? AND type = ? AND topic = ? AND state = 'active' AND id IS NOT ? ORDER BY id LIMIT 1`).get(scope, type, topic, id)?.id ?? null;
+const topicHolder = (db, { id = null, scope, topic }) =>
+  db.prepare(`SELECT id FROM memories WHERE scope = ? AND type != 'procedure' AND topic = ? AND state = 'active' AND id IS NOT ? ORDER BY id LIMIT 1`).get(scope, topic, id)?.id ?? null;
 
 /**
  * The one door through which a rule or fact in force is given a topic — the pass, a save, the tidy and an adoption all
- * come through it. A topic another memory of the same scope and kind holds stays that one's: nothing is set, and its
+ * come through it. A topic another memory of the same scope holds stays that one's: nothing is set, and its
  * id is returned; null when the topic was set. The table holds the same line by an index of its own.
  */
 function setTopic(db, id, topic) {
@@ -826,11 +827,11 @@ export function relabel(db, id, { type, topic = null, actor, now = new Date().to
   return tx(db, () => {
     const wanted = topic ?? row.topic;
     if (row.type !== type) {
-      // Under its new kind the topic is asked for afresh: another memory of that kind may hold it.
-      db.prepare('UPDATE memories SET type = ?, topic = NULL, importance = ? WHERE id = ?').run(type, IMPORTANCE[type], id);
+      // Its topic goes with it: a topic is the scope's, not a kind's.
+      db.prepare('UPDATE memories SET type = ?, importance = ? WHERE id = ?').run(type, IMPORTANCE[type], id);
       noteEvent(db, id, 'retyped', { actor, reason: `was ${row.type}`, now });
     }
-    if (wanted !== null && (row.type !== type || wanted !== row.topic)) setTopic(db, id, wanted);
+    if (wanted !== null && wanted !== row.topic) setTopic(db, id, wanted);
     return get(db, id);
   });
 }

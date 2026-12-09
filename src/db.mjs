@@ -584,11 +584,25 @@ const MIGRATIONS = [
       .get(kept).n;
     if (old > 0) db.prepare(`INSERT INTO meta (key, value) VALUES ('memory.adopt', 'due') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
   },
+  // 21: a topic is held once in a scope whatever the kind. Schema 20 held it once to a kind, so a correction the pass
+  // sorted as the other kind — "slate uses pnpm" a rule, "slate moved to bun" a fact — stood beside what it corrected,
+  // both in force on one topic. Where a rule and a fact share one, the newer keeps it; the older stays in force without
+  // (code cannot know which of the two the user still means), found by its words. Run again, it changes nothing.
+  (db) => {
+    db.exec(`
+      UPDATE memories SET topic = NULL
+        WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL
+          AND id NOT IN (SELECT MAX(id) FROM memories WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL GROUP BY scope, topic);
+      DROP INDEX IF EXISTS memories_one_topic;
+      CREATE UNIQUE INDEX memories_one_topic ON memories(scope, topic)
+        WHERE topic IS NOT NULL AND state = 'active' AND type != 'procedure';
+    `);
+  },
 ];
 
 /**
- * One memory to a topic, held by the table itself: of the rules and facts in force, a scope has one of a kind on a
- * topic. Where two share one — a database a development build of this step already sorted — the newest keeps it and
+ * One memory to a topic, held by the table itself, as schema 20 made it: of the rules and facts in force, a scope
+ * has one of a kind on a topic (schema 21 holds it once whatever the kind). Where two share one — a database a development build of this step already sorted — the newest keeps it and
  * the others are left without (they stay findable by their words and search terms): the same every time it is run.
  */
 const ONE_TOPIC = `

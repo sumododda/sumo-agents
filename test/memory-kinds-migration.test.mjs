@@ -41,7 +41,7 @@ test('the upgrade carries every memory over and loses none: a preference is a ru
   assert.ok(existsSync(join(s.home, 'memory.db.pre-v19.bak')), 'the database as it was is copied beside it first');
 
   s.sql((after) => {
-    assert.equal(after.prepare('PRAGMA user_version').get().user_version, 20);
+    assert.equal(after.prepare('PRAGMA user_version').get().user_version, 21, 'through this step and the one after it');
     const kept = after.prepare('SELECT id, scope, body, state, pinned, source_turn, source_quote, valid_from, created_at, hits, derived_by, held_for FROM memories ORDER BY id').all();
     assert.deepEqual(kept, before, 'every row is there, as it was — its words, its quote, its state');
     const kind = (id) => after.prepare('SELECT type FROM memories WHERE id = ?').get(id).type;
@@ -88,6 +88,36 @@ test('the upgrade carries every memory over and loses none: a preference is a ru
   assert.doesNotMatch(block, /decision active own words|gotcha active/, 'a fact is never in the block');
   assert.match(block, /Ask the user \(then sumo confirm\|reject m\d+\): saved by the model, and not shown to be their words — keep it\? "a guess the shell holds for the user"/);
   assert.match(s.sumo(['search', 'gotcha', 'active', 'words']).out, /\[fact·global·observed\] gotcha active derived words/);
+});
+
+test('schema 21: a topic is held once in a scope whatever the kind — where a rule and a fact in force shared one, the newer keeps it and the older is left without, both still in force', () => {
+  const s = sandbox();
+  s.sumo(['memory', 'status']);
+  const file = join(s.home, 'memory.db');
+  const db = new DatabaseSync(file);
+  // As schema 20 left it: one memory to a topic of a kind.
+  db.exec(`DROP INDEX memories_one_topic;
+    CREATE UNIQUE INDEX memories_one_topic ON memories(scope, type, topic) WHERE topic IS NOT NULL AND state = 'active' AND type != 'procedure';`);
+  const put = db.prepare(`INSERT INTO memories (type, scope, body, topic, provenance, state, importance, written_by, valid_from, created_at) VALUES (?, ?, ?, ?, 'stated', ?, 0.6, 'scribe', 'x', 'x')`);
+  const id = (...row) => Number(put.run(...row).lastInsertRowid);
+  const rule = id('rule', 'project:slate', 'Slate uses pnpm, never npm.', 'package-manager', 'active');
+  const fact = id('fact', 'project:slate', 'Slate moved from pnpm to bun.', 'package-manager', 'active');
+  const elsewhere = id('rule', 'global', 'Use pnpm everywhere.', 'package-manager', 'active');
+  const past = id('fact', 'project:slate', 'Slate used yarn once.', 'package-manager', 'superseded');
+  db.exec('PRAGMA user_version = 20');
+  db.close();
+
+  assert.equal(s.sumo(['memory', 'status']).code, 0);
+  assert.ok(existsSync(`${file}.pre-v20.bak`), 'a copy of the database as it was is made first');
+  const after = new DatabaseSync(file);
+  const topic = (n) => after.prepare('SELECT topic, state FROM memories WHERE id = ?').get(n);
+  assert.deepEqual({ ...topic(rule) }, { topic: null, state: 'active' }, 'the older: still in force, and found by its words');
+  assert.deepEqual({ ...topic(fact) }, { topic: 'package-manager', state: 'active' });
+  assert.equal(topic(elsewhere).topic, 'package-manager', 'another scope\'s matter is its own');
+  assert.equal(topic(past).topic, 'package-manager', 'what is no longer in force keeps what it was about');
+  assert.match(after.prepare(`SELECT sql FROM sqlite_master WHERE name = 'memories_one_topic'`).get().sql, /ON memories\(scope, topic\)/);
+  assert.equal(after.prepare('PRAGMA user_version').get().user_version, 21);
+  after.close();
 });
 
 test('a home with nothing in it is not asked to adopt; one that was opened by the new sumo first never is', () => {

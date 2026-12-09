@@ -17,14 +17,17 @@ What each release changed for you. The commit of each version has the full detai
   memory is one clean sentence the filing model writes — one line, 200 characters at most — kept with the evidence
   for it: your exact words and the turn they were typed in. The quote is yours, exact: code checks it against the
   turn, letter for letter. The sentence is the model's, bounded by it: every word that carries meaning must be in
-  the turn you typed (a typo mended, a number exactly), a "no" where yours is, and it may neither ask nor order
-  work — one that fails is dropped with its reason. That bounds a sentence without proving it says what you meant,
+  the turn you typed (a typo mended, a number exactly) — or, for what the matter is called, in the memory it takes
+  the place of — a "no" where yours is, and it may neither ask nor order work. One that fails is never kept: where
+  it was your own line reworded, that line is filed as you typed it, and the pass says so with the reason; where it
+  was about something else, nothing is filed. That bounds a sentence without proving it says what you meant,
   so `sumo show <id>` shows the sentence, the quote, the turn and the day, and a question about a held memory shows
   both. What you save yourself with `sumo add` is kept as typed.
 - **One memory to a matter.** Each memory has a short topic (`package-manager`), and a scope has one memory in
-  force to a topic of each kind — whoever sets it: the pass, a save, the tidy, an adoption; the table itself holds
-  the line. A new statement on the topic of the memory the pass derived takes that one memory's place —
-  `sumo history` keeps what it said — instead of standing beside it. One you wrote, confirmed or pinned is never
+  force to a topic, whatever its kind — whoever sets it: the pass, a save, the tidy, an adoption; the table itself
+  holds the line (schema 21). A new statement on the topic of the memory the pass derived takes that one memory's
+  place, and the kind it was given — "slate uses pnpm" a rule, "slate moved to bun" a fact — `sumo history` keeps
+  what it said — instead of standing beside it. An adoption may merge a fact into a rule for the same reason. One you wrote, confirmed or pinned is never
   rewritten by the pass: the new statement is held and you are asked with both, "replace m7 … with …?" — a question
   only a yes typed where it was put answers. Letting a memory go is never by its topic: "we moved to pnpm, forget
   the npm rule" leaves the pnpm rule. The pair judge, the look-alike and contradiction notices and

@@ -102,7 +102,7 @@ const SCHEMA = {
           action: { type: 'string', enum: ['rule', 'fact', 'merge', 'drop'] },
           topic: { type: 'string', description: 'rule and fact only: the one matter it is about, two or three lowercase words joined by hyphens' },
           sentence: { type: 'string', description: `rule and fact only, and only when the memory is not already one clean sentence: it, reworded, under ${SENTENCE_ASKED} characters` },
-          into: { type: 'integer', description: 'merge only: the id of the memory in this list, of the same kind, that says it' },
+          into: { type: 'integer', description: 'merge only: the id of the memory in this list that says it, and is kept' },
           reason: { type: 'string', description: 'drop only: why, under 60 characters' },
         },
         // Nothing an entry does not need is written, or paid for: a kept memory that reads well as it is is an id, an action and a topic.
@@ -166,7 +166,7 @@ function readProposals(batch, answer) {
           if (needs) problems.push(`m${id}: ${cause.message}${raw.sentence.trim().length > SENTENCE_ASKED ? ` (it was ${spaced(raw.sentence.trim()).length}: say it in twenty-five words)` : ''}`);
         }
       } else if (needs) problems.push(`m${id} is kept without a sentence, and as it stands ${needs}: give its sentence`);
-      const held = `${raw.action} ${topic}`;
+      const held = topic;
       if (topic === null) problems.push(`m${id}: "${clip(String(raw.topic ?? ''), 40)}" is no topic — two or three lowercase words joined by hyphens`);
       else if (topics.has(held)) problems.push(`m${id} and m${topics.get(held)} share the topic ${topic}: merge one into the other, or name what tells them apart`);
       else topics.set(held, id);
@@ -175,7 +175,6 @@ function readProposals(batch, answer) {
       const into = entries.get(Number(raw.into));
       if (Number(raw.into) === id || !into) problems.push(`m${id} merges into m${JSON.stringify(raw.into)}, which is not another memory shown`);
       else if (into.action !== 'rule' && into.action !== 'fact') problems.push(`m${id} merges into m${raw.into}, which is itself ${into.action === 'merge' ? 'merged away' : 'dropped'}`);
-      else if (into.action !== byId.get(id).type) problems.push(`m${id} is a ${byId.get(id).type} and m${raw.into} would be a ${into.action}: a merge is within one kind`);
       out.push({ id, action: 'merge', into: Number(raw.into), reason: reasonOf(raw.reason) });
     } else if (raw.action === 'drop') {
       if (!reasonOf(raw.reason)) problems.push(`m${id} is dropped without a reason`);
@@ -315,7 +314,7 @@ function planText({ model, now, rows, entries, suggestions, refused, parted, arc
     '# Nothing here has been done. To take it: sumo memory adopt --apply <this file>',
     '# It is yours to edit first. One memory a line:',
     '#   keep m12 rule package-manager | The sentence it will say.   rule or fact · its topic, or - · its sentence',
-    '#   merge m13 into m12                                          m13 is archived as said by m12, of its kind',
+    '#   merge m13 into m12                                          m13 is archived as said by m12',
     '#   drop m14 | why                                              archived with that reason — never deleted',
     '#   archive m15 | why                                           put away to hold a scope to its cap',
     '# A line taken out leaves that memory exactly as it is. A line that starts with # is a note.',
@@ -455,15 +454,15 @@ export async function makePlan(db, { now = new Date().toISOString(), say = () =>
   }
   // A scope read in several calls: said in the plan, since a merge is only ever proposed within one.
   const parted = asks ? [...new Map(batches.filter((b) => b.of > 1).map(({ batch, of }) => [batch[0].scope, of]))].map(([scope, of]) => `${scopeLabel(scope)} was read in ${of} calls, those nearest in words together: two that say one thing in different words may have been read apart — merge them here by hand`) : [];
-  // A merge holds only into a memory the plan still keeps, of the merged one's kind: one of the user's own stayed what it was.
+  // A merge holds only into a memory the plan still keeps.
   const keptAs = new Map(entries.filter((e) => e.action === 'keep').map((e) => [e.id, e.kind]));
-  for (const [i, e] of entries.entries()) if (e.action === 'merge' && keptAs.get(e.into) !== rows.get(e.id).type) entries[i] = asItIs(rows.get(e.id));
+  for (const [i, e] of entries.entries()) if (e.action === 'merge' && !keptAs.has(e.into)) entries[i] = asItIs(rows.get(e.id));
   // One memory to a topic, across every call: said twice in a scope and kind, the first keeps it and the next is left
   // without — what is the user's own before any other, since its topic is not the plan's to take.
   const topics = new Set();
   const theirsFirst = (a, b) => Number(memory.theirs(rows.get(b.id))) - Number(memory.theirs(rows.get(a.id)));
   for (const e of entries.filter((x) => x.action === 'keep' && x.topic !== null).sort(theirsFirst)) {
-    const held = `${rows.get(e.id).scope}\n${e.kind}\n${e.topic}`;
+    const held = `${rows.get(e.id).scope}\n${e.topic}`;
     if (topics.has(held)) e.topic = null;
     else topics.add(held);
   }
@@ -652,7 +651,6 @@ export function readPlan(db, path) {
     if (changed) stale.push(changed);
     else if (s.into === s.id || !stands) problems.push(`m${s.id} merges into m${s.into}, which is not a memory this plan keeps`);
     else if (into.scope !== m.scope) problems.push(`m${s.id} merges into m${s.into}, which holds elsewhere (${scopeLabel(into.scope)}): a merge is within one scope`);
-    else if (stands.type !== m.type) problems.push(`m${s.id} is a ${m.type} and m${s.into} a ${stands.type}: a merge is within one kind`);
   }
   if (stale.length > 0) throw new Refusal(`${[...new Set(stale)].join('; ')} — ${MADE_AGAIN}`);
 
@@ -660,7 +658,7 @@ export function readPlan(db, path) {
   const standing = [...rows.values()].map(after).filter(Boolean).sort((a, b) => a.id - b.id);
   const holds = new Map();
   for (const m of standing.filter((x) => x.topic !== null)) {
-    const held = `${m.scope}\n${m.type}\n${m.topic}`;
+    const held = `${m.scope}\n${m.topic}`;
     if (holds.has(held)) problems.push(`m${holds.get(held)} and m${m.id} would both hold the topic ${m.topic} in ${scopeLabel(m.scope)}: one memory to a topic — give one another, or -`);
     else holds.set(held, m.id);
   }

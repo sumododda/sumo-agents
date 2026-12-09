@@ -398,12 +398,11 @@ test('what is applied is the plan the question was built from: the file is read 
   });
 });
 
-test('a merged memory is put away, not replaced: found with --archived and brought back by sumo confirm, as the plan says — and a merge never crosses a kind or a scope', () => {
+test('a merged memory is put away, not replaced: found with --archived and brought back by sumo confirm, as the plan says — and a merge never crosses a scope', () => {
   const { s, ids } = oldHome();
   const file = planOf(s.sumo(['memory', 'adopt']).out);
   const plan = readFileSync(file, 'utf8');
   for (const [line, why] of [
-    [`merge m${ids.pnpmAgain} into m${ids.docs}`, /is a rule and m\d+ a fact: a merge is within one kind/],
     [`merge m${ids.pnpmAgain} into m${ids.traps[3]}`, /holds elsewhere \(slate\): a merge is within one scope/],
   ]) {
     writeFileSync(file, plan.replace(`merge m${ids.pnpmAgain} into m${ids.pnpm}`, () => line));
