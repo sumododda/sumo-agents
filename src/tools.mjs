@@ -730,8 +730,8 @@ async function runInBackground(command, ctx, { env, jail }) {
  * what installs or starts things — setup, a job's run, the chat.
  */
 const SUMO_ROUTED = new Set(['search', 'add', 'learn', 'show', 'history', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'prime', 'memory', 'project', 'cost', 'config', 'mcp', 'models', 'route', 'export', 'doctor', 'job', 'help', 'version', '--version', '-v', '--help', '-h']);
-/** Of a job's commands, only those that read: verify and finish run the project's checks, which belong in the sandbox. */
-const ROUTED_JOB = new Set(['show', 'list', 'stats']);
+/** Of a job's commands, only those that read — a brief shows no more than `show` and the memory commands do: verify and finish run the project's checks, which belong in the sandbox. */
+const ROUTED_JOB = new Set(['show', 'list', 'stats', 'brief']);
 
 /**
  * A command's words when it is plain words alone — quoted or not — with nothing the shell would expand, redirect, pipe,

@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { abandon, afterOf, ask, brief, finish, getJob, listJobs, newJob, noteOutsideRead, outsideReads, readState, reportOf, retry, show, startQueued, treeOf } from '../src/jobs.mjs';
+import { abandon, afterOf, ask, brief, finish, getJob, listJobs, newJob, noteOutsideRead, outsideReads, readState, reportOf, retry, runFollowed, show, startQueued, treeOf } from '../src/jobs.mjs';
 import { runJob } from '../src/loop.mjs';
 import { paths } from '../src/paths.mjs';
 import { estimateTokens } from '../src/text.mjs';
@@ -372,6 +372,59 @@ test("what a job waited for reaches it as data: every line of a report stands be
     const third = await worker(db, 'and on that', [next]);
     assert.equal(startQueued(db, third, NOW).started, true);
     assert.deepEqual(outsideReads(db, third), ['web_fetch']);
+  });
+});
+
+test("a retry of a job that waited for others still has what it waited for: it is not queued again — those jobs are done — and starts at once with their reports in its brief, marked as having read what they and the attempt before it read, so what it says it learned is held; unasked or asked for, and a retry of that retry too", async () => {
+  await inHome(async ({ db, project }) => {
+    const { dir } = project('simba');
+    const scout = await newJob(db, { project: 'simba', title: 'read the docs', agent: 'scout', task: TASK, now: NOW }).then(({ job }) => job.id);
+    noteOutsideRead(db, scout, 'web_fetch');
+    finish(db, scout, { status: 'DONE', report: '## Summary\nThe docs say the api takes 10 requests a minute.\n' }, NOW);
+    const first = await worker(db, 'build on it', [scout]);
+    assert.equal(startQueued(db, first, NOW).started, true);
+    // The first attempt reads a server of its own, and fails: code retries it one step up, nobody asking.
+    noteOutsideRead(db, first, 'mcp__docs__search');
+    const ran = await runFollowed(db, first, async (id) => (id === first ? finish(db, id, { status: 'FAILED', report: '## Summary\nThe check never passed.\n' }, NOW) : null), { now: () => NOW });
+    const again = ran[1].id;
+    assert.equal(ran[1].kind, 'retry');
+
+    const job = getJob(db, again);
+    assert.equal(job.queued, null, 'what it waits for is done: it is started, not queued');
+    assert.deepEqual(afterOf(job), [scout]);
+    assert.match(show(db, again), new RegExp(`\\nafter: j${scout} \\(done\\)`));
+    assert.notEqual(readState(db, again), null, 'a worker with its start and its checks');
+    const text = readFileSync(briefFile(again), 'utf8');
+    assert.match(text, new RegExp(`## What the jobs this one waited for reported\\n[^\\n]*\\n\\n### j${scout} — scout — "read the docs"\\n> ## Summary\\n> The docs say the api takes 10 requests a minute\\.\\n[\\s\\S]*## What the previous attempt found\\n### Report\\n## Summary\\nThe check never passed\\.`));
+    assert.equal(text.split('## What the jobs this one waited for reported').length, 2, 'said once');
+    // The page the scout read reaches the retry through that report, and what the first attempt read through its own.
+    assert.deepEqual(outsideReads(db, again), ['web_fetch', 'mcp__docs__search']);
+    writeFileSync(join(dir, 'src.js'), 'export const thing = 2;\n');
+    const closed = done(db, again, `${REPORT}## Learned\n- the vendor api allows only 10 requests a minute per token, so batch the sync\n`);
+    assert.match(closed.learned.applied.join('\n'), /held for the user to confirm: this run read web_fetch, mcp__docs__search/);
+    assert.deepEqual({ ...db.prepare(`SELECT state, held_for FROM memories WHERE written_by = 'worker'`).get() }, { state: 'unconfirmed', held_for: 'outside' });
+
+    // Asked for — `sumo job retry`, `delegate` with the job — it is the same retry; and a retry of a retry has it still.
+    const other = await worker(db, 'and this', [scout]);
+    assert.equal(startQueued(db, other, NOW).started, true);
+    finish(db, other, { status: 'FAILED', report: '## Summary\nNo.\n' }, NOW);
+    const second = (await retry(db, other, { now: NOW })).job.id;
+    finish(db, second, { status: 'FAILED', report: '## Summary\nNo again.\n' }, NOW);
+    const third = (await retry(db, second, { now: NOW })).job.id;
+    for (const id of [second, third]) {
+      assert.equal(getJob(db, id).queued, null);
+      assert.deepEqual(afterOf(getJob(db, id)), [scout]);
+      assert.match(readFileSync(briefFile(id), 'utf8'), new RegExp(`### j${scout} — scout — "read the docs"\\n> ## Summary\\n> The docs say`));
+      assert.deepEqual(outsideReads(db, id), ['web_fetch']);
+    }
+    finish(db, third, { status: 'FAILED', report: '## Summary\nNever.\n' }, NOW);
+    // A job that waited for nothing is retried as before: it waits for nothing.
+    const plain = await worker(db, 'alone');
+    finish(db, plain, { status: 'FAILED', report: '## Summary\nNo.\n' }, NOW);
+    const alone = (await retry(db, plain, { now: NOW })).job.id;
+    assert.deepEqual(afterOf(getJob(db, alone)), []);
+    assert.doesNotMatch(readFileSync(briefFile(alone), 'utf8'), /What the jobs this one waited for reported/);
+    assert.deepEqual(outsideReads(db, alone), []);
   });
 });
 

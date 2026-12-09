@@ -488,6 +488,28 @@ test('uninstall asks first, keeps a copy of the memory beside the home, stops a 
   assert.match(again.sumo(['search', 'installs']).out, /kept across installs/);
 });
 
+test('uninstall leaves no home behind for what a chat writes there unasked: the scorecard routing reads, one a write that died left half-made, the memory passes\' locks and the folder Cursor\'s agents run in are sumo\'s, and go with the rest', () => {
+  const s = sandbox();
+  s.sumo(['config']);
+  for (const name of ['scorecard.json', 'scorecard.json.0b5c6f0e-3a51-4c58-9d0b-0a4a3c1f7e11.tmp', 'scribe.lock', 'dream.lock']) writeFileSync(join(s.home, name), '{}\n');
+  mkdirSync(join(s.home, 'cursor'));
+  writeFileSync(join(s.home, 'cursor', '.git'), 'gitdir: /dev/null/none\n');
+  // A file of the user's whose name only looks like one of them stays, and so the home does.
+  writeFileSync(join(s.home, 'scorecard.json.mine'), '{}\n');
+  const kept = s.sumo(['uninstall', '--yes', '--discard-memory']);
+  assert.equal(kept.code, 0, kept.err);
+  assert.match(kept.out, /left in place, not sumo's: scorecard\.json\.mine$/m);
+  assert.deepEqual(readdirSync(s.home), ['scorecard.json.mine']);
+
+  rmSync(join(s.home, 'scorecard.json.mine'));
+  s.sumo(['config']);
+  for (const name of ['scorecard.json', 'scribe.lock', 'dream.lock']) writeFileSync(join(s.home, name), '{}\n');
+  const gone = s.sumo(['uninstall', '--yes', '--discard-memory']);
+  assert.equal(gone.code, 0, gone.err);
+  assert.doesNotMatch(gone.out, /left in place/);
+  assert.equal(existsSync(s.home), false, 'nothing of it is left, so the folder is gone too');
+});
+
 test('uninstall never removes a home that is your own home folder, or above it', () => {
   const s = sandbox();
   for (const home of [homedir(), dirname(homedir()), '/']) {

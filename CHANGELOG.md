@@ -264,6 +264,16 @@ What each release changed for you. The commit of each version has the full detai
   priced by its own jobs. `sumo cost --project` now counts the sorting of a project's jobs and turns with it.
 - **A job on a Cursor model is not checked for circling at its first call.** Cursor counts a request when it ends, and
   the check ran while the count was still none — on every such job.
+- **`sumo uninstall` leaves no folder behind.** The scorecard a chat now writes by itself, the memory passes' locks
+  and the folder Cursor's agents run in were not on the list of what sumo made, so they were left "as not sumo's"
+  and `~/.sumo-agents` stayed. They go with the rest.
+- **A job's files are sumo's wherever its home is.** The sandbox keeps the shell out of sumo's home; where the home
+  itself sits in a place the shell may write — a `SUMO_AGENTS_HOME` under a temporary folder — the jobs folder was
+  not among the names still kept from it: a command could write a job's inbox (read as what you told the job), a
+  brief or a report (carried into the briefs of jobs that waited for it), the stall pulse or a kept output. Now
+  everything under `jobs` is read-only to the shell and asked about by the editor, there or not — all but the
+  worktree a job was given, and only to that job — and so is every copy of the database beside it and the folder
+  Cursor's agents run in.
 
 ## 0.9.0 — 2026-11-30
 
