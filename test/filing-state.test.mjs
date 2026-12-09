@@ -53,7 +53,7 @@ test('the junk rate is the share of what this extractor derived that the user th
     event(db, ids[4], 'superseded', { actor: 'model-shell' });
     // None of these is the user throwing out what was filed:
     event(db, ids[5], 'superseded', { actor: 'scribe' }); // the pass filed a newer statement over it
-    event(db, ids[6], 'forgotten', { actor: 'sumo', reason: 'rebuilt' }); // a rebuild let it go
+    event(db, ids[6], 'restated', { actor: 'scribe' }); // held for the user, and said anew before they answered
     event(db, ids[7], 'forgotten', { days: 31 }); // wanted for a month: stale, not junk
     event(db, ids[8], 'confirmed');
     event(db, ids[9], 'expired', { actor: 'sumo', days: 45 });
@@ -80,15 +80,15 @@ test('a changed extractor starts with a clean record: the failures, the junk and
     db.prepare(`INSERT INTO extractions (session_id, extractor_version, status, attempts, first_turn, last_turn, started_at, ended_at) VALUES ('s', ?, 'quarantined', 3, 2, 2, ?, ?)`).run(version, at(1), at(1));
     setMeta(db, 'scribe.failures', 4);
     setMeta(db, 'scribe.failures_version', version);
-    setMeta(db, 'scribe.last_error', 'model file not found');
+    setMeta(db, 'scribe.last_error', 'the API answered 529');
     const before = filingState(db);
     assert.deepEqual({ paused: before.paused, failures: before.failures, quarantined: before.quarantined, junkRate: before.junkRate }, { paused: true, failures: 4, quarantined: 1, junkRate: 1 });
-    assert.match(before.reason, /^the last 4 passes failed \(model file not found\)/, 'the failures are said first: nothing is being filed at all');
+    assert.match(before.reason, /^the last 4 passes failed \(the API answered 529\)/, 'the failures are said first: nothing is being filed at all');
 
     // memory.model is part of the version: set to another, this is another extractor.
-    setMeta(db, 'config.memory.model', 'haiku');
+    setMeta(db, 'config.memory.model', 'sonnet');
     assert.notEqual(extractorVersion(db), version);
-    assert.deepEqual(filingState(db), { paused: false, reason: null, failures: 0, quarantined: 0, junkRate: null, fallbackUsed: false, lastOkAt: at(0) });
+    assert.deepEqual(filingState(db), { paused: false, reason: null, failures: 0, quarantined: 0, junkRate: null, lastOkAt: at(0) });
   });
 });
 

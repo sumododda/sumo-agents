@@ -7,7 +7,7 @@ import { getMeta, openDb, setMeta, tx } from './db.mjs';
 import { UsageError } from './memory.mjs';
 import { paths } from './paths.mjs';
 import { redact } from './redact.mjs';
-import { capRedacted, childEnv, declinedShown, killGroup, saidWhy, trackGroup } from './tools.mjs';
+import { capKept, childEnv, declinedShown, killGroup, saidWhy, trackGroup } from './tools.mjs';
 
 /**
  * MCP servers: the user names them on the settings page, and each is a row in
@@ -658,7 +658,7 @@ async function buildRegistry() {
      * What the server sent back comes under a line that says whose it is: a page, a ticket or a message read through a
      * server is data from that server, and an instruction inside it is nobody's.
      */
-    async call(apiName, input, { signal = null } = {}) {
+    async call(apiName, input, { signal = null, spill = null } = {}) {
       const target = targets.get(apiName);
       if (!target) return missing(apiName);
       const make = (session) => session.call(target.tool, input ?? {}, { signal });
@@ -670,7 +670,7 @@ async function buildRegistry() {
           return make(await open(target.server));
         });
         // The tool as its name on the wire spells it: what the server calls it could say anything.
-        return { content: `${fromServer(target.server, apiName.slice(PREFIX.length + target.server.length + SEP.length))}\n${capRedacted(resultText(result))}`, isError: Boolean(result?.isError) };
+        return { content: `${fromServer(target.server, apiName.slice(PREFIX.length + target.server.length + SEP.length))}\n${capKept(resultText(result), { dir: spill })}`, isError: Boolean(result?.isError) };
       } catch (cause) {
         // A call that ran out of time may still have run: a post, a ticket, an edit. Said, so the model does not make it again as if it had not.
         const why = /did not answer within/.test(cause.message) ? `${cause.message} — outcome unknown: the call may have run; check before repeating it` : cause.message;
@@ -686,10 +686,10 @@ async function buildRegistry() {
 
 const NOT_CONNECTED = () => ({ content: 'mcp: no server is connected', isError: true });
 
-/** The loop's way in: one MCP call, on the registry of this process. */
-export async function runMcpTool(call, { signal = null } = {}) {
+/** The loop's way in: one MCP call, on the registry of this process. `spill` is the folder a result too long to show is kept whole in, when there is one. */
+export async function runMcpTool(call, { signal = null, spill = null } = {}) {
   const registry = mcpNow();
-  return registry ? registry.call(call.name, call.input ?? {}, { signal }) : NOT_CONNECTED();
+  return registry ? registry.call(call.name, call.input ?? {}, { signal, spill }) : NOT_CONNECTED();
 }
 
 const aborted = (signal) =>

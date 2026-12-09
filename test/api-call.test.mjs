@@ -20,6 +20,17 @@ test('the request is the system prompt, one user turn, and the schema the API mu
   assert.deepEqual(request.output_config.format.schema.required, ['ops']);
   assert.equal('tools' in request, false, 'the cheap model gets no tools');
   assert.equal('thinking' in request, false, 'labelling text is not a reasoning task');
+  // Asked for nothing else, a call gets the most an answer gets and the model's own effort.
+  assert.equal(request.max_tokens, 8192);
+  assert.equal('effort' in request.output_config, false);
+});
+
+test('a caller that needs little thought and a short answer says so in the request: an effort beside the schema, and a limit never past the most an answer gets', () => {
+  const schema = { type: 'object', properties: {}, required: [] };
+  const small = requestFor({ system: 's', prompt: 'p', schema, model: 'haiku', effort: 'low', maxTokens: 2176 });
+  assert.deepEqual(small.output_config, { format: { type: 'json_schema', schema }, effort: 'low' });
+  assert.equal(small.max_tokens, 2176);
+  assert.equal(requestFor({ system: 's', prompt: 'p', schema, model: 'haiku', maxTokens: 99_999 }).max_tokens, 8192);
 });
 
 test('cost follows the price list: cache reads at the discount, cache writes at the premium, unknown models at zero', () => {

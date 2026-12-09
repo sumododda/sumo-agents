@@ -418,7 +418,7 @@ test('a job told something from outside its process reads it with its next reque
       assert.match(heard[1].text, /skip the tests/);
       assert.deepEqual(readdirSync(join(paths().jobs, String(id), 'inbox')), [], 'taken off the disk');
       // What it said is drawn as the chat draws a reply, set in under its line; each call has the top of what came back under it.
-      assert.deepEqual(printed, [`⏺ j${id} scout · haiku — demo job\n`, '  looking\n', '  ⏺ Bash(echo hi)\n', '    ⎿  hi\n', '  done looking:\n    • one\n\n  ┌───┬───┐\n  │ a │ b │\n  ├───┼───┤\n  │ 1 │ 2 │\n  └───┴───┘\n']);
+      assert.deepEqual(printed, [`⏺ j${id} scout · haiku — demo job\n`, '  looking\n', '  ⏺ Bash(echo hi)\n', '    ⎿  hi\n', '  done looking:\n  • one\n\n  ┌───┬───┐\n  │ a │ b │\n  ├───┼───┤\n  │ 1 │ 2 │\n  └───┴───┘\n']);
 
       db.prepare(`UPDATE jobs SET status = 'done' WHERE id = ?`).run(id);
       assert.throws(() => tell(db, id, 'too late', NOW), /is done — it cannot be told anything/);
@@ -747,7 +747,7 @@ test('output too long to show is kept whole where the model can read a range of 
   const spillDir = join(root, 'out');
   const ctx = { cwd: root, roots: [root], env: childEnv({ PATH: process.env.PATH }), spill: spillDir };
   const out = await runBash({ command: `printf 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789\\n'; for i in $(seq 1 2000); do echo "line $i of the output"; done` }, ctx);
-  const named = /are in (\S+): read a range of it/.exec(out.content);
+  const named = /the whole output is in (\S+) \(2001 lines\): grep it or read a range of it/.exec(out.content);
   assert.ok(named, out.content.slice(0, 400));
   const [, file] = named;
   assert.ok(file.startsWith(`${spillDir}/`));
@@ -1222,7 +1222,7 @@ test('a job closes, notes and reads memory with tools of its own: each runs the 
     const db = openDb();
     try {
       const { id } = seed(db, { agent: 'scout', model: 'haiku', effort: 'none' });
-      add(db, { type: 'gotcha', body: 'The briefing cron runs in UTC, not local time', project: 'demo', now: NOW });
+      add(db, { type: 'fact', body: 'The briefing cron runs in UTC, not local time', project: 'demo', now: NOW });
       const { send, seen } = canned([
         reply('tool_use', [call('t1', 'search_memory', { query: 'briefing cron' }), call('t1b', 'search_memory', { query: '-n timezone' }), call('t2', 'note', { text: "found the cron; next: it's timezone" })]),
         reply('tool_use', [call('t3', 'finish', { status: 'DONE' }), call('t4', 'finish', { status: 'DONE', report: "## Summary\nthe cron's in UTC\n## Learned\nnone" })]),
@@ -1445,6 +1445,14 @@ test('a job gets the MCP tools too, deferred behind tool search and named in its
       assert.equal(asked[0].job, id);
       assert.equal(asked[0].tool, 'echo');
       assert.deepEqual(readConfig().mcpServers.demo.allow, ['echo']);
+
+      // What a server sends back too long to show is kept whole in the job's own folder, and the cut names the file.
+      const flooded = canned([reply('tool_use', [call('t4', 'mcp__demo__flood', {})]), reply('end_turn', [{ type: 'text', text: 'read' }]), reply('end_turn', [])]);
+      await runJob(db, id, { send: flooded.send, now: () => NOW, approve: async () => 'once' });
+      const cut = flooded.seen[1].messages.at(-1).content[0].content;
+      const kept = / is in (\S+)/.exec(cut)?.[1];
+      assert.ok(kept?.startsWith(`${join(paths().jobs, String(id), 'output')}/`), cut.slice(7900, 8500));
+      assert.equal(readFileSync(kept, 'utf8'), `S${'x'.repeat(100_000)}E`);
     } finally {
       await closeMcp();
       db.close();

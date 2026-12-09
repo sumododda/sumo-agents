@@ -173,19 +173,28 @@ test("a project's own gate is found, and what it never set up is said on the car
   assert.doesNotMatch(s.sumo(['project', 'add', fixtureRepo(s)]).out, /not set up here/, 'a project with everything says nothing');
 });
 
-test('the card stays under its budget however much the project knows, and says what it left out', () => {
+test('the card says every rule of the project whole, and keeps what the project is under its budget however much there is, saying what it left out', () => {
   const s = sandbox();
   const dir = fixtureRepo(s);
   s.sumo(['project', 'add', dir, '--alias', 'simba']);
-  for (let i = 0; i < 40; i++) {
-    s.sumo(['add', 'preference', `rule number ${i}: always do the thing called item-${i} before merging anything at all`, '--project', 'simba']);
-  }
+  const long = `always do the thing called item-0 before merging anything at all, ${'and check it twice, '.repeat(6)}every time`;
+  s.sumo(['add', 'rule', long, '--project', 'simba']);
+  for (let i = 1; i < 12; i++) s.sumo(['add', 'rule', `rule number ${i}: always do the thing called item-${i} before merging anything at all`, '--project', 'simba']);
+  // A fact is looked up, never on the card; workflows are what the project is, and thirty of them do not fit.
+  s.sumo(['add', 'fact', 'the staging database of simba is on port 5433', '--project', 'simba']);
+  for (let i = 0; i < 30; i++) s.sumo(['learn', `Workflow number ${i} for releasing the thing`, '--cue', `release thing ${i}`, '--project', 'simba'], { input: '1. do it\n' });
 
   const card = s.sumo(['project', 'show', 'simba']).out.trimEnd();
-  assert.ok(estimateTokens(card) <= 200, `card is ${estimateTokens(card)} tokens`);
-  assert.match(card, /\(\+\d+ more — sumo search "<topic>" --project proj-simba\)\n<\/project>$/);
+  const rules = card.split('\n').filter((l) => /^- m\d+ /.test(l));
+  assert.equal(rules.length, 12, 'every rule, whatever the budget');
+  assert.ok(rules.some((l) => l.endsWith(` ${long}`)), 'a rule is never cut: half of one can say its opposite');
+  assert.doesNotMatch(card, /port 5433|sumo search/, 'no fact, and nothing that says to go and search');
+  // The budget is for the rest: what was read off disk, where it was left, the workflows.
+  const rest = card.split('\n').filter((l) => !rules.includes(l) && !l.startsWith('rules — '));
+  assert.ok(estimateTokens(rest.join('\n')) <= 200, `the rest of the card is ${estimateTokens(rest.join('\n'))} tokens`);
+  assert.match(card, /\(\+\d+ more lines left out for room\)\n<\/project>$/);
   assert.match(card, /has its own instructions/, 'the pointer to the repo\'s own rules must survive the squeeze');
-  for (const line of card.split('\n')) assert.ok(line.length <= 110 || line.startsWith('<project'), `line too long: ${line}`);
+  for (const line of rest) assert.ok(line.length <= 110 || line.startsWith('<project'), `line too long: ${line}`);
 });
 
 test('names cannot collide, and unknown directories are refused', () => {

@@ -1,18 +1,16 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  accessSync, chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
+  accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
   readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
-import { pipeline } from 'node:stream/promises';
-import { Readable, Transform } from 'node:stream';
 import { anthropicClient, authenticatedRequest, FALLBACK_BETA, resolveAnthropicCredential } from './auth.mjs';
-import { allModels, assertOn, describeApiError, discoverModels, discoverySummary, knownModel, modelLadder, MODELS, modelsChecked, modelStates } from './catalog.mjs';
+import { allModels, askableModels, assertOn, CHEAPEST, describeApiError, discoverModels, discoverySummary, knownModel, modelLadder, MODELS, modelsChecked, modelStates, NONE_ASKABLE, pickedModel, unaskable } from './catalog.mjs';
 import { getMeta, openDb, SCHEMA_VERSION, schemaVersion, setMeta } from './db.mjs';
 import { savedScorecard } from './scorecard.mjs';
 import { damaged, restoreHint } from './export.mjs';
-import { stopLocalServer } from './local-server.mjs';
+import { alive } from './lock.mjs';
 import { latestCrash, crashFiles, logFiles, tailOf } from './logs.mjs';
 import { Refusal, UsageError } from './memory.mjs';
 import { COMPILED, ENTRY, homeProblem, paths, REPO_ROOT, VERSION } from './paths.mjs';
@@ -23,10 +21,14 @@ import { closest } from './text.mjs';
 import { tilde } from './tty.mjs';
 
 const NODE_REQUIREMENT = '24.6+';
-// route.mjs's EFFORTS, spelled out: importing it would close a cycle (route → model → setup). A test keeps them equal.
+// route.mjs's EFFORTS, spelled out: importing it would close a cycle (route → setup). A test keeps them equal.
 export const CHAT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-/** The settings the settings page shows and `sumo config` prints, with the value used when none is stored. */
+/**
+ * The settings the settings page shows and `sumo config` prints, with the value used when none is stored. `memory.model`
+ * and `route.model` pick a model for questions asked outside a conversation, and start on `cheapest`: the cheapest that is
+ * on, whichever that is — no model's name is written here.
+ */
 export const CONFIG_DEFAULTS = {
   'chat.budget': '5',
   'chat.effort': 'medium',
@@ -38,9 +40,10 @@ export const CONFIG_DEFAULTS = {
   'jobs.floor': 'haiku',
   'jobs.minutes': '60',
   'jobs.review': 'risky',
-  'memory.model': 'local',
-  'model.url': 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf',
+  'memory.model': CHEAPEST,
   'projects.home': '~',
+  'route.model': CHEAPEST,
+  'route.scorecard': 'on',
   'shell.network': 'on',
   'shell.sandbox': 'on',
 };
@@ -49,17 +52,15 @@ export const CONFIG_DEFAULTS = {
 const RETIRED = {
   'chat.motion': 'chat.motion is now chat.screen — Chat › Screen, still, on the settings page (sumo config)',
   'chat.plain': 'chat.plain is now chat.screen — Chat › Screen, plain, on the settings page (sumo config)',
-  'model.source': 'model.source is now part of model.url, the model file\'s whole address — Memory › Local model, on the settings page (sumo config)',
-  'model.repo': 'model.repo is now part of model.url, the model file\'s whole address — Memory › Local model, on the settings page (sumo config)',
-  'model.file': 'model.file is now part of model.url, the model file\'s whole address — Memory › Local model, on the settings page (sumo config)',
-  'prime.budget': 'prime.budget is no longer a setting: the memory block every session starts with holds 800 tokens; the rest is found by search',
+  ...Object.fromEntries(['model.url', 'model.source', 'model.repo', 'model.file'].map((key) => [key, `${key} is no longer a setting: Sumo has no local model now — Routing › Sorted by and Memory › Filed by, on the settings page (sumo config), pick the models that do its work`])),
+  'prime.budget': 'prime.budget is no longer a setting: the memory block every session starts with holds every rule and 600 tokens of the rest; what is left is found by search',
   'scratch.days': 'scratch.days is no longer a setting: a scratch folder nothing is written in for 14 days is deleted',
   'jobs.escalate': 'jobs.escalate is no longer a setting: a worker\'s first attempt that fails is always retried once, one step up',
   'guides.auto': 'guides.auto is no longer a setting: a guide always rides in with a message that asks for its kind of work (--guide none on a job for none)',
 };
 
 /**
- * The launcher exists because hooks and sub-agents run where a version
+ * The launcher exists because sub-agents and scripts run where a version
  * manager's `node` is not on PATH and the repo's location is unknown. It pins
  * both as absolute paths, so `sumo` means the same thing everywhere.
  */
@@ -123,144 +124,77 @@ function formatBytes(n) {
   return `${value.toFixed(1)} ${units[i]}`;
 }
 
-/** Where the router model is downloaded from: the file's whole address. */
-const modelUrlOf = (db) => getMeta(db, 'config.model.url') ?? CONFIG_DEFAULTS['model.url'];
+/** The settings that pick a model for questions asked outside a conversation, and what each of them does. */
+const PICKERS = { 'route.model': 'the model that sorts work for routing', 'memory.model': 'the model that files memory' };
 
 /**
- * The file the model is kept in under models/: the last part of its address. Not decoded, so an encoded separator
- * (`%2F`) stays part of the name and the file is never anywhere but models/.
+ * A setting as it is in force: what is stored, else its default. One that picks a model reads as `cheapest` while what is
+ * stored is no model that is on and can take the question — the `local` an older Sumo stored, a model since switched off.
  */
-export const modelFileOfUrl = (url = CONFIG_DEFAULTS['model.url']) => new URL(url).pathname.split('/').pop();
-export const modelFileOf = (db) => modelFileOfUrl(modelUrlOf(db));
-
-/**
- * The address with another source in front: `setup({ modelSource })` names a host, or a JFrog
- * Artifactory Hugging Face remote's huggingfaceml URL, and the file keeps its path there (`<org>/<repo>/resolve/main/<file>`
- * in Hugging Face's layout, else the file alone). A source that is itself a .gguf address is the whole answer.
- */
-function withSource(url, source) {
-  if (/\.gguf$/i.test(new URL(source).pathname)) return source;
-  const parts = url.split('/');
-  const tail = parts.slice(parts.at(-3) === 'resolve' ? -5 : -1).join('/');
-  return `${source.replace(/\/+$/, '')}/${tail}`;
+export function settingOf(db, key) {
+  const stored = getMeta(db, `config.${key}`) ?? CONFIG_DEFAULTS[key];
+  if (!Object.hasOwn(PICKERS, key) || (key === 'memory.model' && stored === 'off')) return stored;
+  return askableModels(db).includes(stored) ? stored : CHEAPEST;
 }
 
+/** What an older Sumo recorded of its local model: the llama-server it started, and where the program was. */
+const OLD_SERVER = 'llama.server';
+const OLD_PROGRAM = 'llama.path';
+
 /**
- * Downloads the router model unless it is already there at the size the server reports (HEAD first).
- * Streams to `<file>.part` then renames, so a run that dies never leaves a file that looks finished.
- * Never throws: a model that could not be fetched is not a reason for `sumo setup` to fail.
+ * What is left of the local model Sumo ran before, for setup and doctor to say: its llama-server, stopped — once, and
+ * only the one an older Sumo recorded, still on the port it was started on — and its folder of model files, which is the
+ * user's to delete: its size and the command are said, nothing is removed. `{ stopped, folder, size }`.
  */
-async function ensureModel(db, url = modelUrlOf(db)) {
-  const dest = join(paths().models, modelFileOfUrl(url));
-  const shown = redactUrl(url);
-  // Unique per run: two setups at once must not interleave into one file, and a dead run must not leave a
-  // part file that a later run mistakes for progress.
-  const partPath = `${dest}.${process.pid}.part`;
+function leftOfLocalModel(db) {
+  let stopped = null;
+  let server = null;
   try {
-    // fetch refuses a URL with credentials in it, so a token pasted into the source travels as a header instead.
-    const { href, headers } = withoutCredentials(url);
-    const head = await fetch(href, { method: 'HEAD', headers });
-    if (!head.ok) throw new Error(`HEAD ${shown} → HTTP ${head.status}`);
-    const lengthHeader = head.headers.get('content-length');
-    const remoteSize = lengthHeader === null ? null : Number(lengthHeader);
-    const localSize = existsSync(dest) ? statSync(dest).size : null;
-    // No Content-Length (a JFrog remote that has not cached the artifact yet) → keep what is there rather than
-    // fetch gigabytes on every setup; a size mismatch is the only reason to download again.
-    if (localSize !== null && (remoteSize === null || localSize === remoteSize)) {
-      return `model     ${dest} (${formatBytes(localSize)}, present)`;
-    }
-    const res = await fetch(href, { headers });
-    if (!res.ok) throw new Error(`GET ${shown} → HTTP ${res.status}`);
-    await pipeline(Readable.fromWeb(res.body), cappedAt(MAX_MODEL_BYTES), createWriteStream(partPath));
-    renameSync(partPath, dest);
-    return `model     ${dest} (${formatBytes(statSync(dest).size)}, downloaded)`;
-  } catch (cause) {
-    rmSync(partPath, { force: true });
-    const why = redactUrl(cause.message);
-    // Offline, with the model already here: that is a model that could not be checked, not one that is missing.
-    if (existsSync(dest)) return `model     ${dest} (${formatBytes(statSync(dest).size)}, present; not checked against ${shown}: ${why})`;
-    return `could not download the router model from ${shown}: ${why} — another address: Memory › Local model, on the settings page (sumo config)`;
-  }
-}
-
-/** The URL without its `user:token@`, and that pair as a Basic authorization header. */
-function withoutCredentials(raw) {
-  const url = new URL(raw);
-  if (!url.username && !url.password) return { href: url.href, headers: {} };
-  const pair = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
-  url.username = '';
-  url.password = '';
-  return { href: url.href, headers: { authorization: `Basic ${Buffer.from(pair).toString('base64')}` } };
-}
-
-/** A source pasted with a token in it (`https://user:token@host/…`) must never reach stdout or a transcript. */
-function redactUrl(text) {
-  return String(text).replace(/(https?:\/\/)[^/\s@]+@/g, '$1');
-}
-
-// Larger than any model setup would fetch; a server that streams past its advertised size stops here, not at a full disk.
-const MAX_MODEL_BYTES = 8 * 1000 * 1000 * 1000;
-
-/** Passes bytes through until the cap, then fails the pipeline instead of filling the disk. */
-function cappedAt(limit) {
-  let seen = 0;
-  return new Transform({
-    transform(chunk, _encoding, done) {
-      seen += chunk.length;
-      if (seen > limit) done(new Error(`download exceeded ${formatBytes(limit)}`));
-      else done(null, chunk);
-    },
-  });
-}
-
-/** A model source is a web address; anything else is refused before it is stored, since every later setup would fail on it. */
-function sourceOrRefuse(value) {
-  if (!/^https?:\/\/[^\s/]/i.test(value)) throw new UsageError(`"${redactUrl(value)}" is not a web address — a model source looks like https://<host>[/<path>]`);
-  // The router model is run on every job: fetched in clear text it is anyone's on the way to replace. Loopback, a mirror on this machine, is the exception.
-  if (/^http:/i.test(value) && !/^http:\/\/(?:[^@/]*@)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(value)) {
-    throw new UsageError(`"${redactUrl(value)}" is plain http: the model would cross the network in clear text. Use https:// (http:// is taken only for 127.0.0.1 and localhost)`);
-  }
-  return value;
-}
-
-/** A model's address is a web address of a .gguf file: anything else would fail every later setup. */
-export function modelUrlOrRefuse(value) {
-  sourceOrRefuse(value);
-  let path;
-  try {
-    path = new URL(value).pathname;
+    server = JSON.parse(getMeta(db, OLD_SERVER) ?? 'null');
   } catch {
-    throw new UsageError(`"${redactUrl(value)}" is not a web address — model.url looks like ${CONFIG_DEFAULTS['model.url']}`);
+    server = null;
   }
-  if (!/\/[^/]+\.gguf$/i.test(path)) throw new UsageError(`model.url is the model file's own address, ending in .gguf — like ${CONFIG_DEFAULTS['model.url']}`);
-  return value;
-}
-
-/**
- * A local model set on the settings page: downloaded first, and only once its file is here made the one in use — the
- * address stored, and the server that ran the old one stopped, so the next local call starts on the new file. One that
- * does not come, or a download stopped half-way, changes nothing: the model in use stays. `line` says what happened;
- * only an address that is no model's address throws.
- */
-export async function fetchModel(url) {
-  modelUrlOrRefuse(url);
-  const db = openDb();
-  try {
-    const line = await ensureModel(db, url);
-    const ok = existsSync(join(paths().models, modelFileOfUrl(url)));
-    if (ok) {
-      setMeta(db, 'config.model.url', url);
-      stopLocalServer(db);
+  if (Number.isInteger(server?.pid) && alive(server.pid)) {
+    // A pid is reused once the server is gone: only a llama-server still carrying the port it was started on is Sumo's.
+    const command = spawnSync('ps', ['-o', 'command=', '-p', String(server.pid)], { encoding: 'utf8' }).stdout ?? '';
+    if (command.includes('llama-server') && command.includes(`--port ${server.port}`)) {
+      try {
+        process.kill(server.pid, 'SIGTERM');
+        stopped = server.pid;
+      } catch {
+        // Gone between the look and the signal.
+      }
     }
-    return { ok, line };
-  } finally {
-    db.close();
   }
+  db.prepare('DELETE FROM meta WHERE key IN (?, ?)').run(OLD_SERVER, OLD_PROGRAM);
+  const folder = paths().models;
+  let size = null;
+  try {
+    const files = readdirSync(folder).map((name) => lstatSync(join(folder, name))).filter((st) => st.isFile());
+    if (files.length > 0) size = files.reduce((sum, st) => sum + st.size, 0);
+  } catch {
+    // No such folder: nothing is left.
+  }
+  return { stopped, folder, size };
 }
 
-export async function setup({ binDir, link = true, modelSource, noModel = false } = {}) {
+/** That, as setup's lines: nothing while nothing is left. */
+function localModelLines(left) {
+  return [
+    ...(left.stopped === null ? [] : [`stopped   the llama-server an older sumo left running (process ${left.stopped}): Sumo has no local model now`]),
+    ...(left.size === null ? [] : [`models    ${tilde(left.folder)} (${formatBytes(left.size)}) is no longer used: Sumo has no local model now — ${freeing(left.folder)}`]),
+  ];
+}
+
+/** The command that deletes a folder, for the user to run: the path under ~ where a shell reads it so unquoted, else quoted whole. */
+function freeing(folder) {
+  const short = tilde(folder);
+  return `rm -r ${/^[\w@%+=:,./~-]+$/.test(short) ? short : `'${folder.replaceAll("'", `'\\''`)}'`} frees it`;
+}
+
+export async function setup({ binDir, link = true } = {}) {
   const p = paths();
-  for (const dir of [p.home, p.bin, p.logs, p.backups, p.jobs, p.models, p.scratch]) {
+  for (const dir of [p.home, p.bin, p.logs, p.backups, p.jobs, p.scratch]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   chmodSync(p.home, 0o700);
@@ -268,40 +202,19 @@ export async function setup({ binDir, link = true, modelSource, noModel = false 
   const db = openDb();
   chmodSync(p.db, 0o600);
   if (!getMeta(db, 'machine')) setMeta(db, 'machine', hostname().replace(/\.local$/, ''));
-  // The model or the binary may be about to change; the next local call starts a server for what is current.
-  stopLocalServer(db);
-  // Pinned for the same reason the launcher pins node: the router runs where PATH cannot be trusted.
-  const llama = commandOnPath('llama-server');
-  if (llama) setMeta(db, 'llama.path', llama);
-
-  // Setup asks nothing: the default address is fetched, and another is set on the settings page, which fetches it then.
-  const source = modelSource === undefined ? undefined : sourceOrRefuse(modelSource);
-  if (source !== undefined) setMeta(db, 'config.model.url', modelUrlOrRefuse(withSource(modelUrlOf(db), source)));
-
-  // SUMO_AGENTS_MODEL_CMD marks a hermetic test/dev harness, the same way it tells callModel and
-  // callLocalModel never to run a real model — an explicit modelSource still means "go fetch it".
-  const harnessSkip = Boolean(process.env.SUMO_AGENTS_MODEL_CMD) && modelSource === undefined;
-  let modelLine = null;
-  if (!noModel) {
-    modelLine = harnessSkip
-      ? 'model     not downloaded — SUMO_AGENTS_MODEL_CMD is set (unset it to fetch it)'
-      : await ensureModel(db);
-  }
+  const left = leftOfLocalModel(db);
   const modelsLine = await checkModels(db);
-  const scorecardLine = scorecardState();
+  const scorecardLine = scorecardState(db);
   db.close();
 
-  // Written aside and renamed in, so a hook running the launcher mid-setup never reads half a script.
+  // Written aside and renamed in, so a command running the launcher mid-setup never reads half a script.
   const staged = `${p.launcher}.${process.pid}.tmp`;
   writeFileSync(staged, launcherScript(), { mode: 0o755 });
   chmodSync(staged, 0o755);
   renameSync(staged, p.launcher);
 
   const lines = [`home      ${p.home}`, `database  ${p.db}`, `launcher  ${p.launcher}`];
-  // What was skipped is said too: the next step depends on it.
-  lines.push(modelLine ?? `model     not fetched (--no-model) — the router needs it: sumo setup`);
-  lines.push(modelsLine, scorecardLine);
-  if (!llama) lines.push('llama-server not found — brew install llama.cpp');
+  lines.push(modelsLine, scorecardLine, ...localModelLines(left));
   if (link) {
     const dir = binDir ?? pickBinDir();
     if (dir) {
@@ -329,10 +242,13 @@ async function checkModels(db) {
   return result.ok ? `models    ${discoverySummary(result)}` : `models    not checked — ${result.error}`;
 }
 
-/** Where the scorecard routing reads stands: setup writes none — it is a model's work, paid for, and only `/scorecard` asks for it. */
-function scorecardState() {
+/** Where the scorecard routing reads stands: setup writes none — it is a model's work, paid for; the first chat has it written, or `sumo scorecard write`. */
+function scorecardState(db) {
   const card = savedScorecard();
-  return card ? `scorecard written ${card.at.slice(0, 10)} — /scorecard, in a chat, writes it again` : 'scorecard none written — /scorecard, in a chat, has the strongest Claude model on write it; until then routing goes by its rule';
+  if (card) return `scorecard written ${card.at.slice(0, 10)} — sumo scorecard write, or /scorecard in a chat, writes it again`;
+  return settingOf(db, 'route.scorecard') === 'off'
+    ? 'scorecard none written — sumo scorecard write, or /scorecard in a chat, has the strongest Claude model on write it; until then routing goes by its rule'
+    : 'scorecard none written — the next chat has the strongest Claude model on write it, in the background, or now: sumo scorecard write; until then routing goes by its rule';
 }
 
 function commandOnPath(name) {
@@ -375,7 +291,7 @@ export async function doctor() {
 
   let db = null;
   // Read here, inside the one guarded open: a database that will not open is a failed check, not the end of the report.
-  let stored = { modelFile: null, llama: null, models: null, checked: null, configured: [], sandbox: CONFIG_DEFAULTS['shell.sandbox'] };
+  let stored = { models: null, checked: null, configured: [], pickers: [], left: null, sandbox: CONFIG_DEFAULTS['shell.sandbox'] };
   try {
     db = openDb();
     const options = db.prepare('PRAGMA compile_options').all().map((r) => Object.values(r)[0]);
@@ -383,14 +299,15 @@ export async function doctor() {
     check(schemaVersion(db) === SCHEMA_VERSION, `schema version ${schemaVersion(db)}`, 'database is from a newer sumo-agents — update this repo');
     const setting = (key) => getMeta(db, `config.${key}`) ?? CONFIG_DEFAULTS[key];
     stored = {
-      modelFile: modelFileOf(db),
-      llama: getMeta(db, 'llama.path'),
       models: modelStates(db),
       checked: modelsChecked(db),
-      configured: ['chat.model', 'memory.model'].map((key) => [key, setting(key)]),
+      configured: ['chat.model'].map((key) => [key, setting(key)]),
+      // Each setting that picks a model for a question outside a conversation: what is stored, and the model that answers now.
+      pickers: Object.keys(PICKERS).map((key) => ({ key, stored: setting(key), inUse: key === 'memory.model' && setting(key) === 'off' ? 'off' : pickedModel(db, key), why: unaskable(db, setting(key)) })),
+      left: leftOfLocalModel(db),
       sandbox: setting('shell.sandbox'),
     };
-    // Loaded here: the hooks reach this module for its settings, and only doctor needs the checks.
+    // Loaded here: every command reaches this module for its settings, and only doctor needs the checks.
     const { memoryCheck, memoryHealth, memoryHealthLine } = await import('./check.mjs');
     stored.memory = memoryHealthLine(memoryHealth(db));
     stored.checks = memoryCheck(db);
@@ -400,7 +317,7 @@ export async function doctor() {
     db?.close();
   }
 
-  // The models the chat, the router and the passes may use: none on means nothing can run, and a setting naming one that is off runs nothing either.
+  // The models the chat, the router and the passes may use: none on means nothing can run, and a chat set to one that is off runs nothing either.
   if (stored.models) {
     const on = MODELS.filter((name) => stored.models[name].on);
     const off = MODELS.filter((name) => !stored.models[name].on);
@@ -408,6 +325,11 @@ export async function doctor() {
     check(stored.checked !== null, `models checked against the API${stored.checked ? ` (${stored.checked.slice(0, 10)})` : ''}`, 'API models › Discover, on the settings page: sumo config', true);
     for (const [key, value] of stored.configured) {
       if (MODELS.includes(value)) check(stored.models[value].on, `${key} is on (${value})`, `turn ${value} on under API models, or pick another model, on the settings page: sumo config`);
+    }
+    // Sorting for routing and filing memory are paid calls to one model each: which, and a pick that is not in force said beside it.
+    for (const { key, stored: picked, inUse, why } of stored.pickers) {
+      const aside = picked === inUse ? '' : picked === CHEAPEST ? ', the cheapest that is on' : `: ${picked}, as stored, is ${picked === 'local' ? 'gone with the local model' : why === 'no schema' ? 'not known to hold an answer to a schema' : why}, so the cheapest that is on`;
+      check(inUse !== null, inUse === 'off' ? `${key} is off: nothing is filed by itself` : inUse === null ? `${key} runs on no model` : `${key} runs on ${inUse}${aside}`, NONE_ASKABLE);
     }
   }
 
@@ -427,13 +349,15 @@ export async function doctor() {
     true,
   );
 
+  const spool = leftSpool();
+  if (spool) check(false, 'a spool is left from when sumo heard Claude Code: nothing reads it now', `it holds what was said there and never reached memory — delete it: rm -r ${spool}`, true);
+
   // A crash in the last week is said, with where it was written: what it says is the start of a bug report.
   const crash = latestCrash(new Date(Date.now() - CRASH_SHOWN_MS));
   if (crash) check(false, `crash on ${crash.at.toISOString().slice(0, 19).replace('T', ' ')}: ${crash.said}`, `${crash.file}; sumo doctor --report bundles it for a bug report`, true);
 
-  // Memory, in one line: whether the user is being heard and filed, and scans gone stale. Claude Code in use and not
-  // heard is a failure — capture once stopped for 35 days behind a line marked ok; silence alone is not. Then each
-  // check of the layer itself.
+  // Memory, in one line: when the user was last heard and filed, and scans gone stale. Conversations left unread for
+  // two days are a failure; silence alone is not. Then each check of the layer itself.
   if (stored.memory) check(stored.memory.ok, stored.memory.label, stored.memory.fix, !stored.memory.fail);
   for (const c of stored.checks ?? []) check(c.ok, `memory: ${c.label}`, c.fix);
 
@@ -466,7 +390,7 @@ export async function doctor() {
 
   const launcherOk = existsSync(p.launcher) && readFileSync(p.launcher, 'utf8') === launcherScript();
   check(launcherOk, 'launcher points at this repo and this node', 'run: sumo setup');
-  check(launcherOk && launcherRuns(), 'launcher runs the way a hook would call it', 'run: sumo setup');
+  check(launcherOk && launcherRuns(), 'launcher runs with a bare environment', 'run: sumo setup');
 
   const herdr = commandOnPath('herdr');
   // Optional: without it a job still runs in the chat; only the tab that shows it as it works is not opened.
@@ -480,29 +404,20 @@ export async function doctor() {
   const bin = process.env.SUMO_AGENTS_HOME ? '$SUMO_AGENTS_HOME/bin' : tilde(p.bin);
   check(ours, '`sumo` on PATH is this one', found ? `run: sumo setup, or put ${bin} first on PATH` : 'run: sumo setup');
 
-  // The chat and every job go to the API; the memory passes run locally and only fall back to it.
+  // The chat, every job, the router's sorting and the memory pass all go to the API.
   const standInKey = Boolean(process.env.SUMO_AGENTS_MODEL_CMD);
   check(
     standInKey || Boolean(resolveAnthropicCredential()),
-    'an Anthropic credential (chat, jobs)',
+    'an Anthropic credential (every call)',
     'export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN',
   );
   // What every request of each role pays for before its first word: the first number of the ledger, and never a failed check.
   const chatModel = stored.configured.find(([key]) => key === 'chat.model')?.[1];
   checks.push(await promptCheck(MODELS.includes(chatModel) ? chatModel : CONFIG_DEFAULTS['chat.model']));
 
-  // Not a warning: every job is routed by it, and without an answer no job can be created.
-  const standIn = process.env.SUMO_AGENTS_MODEL_CMD;
-  if (standIn) {
-    check(true, `local model stand-in (SUMO_AGENTS_MODEL_CMD=${standIn})`, '');
-  } else {
-    // One local model routes every job and runs the memory pass: said as that, not by one of its jobs.
-    const model = join(p.models, stored.modelFile ?? modelFileOfUrl());
-    check(existsSync(model), `local model (${basename(model)})`, 'run: sumo setup');
-
-    const llama = stored.llama ?? commandOnPath('llama-server');
-    check(llama !== null && existsSync(llama), 'llama-server found (runs the local model)', 'brew install llama.cpp, then: sumo setup');
-  }
+  // What an older Sumo's local model left: its server was stopped just now, once; its folder is the user's to delete.
+  if (stored.left?.stopped != null) check(true, `stopped the llama-server an older sumo left running (process ${stored.left.stopped}): Sumo has no local model now`, '');
+  if (stored.left?.size != null) check(false, `the local model's folder is no longer used (${formatBytes(stored.left.size)})`, freeing(stored.left.folder), true);
 
   return checks;
 }
@@ -559,14 +474,23 @@ function codeVersion() {
 
 /** How many of the places others can read doctor names before it says how many more. */
 const LOOSE_SHOWN = 5;
+/**
+ * The spool of a sumo that still heard Claude Code — what its hooks could not write at once waited there — when one is
+ * left in the home: its path, else null. Nothing reads it now, and a purge does not search it.
+ */
+export function leftSpool() {
+  const at = join(paths().home, 'spool');
+  return existsSync(at) ? at : null;
+}
+
 /** How far back doctor looks for a crash to say. */
 const CRASH_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
 /** The folders of the home whose every file and folder holds the user's words or settings. */
-const PRIVATE_TREES = ['logs', 'backups', 'scribe', 'spool'];
+const PRIVATE_TREES = ['logs', 'backups', 'scribe', 'adopt'];
 
 /**
  * What in the home others can read, by full path: the home and its own files; everything in the logs, the backups,
- * the scribe's folder and the spool; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
+ * the scribe's folder and the plans and exports of `sumo memory adopt`; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
  * worktree holds a copy of a project whose files keep their own modes. The models, the launcher's folder and scratch (a
  * project) are not the user's words. Only group and other bits count: what the owner may do is the owner's.
  */
@@ -640,7 +564,7 @@ export function makePrivate(home = paths().home) {
  * part is redacted, and nothing is sent anywhere: it is printed, for the user to read before they share it.
  */
 /**
- * The logs that hold the user's own words — what the memory pass saved or dropped, what a hook was handed — and their
+ * The logs that hold the user's own words — what the memory pass saved or dropped, what a session event failed on — and their
  * older generations. A report counts them; it never quotes them.
  */
 const WORDS_LOGS = /^(?:scribe|hook)\.log(?:\.\d+)?$/;
@@ -649,8 +573,8 @@ const FAILURE_SHOWN = 160;
 
 /**
  * A words log, counted: for the memory pass's, its passes and failures and the last failure's own line — the line a pass
- * writes about itself, never the "saved" and "dropped" lines under it, which quote what was said; for the hooks', its
- * entries and the first line of the last.
+ * writes about itself, never the "saved" and "dropped" lines under it, which quote what was said; for the session
+ * events' (hook.log), its entries and the first line of the last.
  */
 function countedLog(file, name) {
   let text = '';
@@ -676,7 +600,7 @@ export async function reportOf(doctorLines, { now = new Date() } = {}) {
     `# sumo ${VERSION || 'unknown'} report`,
     `node: ${process.versions.bun ? `bun ${process.versions.bun}` : process.version} · ${process.platform} ${process.arch}`,
     `written: ${now.toISOString()} — redacted, and sent nowhere: read it before you share it`,
-    "memory text is left out: the memory pass's and the hooks' logs are counted here, not quoted",
+    "memory text is left out: the memory pass's log and the session events' (hook.log) are counted here, not quoted",
     '',
     '## doctor',
     ...doctorLines,
@@ -724,8 +648,7 @@ export function positiveInteger(raw, message) {
 
 export function config(key, value) {
   const db = openDb();
-  // A model's address can carry a token (`https://user:token@host/…`); it is stored whole, for the download, and shown without it.
-  const shown = (k) => `${k} = ${redactUrl(getMeta(db, `config.${k}`) ?? CONFIG_DEFAULTS[k])}`;
+  const shown = (k) => `${k} = ${settingOf(db, k)}`;
   try {
     // By name, so each section's settings stand together: chat.*, jobs.*, memory.*, shell.* …
     if (key === undefined) {
@@ -764,15 +687,18 @@ export function config(key, value) {
       }
       if (key === 'shell.sandbox' && value !== 'on' && value !== 'off') throw new UsageError('shell.sandbox is on or off: the model\'s shell writing only in the project, the temporary folders and the tool caches, on macOS');
       if (key === 'shell.network' && value !== 'on' && value !== 'off') throw new UsageError('shell.network is on or off: the sandboxed shell reaching past this machine — off, it reaches only loopback and local sockets');
-      // Stored for every later setup: one that is not the address of a .gguf file would fail each of them.
-      if (key === 'model.url') modelUrlOrRefuse(value);
-      // A model is one Sumo knows and one that is on; the memory pass also takes `local` and `off`, the chat `auto`.
+      if (key === 'route.scorecard' && value !== 'on' && value !== 'off') throw new UsageError('route.scorecard is on or off: Sumo having the scorecard written by itself when there is none to read');
+      // A model is one Sumo knows and one that is on; the chat also takes `auto`.
       if (key === 'chat.model' && value !== 'auto') {
         knownModel(value, ['auto'], allModels(db));
         assertOn(db, value);
       }
-      if (key === 'memory.model' && value !== 'local' && value !== 'off') {
-        knownModel(value, ['local', 'off']);
+      // A model picked for questions outside a conversation is one that can take them; `cheapest` picks none, and memory also takes `off`.
+      if (Object.hasOwn(PICKERS, key) && value !== CHEAPEST && !(key === 'memory.model' && value === 'off')) {
+        const takes = [CHEAPEST, ...(key === 'memory.model' ? ['off'] : []), ...askableModels(db)].join(', ');
+        if (!allModels(db).includes(value)) throw new UsageError(`no such model "${value}" — one of: ${takes}`);
+        if (unaskable(db, value) === 'Cursor') throw new UsageError(`${value} runs through Cursor, which holds an answer to no schema: ${PICKERS[key]} is one of Claude's — one of: ${takes}`);
+        if (unaskable(db, value) === 'no schema') throw new UsageError(`${value} is not known to hold an answer to a schema — API models › Discover, on the settings page (sumo config), asks the API which models do — one of: ${takes}`);
         assertOn(db, value);
       }
       setMeta(db, `config.${key}`, value);
@@ -789,7 +715,7 @@ export function config(key, value) {
   }
 }
 
-/** Runs the launcher the way a hook would — bare environment, no PATH help — to prove it works end to end. */
+/** Runs the launcher with a bare environment — no PATH help — to prove it works end to end. */
 function launcherRuns() {
   try {
     return execFileSync(paths().launcher, ['help'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).startsWith('sumo');
@@ -798,11 +724,16 @@ function launcherRuns() {
   }
 }
 
-/** What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. */
-const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db']);
-const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name);
+/**
+ * What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. `spool` is
+ * from before the hooks for Claude Code were removed: a home made then may still hold one. A chat writes the scorecard
+ * unasked and the memory passes take their locks, so a home that was ever used holds those: left out, the folder stayed.
+ * `cursor` is where Cursor's agents are run (src/cursor.mjs); a scorecard's `.tmp` is one a write that died left half-made.
+ */
+const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db', 'adopt', 'scorecard.json', 'scribe.lock', 'dream.lock', 'cursor']);
+const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name) || /^scorecard\.json\.[0-9a-f-]{36}\.tmp$/.test(name);
 
-/** The local model's servers for this home: every llama-server whose command line names its models folder. */
+/** The servers of the local model an older Sumo ran for this home: every llama-server whose command line names its models folder. */
 function serversFor(home) {
   const models = join(home, 'models');
   const listed = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).stdout ?? '';
@@ -815,7 +746,7 @@ function serversFor(home) {
 
 /**
  * What `sumo uninstall` would remove, looked at and nothing touched: this home's own files, the `sumo` links on the
- * PATH that run it, and the local model's servers. A home that is the user's home folder, or above it, is refused —
+ * PATH that run it, and a local model's server an older Sumo left running. A home that is the user's home folder, or above it, is refused —
  * SUMO_AGENTS_HOME can name any folder, and an uninstall removes only one of sumo's own.
  */
 export function uninstallPlan() {
@@ -843,7 +774,7 @@ export function uninstallQuestion(plan, { keepMemory }) {
     'sumo uninstall removes:',
     `  from ${plan.home}: ${plan.removed.join(', ')}${plan.removed.includes('scratch') ? ' — scratch holds work that belonged to no project' : ''}`,
     ...plan.links.map((link) => `  the sumo link at ${link}`),
-    ...(plan.servers.length > 0 ? ["  the local model's server"] : []),
+    ...(plan.servers.length > 0 ? ['  the llama-server an older sumo left running'] : []),
     ...(plan.kept.length > 0 ? [`and leaves, as not sumo's: ${plan.kept.join(', ')}`] : []),
     keepMemory ? `Your memory is copied first, beside it, to ${dirname(plan.home)}.` : 'Your memory is not kept (--discard-memory).',
     'Type uninstall to go on: ',
@@ -879,7 +810,7 @@ export function uninstall(plan, { keepMemory = true, now = new Date() } = {}) {
       // Gone between the look and the signal.
     }
   }
-  if (plan.servers.length > 0) lines.push("stopped the local model's server");
+  if (plan.servers.length > 0) lines.push('stopped the llama-server an older sumo left running');
   for (const link of plan.links) {
     rmSync(link, { force: true });
     lines.push(`removed the sumo link at ${link}`);
@@ -888,6 +819,6 @@ export function uninstall(plan, { keepMemory = true, now = new Date() } = {}) {
   for (const name of readdirSync(plan.home).filter(madeHere)) rmSync(join(plan.home, name), { recursive: true, force: true });
   if (plan.kept.length === 0) rmSync(plan.home, { recursive: true, force: true });
   lines.push(`removed what sumo made in ${plan.home}${plan.kept.length > 0 ? ` — left in place, not sumo's: ${plan.kept.join(', ')}` : ''}`);
-  lines.push("last: npm uninstall -g sumo-agents (or delete the clone you built it from), and take out any `sumo hook` lines you added to a harness's hooks");
+  lines.push("last: npm uninstall -g sumo-agents (or delete the clone you built it from), and take out any `sumo hook` lines an older sumo had you add to Claude Code's settings");
   return lines;
 }

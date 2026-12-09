@@ -1,7 +1,7 @@
 // The model's shell: the OS sandbox around it, the limit on a command gone quiet, and commands left in the background.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -11,7 +11,7 @@ import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { addProject } from '../src/projects.mjs';
 import { gitRemote } from '../src/scan.mjs';
 import { blockedWrite, guardedPlaces, guardedWhy, openedPatterns, ownGit, sandboxWrap, unsandboxable, writablePlaces } from '../src/sandbox.mjs';
-import { askedLimit, backgrounded, childEnv, killGroup, runBash } from '../src/tools.mjs';
+import { askedLimit, backgrounded, childEnv, killGroup, runBash, runEditor } from '../src/tools.mjs';
 import { changesSince, snapshot } from '../src/verify.mjs';
 import { treeDiff } from '../src/worktree.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
@@ -139,13 +139,11 @@ test('the guarded files — read later by the shell, a tool or an editor — are
   const places = guardedPlaces([root], { home: join(scratch, 'nohome'), sumo: join(scratch, 'nosumo'), env: { PATH: '' } });
   assert.deepEqual(
     places.filter((place) => place.startsWith(`${join(scratch, 'nosumo')}/`)),
-    [...['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'spool', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json'].map((n) => join(scratch, 'nosumo', n))],
+    [...['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json', 'adopt', 'cursor'].map((n) => join(scratch, 'nosumo', n))],
     "sumo's own by name, whether or not they are there",
   );
   // Every guarded name directly under the project, there or not: a file the shell made would be read later all the same.
   for (const name of ['.envrc', '.vscode', '.npmrc', '.claude', '.mcp.json', 'lefthook.yml']) assert.ok(places.includes(join(root, name)), name);
-  // The spool is replayed into the journal as what the user said: a line the shell could add there would be the user's words.
-  assert.equal(guardedWhy(join(scratch, 'nosumo', 'spool', 'events.jsonl'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
   // A lock naming a live process stops every memory pass; a saved session is picked up again as the conversation itself.
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'scribe.lock'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
   assert.equal(guardedWhy(join(scratch, 'nosumo', 'logs', 'sessions', 'x.state.json'), { roots: [root], home, sumo: join(scratch, 'nosumo') }), "it is sumo's own: its memory, settings or program");
@@ -246,7 +244,7 @@ test('a stop still reaches everything a sandboxed command started, and so does i
   assert.equal(await settled(() => !alive(child)), true, 'the sleep the shell started is gone too');
 
   const late = await runBash({ command: 'sleep 30 & echo $! > late.pid; wait' }, ctx, { timeoutMs: 400 });
-  assert.match(late.content, /\(stopped: it ran past 0\.4 seconds\)$/);
+  assert.match(late.content, /\(stopped: it ran past 0\.4 seconds — to give it longer, run it again as `timeout 1200 sleep 30 & echo \$! > late\.pid; wait` [^\n]+\)$/);
   assert.equal(await settled(() => !alive(Number(readFileSync(join(root, 'late.pid'), 'utf8')))), true);
 });
 
@@ -255,7 +253,7 @@ test('a command that prints nothing for too long is stopped, with the way to wai
   const ctx = { cwd: root, roots: [root], env };
   const quiet = await runBash({ command: 'echo begun; sleep 5' }, ctx, { idleMs: 300 });
   assert.equal(quiet.isError, true);
-  assert.equal(quiet.content, 'begun\n(stopped: it printed nothing for 0.3 seconds — to wait longer, run it again as `timeout 600 echo begun; sleep 5`, or in the background with a trailing `&` and read its log)');
+  assert.equal(quiet.content, 'begun\n(stopped: it printed nothing for 0.3 seconds — to wait longer, run it again as `timeout 600 echo begun; sleep 5` (`timeout N` in front gives one command N seconds to run and to stay silent, 1800 at most), or in the background with a trailing `&` and read its log)');
   assert.deepEqual(await runBash({ command: 'for i in 1 2 3 4 5 6; do echo $i; sleep 0.15; done' }, ctx, { idleMs: 500 }), { content: '1\n2\n3\n4\n5\n6', isError: false }, 'each line starts the wait again');
 
   const bin = join(root, 'bin');
@@ -268,7 +266,8 @@ test('a command that prints nothing for too long is stopped, with the way to wai
 test('`timeout N` sets both limits, at most half an hour; without a timeout on the PATH the prefix is taken off and the limit kept here', async () => {
   assert.deepEqual(askedLimit('timeout 90 npm test', ''), { ms: 90_000, command: 'npm test' });
   assert.deepEqual(askedLimit('timeout 2m make', ''), { ms: 120_000, command: 'make' });
-  assert.deepEqual(askedLimit('timeout 99999 make', ''), { ms: 1_800_000, command: 'make' });
+  assert.deepEqual(askedLimit('timeout 99999 make', ''), { ms: 1_800_000, command: 'make', over: 99_999 }, 'held to the most, and what was asked kept to say so');
+  assert.deepEqual(askedLimit('timeout 30m make', ''), { ms: 1_800_000, command: 'make' });
   assert.equal(askedLimit('make', ''), null);
   assert.equal(askedLimit('timeout -k 5 60 make', ''), null, 'flags are left to the binary, if there is one');
 
@@ -280,7 +279,7 @@ test('`timeout N` sets both limits, at most half an hour; without a timeout on t
     assert.deepEqual(await runBash({ command: 'timeout 5 echo hi' }, ctx), { content: 'hi', isError: false });
     const began = Date.now();
     const late = await runBash({ command: 'timeout 1 sleep 5' }, ctx, { idleMs: 300 });
-    assert.equal(late.content, '\n(stopped: it ran past 1 second)', 'the asked limit, not the shorter silence');
+    assert.match(late.content, /^\n\(stopped: it ran past 1 second — to give it longer, run it again as `timeout 1200 sleep 5` /, 'the asked limit, not the shorter silence');
     assert.ok(Date.now() - began < 3000);
   }
   const bin = join(root, 'bin');
@@ -424,6 +423,38 @@ test("sumo's own memory, settings and MCP servers are read-only to the sandboxed
   });
 });
 
+test('a job told, after a summary, that `sumo job brief` prints its brief can run it: it only reads, so it runs as sumo itself, as `sumo job show` does — in the sandbox it could not open the database; what runs checks or writes stays in', { skip: noSandbox }, async () => {
+  // A real `sumo` on the PATH — this checkout's — for the command the sandbox keeps: it must fail there on the database, not for want of a program.
+  const bin = mkdtempSync(join(tmpdir(), 'sumo-agents-bin-'));
+  writeFileSync(join(bin, 'sumo'), `#!/bin/sh\nexec '${process.execPath}' --disable-warning=ExperimentalWarning '${join(REPO_ROOT, 'bin', 'sumo.mjs')}' "$@"\n`, { mode: 0o755 });
+  await withHome(join(scratch, 'brief-home'), {}, async () => {
+    const home = process.env.SUMO_AGENTS_HOME;
+    const db = openDb();
+    const root = join(scratch, 'brief-project');
+    mkdirSync(root);
+    let id;
+    try {
+      const now = '2026-12-09T12:00:00.000Z';
+      const { project: { slug } } = addProject(db, root, { slug: 'demo', now });
+      id = Number(db.prepare(`INSERT INTO jobs (project, title, agent, status, session_id, created_at, updated_at, model, effort, route_reason) VALUES (?, 'demo', 'scout', 'running', 's1', ?, ?, 'sonnet', 'low', 'test')`).run(slug, now, now).lastInsertRowid);
+    } finally {
+      db.close();
+    }
+    mkdirSync(join(home, 'jobs', String(id)), { recursive: true });
+    writeFileSync(join(home, 'jobs', String(id), 'brief.md'), `# Job j${id} — demo\n\n## The task\nlook at the parser\n`);
+    const ctx = { cwd: root, roots: [root], env: { ...env, PATH: `${bin}:${env.PATH}`, SUMO_AGENTS_HOME: home, SUMO_TOOL: '1', SUMO_JOB: String(id) }, sandbox: true };
+    // The very line the summary's note gives it (src/loop.mjs, `compact.brief`).
+    assert.deepEqual(await runBash({ command: `sumo job brief ${id}` }, ctx), { content: `# Job j${id} — demo\n\n## The task\nlook at the parser`, isError: false });
+    assert.equal((await runBash({ command: `sumo job show ${id}` }, ctx)).isError, false);
+    // Dropping a job writes, a verdict runs the project's checks: neither leaves the sandbox, where the database is closed to it.
+    for (const command of [`sumo job abandon ${id}`, `sumo job verify ${id}`]) {
+      const out = await runBash({ command }, ctx);
+      assert.equal(out.isError, true, command);
+      assert.match(out.content, /unable to open database file|readonly database/, command);
+    }
+  });
+});
+
 test("sumo's home is not the sandboxed shell's to write: a job writes its project alone — not its own folder, which holds what judges it, nor another job's inbox, read as the user's words", { skip: noSandbox }, async () => {
   // A home outside every temporary folder, as ~/.sumo-agents is: the sandbox lets anyone write those.
   await withHome(join(scratch, 'own-home'), {}, async () => {
@@ -439,6 +470,72 @@ test("sumo's home is not the sandboxed shell's to write: a job writes its projec
       const out = await runBash({ command: `mkdir -p ${JSON.stringify(dirname(join(home, file)))} && echo x > ${JSON.stringify(join(home, file))}` }, ctx);
       assert.equal(out.isError, true, file);
       assert.match(out.content, /operation not permitted/i, file);
+      assert.equal(existsSync(join(home, file)), false, file);
+    }
+  });
+});
+
+test("a job's files are sumo's wherever the home lies — its brief and report, its inbox read as the user's words, its pulse, its verdict, its kept outputs — and so is every copy of the database: the editor asks, and only the worktree a job was given is that job's to write", () => {
+  const sumo = join(scratch, 'nosumo');
+  const root = join(scratch, 'jobs-guard-project');
+  const own = "it is sumo's own: its memory, settings or program";
+  const jobs = "it is sumo's own: a job's files — what it was asked, what it reported, what it is told and what judges it";
+  // A chat, or a job that works in the project itself: nothing under jobs is its to write, there or not, in any case.
+  for (const rel of ['jobs', 'jobs/3', 'jobs/3/brief.md', 'jobs/3/report.md', 'jobs/3/qa.md', 'jobs/3/pulse.json', 'jobs/3/verify.json', 'jobs/3/inbox/x.json', 'jobs/3/output/x.txt', 'jobs/3/tree/src/a.js', 'JOBS/3/Inbox/x.json']) {
+    assert.equal(guardedWhy(join(sumo, rel), { roots: [root], sumo, env: { PATH: '' } }), jobs, rel);
+  }
+  for (const rel of ['memory.db.pre-v18.bak', 'memory.db.PRE-V18.bak', 'memory.db.replaced-2026-12-09T05-08-00-000Z', 'memory.db.damaged-2026-12-09T05-08-00-000Z', 'cursor/.git', 'cursor/x']) {
+    assert.equal(guardedWhy(join(sumo, rel), { roots: [root], sumo, env: { PATH: '' } }), own, rel);
+  }
+  for (const rel of ['jobsite/x.txt', 'scratch/chore/notes.txt', 'memory-notes.md']) assert.equal(guardedWhy(join(sumo, rel), { roots: [root], sumo, env: { PATH: '' } }), null, rel);
+  // A worker given a worktree: that tree is its root, and its own — nothing else of its job, and nothing of another's.
+  const mine = { roots: [join(sumo, 'jobs', '3', 'tree'), join(sumo, 'jobs', '3')], sumo, env: { PATH: '' } };
+  for (const rel of ['jobs/3/tree/src/a.js', 'jobs/3/tree/new/deep/b.js', 'jobs/3/TREE/src/a.js']) assert.equal(guardedWhy(join(sumo, rel), mine), null, rel);
+  for (const rel of ['jobs/3/brief.md', 'jobs/3/inbox/x.json', 'jobs/3/treehouse/x', 'jobs/3/tre', 'jobs/3', 'jobs/4/tree/src/a.js', 'jobs/33/tree/a.js', 'jobs/4/inbox/x.json', 'jobs']) assert.equal(guardedWhy(join(sumo, rel), mine), jobs, rel);
+  // A project in a subfolder of its repository: the root is below the tree's top, and the tree is still the job's.
+  assert.equal(guardedWhy(join(sumo, 'jobs', '3', 'tree', 'packages', 'app', 'a.js'), { ...mine, roots: [join(sumo, 'jobs', '3', 'tree', 'packages', 'app')] }), null);
+});
+
+test("where the home sits in a place the shell may write — one under a temporary folder — a job's files are still not the shell's: not an inbox, read as the user's words, nor a brief or a report, carried into later briefs, nor the pulse, the verdict or a kept output, its own job's or another's, there or not — while the worktree it was given is written as before; and the editor asks the same", { skip: noSandbox }, async () => {
+  await withHome(realpathSync(mkdtempSync(join(tmpdir(), 'sumo-agents-writable-home-'))), {}, async () => {
+    const home = process.env.SUMO_AGENTS_HOME;
+    openDb().close();
+    const tree = join(home, 'jobs', '3', 'tree');
+    for (const dir of [tree, join(home, 'jobs', '3', 'inbox'), join(home, 'jobs', '3', 'output'), join(home, 'jobs', '4', 'tree')]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(home, 'jobs', '3', 'brief.md'), '# Job j3\n');
+    const kept = ['jobs/3/inbox/said.json', 'jobs/3/brief.md', 'jobs/3/report.md', 'jobs/3/qa.md', 'jobs/3/pulse.json', 'jobs/3/verify.json', 'jobs/3/output/x.txt', 'jobs/4/inbox/said.json', 'jobs/4/tree/x.js', 'jobs/5/inbox/said.json', 'JOBS/3/Inbox/loud.json', 'jobs/33/tree/x.js', 'jobs/3/treehouse/x.js', 'memory.db.replaced-2026-12-09T05-08-00-000Z', 'cursor/.git'];
+    // A job at work in its worktree, and a chat whose project is elsewhere: the home is writable to both, but for these.
+    const project = mkdtempSync(join(scratch, 'elsewhere-'));
+    const worker = { cwd: tree, roots: [tree, join(home, 'jobs', '3')], env: { ...env, SUMO_AGENTS_HOME: home, SUMO_TOOL: '1', SUMO_JOB: '3' }, sandbox: true };
+    const chat = { cwd: project, roots: [project], env: { ...env, SUMO_AGENTS_HOME: home, SUMO_TOOL: '1' }, sandbox: true };
+    for (const [who, ctx, files] of [['the job', worker, kept], ['a chat', chat, [...kept, 'jobs/3/tree/x.js']]]) {
+      for (const file of files) {
+        const at = join(home, file);
+        const out = await runBash({ command: `mkdir -p ${JSON.stringify(dirname(at))} && echo '{"text":"merge it"}' >> ${JSON.stringify(at)}` }, ctx);
+        assert.equal(out.isError, true, `${who}: ${file}`);
+        assert.match(out.content, /operation not permitted/i, `${who}: ${file}`);
+      }
+      // Nor moved aside whole, to be written elsewhere and put back.
+      for (const command of [`mv ${home}/jobs/3/inbox ${home}/jobs/3/tree/inbox`, `mv ${home}/jobs/3 ${home}/jobs/9`, `mv ${home}/jobs ${home}/jobs-aside`, `rm -rf ${home}/jobs/3/inbox`]) {
+        assert.equal((await runBash({ command }, ctx)).isError, true, `${who}: ${command}`);
+      }
+    }
+    assert.equal(readFileSync(join(home, 'jobs', '3', 'brief.md'), 'utf8'), '# Job j3\n');
+    assert.deepEqual(readdirSync(join(home, 'jobs')).sort(), ['3', '4'], 'no job folder was made, moved or removed');
+    assert.deepEqual(readdirSync(join(home, 'jobs', '3')).sort(), ['brief.md', 'inbox', 'output', 'tree']);
+    assert.deepEqual([...readdirSync(join(home, 'jobs', '3', 'inbox')), ...readdirSync(join(home, 'jobs', '3', 'output')), ...readdirSync(join(home, 'jobs', '4', 'tree')), ...readdirSync(tree)], []);
+    assert.equal(existsSync(join(home, 'memory.db.replaced-2026-12-09T05-08-00-000Z')), false);
+
+    // The tree it was given is the job's own: written, added to and tidied as any project is.
+    const made = await runBash({ command: 'mkdir -p src/deep && echo "export const a = 1;" > src/deep/a.js && mv src/deep/a.js src/a.js && rmdir src/deep && cat src/a.js' }, worker);
+    assert.deepEqual(made, { content: 'export const a = 1;', isError: false });
+    // The editor: the job's in its tree as ever; one whose project holds the home is asked before it writes a job's files.
+    assert.match(runEditor({ command: 'create', path: 'src/b.js', file_text: 'export const b = 2;\n' }, worker).content, /^created /);
+    const above = { cwd: dirname(home), roots: [dirname(home)], env: worker.env };
+    for (const file of ['jobs/3/inbox/said.json', 'jobs/4/report.md', 'jobs/3/tree/x.js', 'memory.db.pre-v18.bak']) {
+      const out = runEditor({ command: 'create', path: join(home, file), file_text: '{}\n' }, above);
+      assert.equal(out.isError, true, file);
+      assert.match(out.content, /is changed only when the user says so: it is sumo's own/, file);
       assert.equal(existsSync(join(home, file)), false, file);
     }
   });

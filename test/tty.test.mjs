@@ -14,18 +14,18 @@ const off = styles(false);
 describe('the chat terminal rendering', () => {
   it('turns markdown marks into weight and indent, and leaves plain text alone when colour is off', () => {
     assert.equal(renderLine('## Title', on), '\x1b[1mTitle\x1b[22m');
-    assert.equal(renderLine('- **Do this.** run `sumo x`', off), '  • Do this. run sumo x');
-    assert.equal(renderLine('2. second', off), '  2. second');
+    assert.equal(renderLine('- **Do this.** run `sumo x`', off), '• Do this. run sumo x', 'a list stands at the margin of the paragraph over it');
+    assert.equal(renderLine('2. second', off), '2. second');
     assert.equal(renderLine('nothing special', off), 'nothing special');
   });
 
   it('wraps long lines at the width, measuring only what is visible, with a hanging indent under bullets', () => {
     assert.equal(wrap('aaa bbb ccc ddd', 7), 'aaa bbb\nccc ddd');
     assert.equal(wrap(`${on.bold('aaa')} bbb ccc`, 7), `${on.bold('aaa')} bbb\nccc`, 'escape codes take no width');
-    assert.equal(renderLine('- one two three four five', off, { width: 14 }), '  • one two\n    three four\n    five');
+    assert.equal(renderLine('- one two three four five', off, { width: 14 }), '• one two\n  three four\n  five');
     // Left whole, the screen breaks it anyway — at the edge of its box, under nothing: cut here, it goes on under its indent.
     assert.equal(renderLine('x'.repeat(25), off, { width: 10 }), 'xxxxxxxxxx\nxxxxxxxxxx\nxxxxx', 'a word longer than the width is cut at the edge');
-    assert.equal(renderLine(`- see ${'y'.repeat(20)} now`, off, { width: 14 }), '  • see\n    yyyyyyyyyy\n    yyyyyyyyyy\n    now', 'and goes on under the item it is in');
+    assert.equal(renderLine(`- see ${'y'.repeat(20)} now`, off, { width: 14 }), '• see\n  yyyyyyyyyyyy\n  yyyyyyyy now', 'and goes on under the item it is in');
     assert.equal(wrap(`a ${on.bold('b'.repeat(12))}`, 8), `a\n${on.bold('bbbbbbbb\n\x1b[1mbbbb')}`, 'a colour code takes no room in a cut, and the style goes on in the next row');
     assert.equal(renderLine('  // a comment that is long', off, { width: 20, fence: true }), '  // a comment that\n  is long', 'a code line goes on at its own indent');
     assert.equal(renderLine('  // a comment that is long', off, { width: 20, fence: true, whole: true }), '  // a comment that is long', 'whole, it is left for the terminal to wrap');
@@ -41,7 +41,10 @@ describe('the chat terminal rendering', () => {
       ['\n', false],
       // One line, however long: a terminal that wrapped it joins it again on a copy; one broken here would paste as two commands.
       ['npm test -- --reporter=spec --test-name-pattern="release"\n', true],
-      ['  • in a list:\n', false],
+      ['\n', false],
+      ['• in a list:\n', false],
+      // Code stands a row apart from what is over it, whether or not the reply left one.
+      ['\n', false],
       // A block in a list item loses its fence's indent, as Markdown reads it: what is copied is the code, not the item's indent.
       ['make\n', true],
       ['  install\n', true],
@@ -52,10 +55,10 @@ describe('the chat terminal rendering', () => {
     const out = [];
     const r = createRenderer((t) => out.push(t), off);
     r.write('- one\n- tw');
-    assert.deepEqual(out, ['  • one\n'], 'a partial line is held back');
+    assert.deepEqual(out, ['• one\n'], 'a partial line is held back');
     r.write('o\n```\ncode **not bold**\n```\ntail');
     r.flush();
-    assert.equal(out.join(''), '  • one\n  • two\ncode **not bold**\ntail');
+    assert.equal(out.join(''), '• one\n• two\n\ncode **not bold**\n\ntail', 'code a row apart from the list over it and the words under it');
   });
 
   it('shows the memory block without its tags, in spaced sections, with labels bold and questions yellow', () => {
@@ -211,7 +214,7 @@ describe('the chat terminal rendering', () => {
     assert.deepEqual(out, ['before\n'], 'rows wait for the rest of the table');
     assert.match(r.tail, /│ alpha │/, 'the screen can show the table as far as it has got');
     r.write('| b | 200 |\nafter\n');
-    assert.equal(out.join(''), 'before\n┌───────┬───────┐\n│ Name  │ Count │\n├───────┼───────┤\n│ alpha │     1 │\n│ b     │   200 │\n└───────┴───────┘\nafter\n');
+    assert.equal(out.join(''), 'before\n\n┌───────┬───────┐\n│ Name  │ Count │\n├───────┼───────┤\n│ alpha │     1 │\n│ b     │   200 │\n└───────┴───────┘\n\nafter\n', 'a row over the table and under it, though the reply left none');
 
     const last = [];
     const end = createRenderer((t) => last.push(t), off, { width: 60 });
@@ -224,7 +227,7 @@ describe('the chat terminal rendering', () => {
     const out = [];
     const r = createRenderer((t) => out.push(t), off, { width: 60 });
     r.write('| just | pipes |\nnext\n```\n| a | b |\n|---|---|\n```\n');
-    assert.equal(out.join(''), '| just | pipes |\nnext\n| a | b |\n|---|---|\n');
+    assert.equal(out.join(''), '| just | pipes |\nnext\n\n| a | b |\n|---|---|\n');
 
     const narrow = [];
     const n = createRenderer((t) => narrow.push(t), off, { width: 30 });
@@ -317,16 +320,17 @@ describe('the markdown a model writes', () => {
   });
 
   it('draws every kind of bullet, and a task list as boxes ticked or not', () => {
-    assert.equal(rendered('+ plus\n- [ ] open\n- [x] done\n* [X] also done'), '  • plus\n  ☐ open\n  ☑ done\n  ☑ also done');
+    assert.equal(rendered('+ plus\n- [ ] open\n- [x] done\n* [X] also done'), '• plus\n☐ open\n☑ done\n☑ also done');
   });
 
   it('keeps a line that continues a list item under its text, not under the marker', () => {
-    assert.equal(rendered('1. first\n   more of the first\n- bullet\n  more of the bullet\nback out'), '  1. first\n     more of the first\n  • bullet\n    more of the bullet\nback out');
-    assert.equal(rendered('10. tenth\n    more of it'), '  10. tenth\n      more of it');
+    assert.equal(rendered('1. first\n   more of the first\n- bullet\n  more of the bullet\nback out'), '1. first\n   more of the first\n• bullet\n  more of the bullet\nback out');
+    assert.equal(rendered('10. tenth\n    more of it'), '10. tenth\n    more of it');
+    assert.equal(renderLine('- [ ] a task whose words wrap', styles(false, { plain: true }), { width: 16 }), '[ ] a task whose\n    words wrap', 'under its words whatever the marker\'s width: plain, a task\'s box is three columns');
   });
 
   it('marks a quote and still reads the marks inside it, and colours a code block in the language it names', () => {
-    assert.equal(rendered('> a **bold** claim'), '  │ a bold claim');
+    assert.equal(rendered('> a **bold** claim'), '│ a bold claim');
     assert.equal(rendered('```js\nconst x = 1;\n```'), 'const x = 1;\n', 'the code alone: no frame, no indent');
     const lit = [];
     const coloured = createRenderer((t) => lit.push(t), styles(true));
@@ -514,7 +518,7 @@ describe('code, links and tables, as a reader wants them', () => {
     const out = [];
     const r = createRenderer((t) => out.push(t), on);
     r.write('```ts\nlet a = 1;\n```\nlet a = 1;\n');
-    assert.equal(out.join(''), '\x1b[35mlet\x1b[39m a = \x1b[33m1\x1b[39m;\nlet a = 1;\n', 'inside the block only');
+    assert.equal(out.join(''), '\x1b[35mlet\x1b[39m a = \x1b[33m1\x1b[39m;\n\nlet a = 1;\n', 'inside the block only');
   });
 
   it('makes an address a link the terminal opens, cut in two where it is wrapped and still one link each side; a pager gets none', () => {
@@ -609,6 +613,52 @@ describe('what a call came back with, on the screen', () => {
     assert.ok(line.text.length <= 400, `${line.text.length} characters`);
     assert.match(line.text, / …$/);
     assert.equal(toolView(call, { content: long, isError: false }, { full: true }).lines[0].text, long, 'in full, all of it');
+  });
+});
+
+describe('the rows between a reply\'s blocks', () => {
+  it('are the same however the reply arrives: over a few hundred replies cut into chunks at random, what is written is what the whole reply writes, never two blank rows or one at either end, every row inside the width, and a blank row drawn over the line still arriving is the row then written', () => {
+    // A generator with a seed, so a failure can be run again; its high bits, since the low ones of this kind repeat within a few draws.
+    let seed = 20261208;
+    const random = (n) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+      return (seed >>> 16) % n;
+    };
+    const table = '| Key | What it does |\n|---|---|\n| esc | stops the turn that is running now |\n| tab | completes a name |';
+    const blocks = ['', '', '', 'A paragraph of several words that wraps in a narrow window.', 'Another.', '# Title', '## A heading', '- a bullet that goes on for a while', '- another', '  - nested', '  more of the item', '1. first', '2. second', '10. tenth', '- [ ] to do', '> quoted words that go on', '---', '```js\nconst a = 1;\n\n  return a;\n```', '```\nplain\n```', table, '   ', '-', '42', '**bold** to start'];
+    for (let n = 0; n < 300; n++) {
+      const reply = Array.from({ length: 1 + random(12) }, () => blocks[random(blocks.length)]).join('\n') + (random(3) === 0 ? '' : '\n'.repeat(1 + random(3)));
+      const width = [20, 37, 77][random(3)];
+      for (const s of [off, styles(false, { plain: true })]) {
+        const whole = [];
+        const all = createRenderer((t) => whole.push(t), s, { width });
+        all.write(reply);
+        all.flush();
+        const rows = whole.join('').replace(/\n$/, '').split('\n');
+        const said = `seed 20261208, reply ${n}, width ${width}:\n${reply}\n— drawn —\n${rows.join('\n')}`;
+        assert.doesNotMatch(whole.join(''), /\n\n\n|^\n/, `two blank rows, or one at the top — ${said}`);
+        assert.ok(!whole.join('').endsWith('\n\n'), `a blank row at the end — ${said}`);
+        for (const row of rows) assert.ok(visible(row) <= width, `a row of ${visible(row)} — ${said}`);
+
+        const parts = [];
+        const live = createRenderer((t) => parts.push(t), s, { width });
+        // A blank row drawn over what is arriving, and how much had been written when it was: it stays until something
+        // is written, and what is written then begins with it.
+        let over = null;
+        for (let at = 0; at < reply.length; ) {
+          const to = Math.min(reply.length, at + 1 + random(9));
+          live.write(reply.slice(at, to));
+          at = to;
+          const tail = live.tail;
+          for (const row of tail.split('\n')) assert.ok(visible(row) <= width, `a row of ${visible(row)} in what is still arriving — ${said}`);
+          if (over !== null && parts.length > over.written) assert.equal(parts[over.written], '\n', `the blank row drawn over ${JSON.stringify(over.tail)} was not written — ${said}`);
+          else if (over !== null) assert.ok(tail.startsWith('\n'), `the blank row drawn over ${JSON.stringify(over.tail)} went away, at ${JSON.stringify(tail)} — ${said}`);
+          over = tail.startsWith('\n') ? { written: parts.length, tail } : null;
+        }
+        live.flush();
+        assert.equal(parts.join(''), whole.join(''), `cut into chunks it is drawn otherwise — ${said}`);
+      }
+    }
   });
 });
 

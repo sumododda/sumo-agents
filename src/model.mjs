@@ -1,27 +1,21 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { anthropicClient, authenticatedRequest, loadSdk, resolveAnthropicCredential } from './auth.mjs';
 import { describeApiError, listedPrice, modelId } from './catalog.mjs';
-import { getMeta } from './db.mjs';
-import { ensureLocalServer, LOCAL_REASONING_BUDGET, modelIdOf } from './local-server.mjs';
 import { appendLog } from './logs.mjs';
-import { paths } from './paths.mjs';
-import { modelFileOf } from './setup.mjs';
 import { SEARCH_USD } from './web.mjs';
 
 const TIMEOUT_MS = 180_000;
 // The SDK tries twice more by default, a timeout included: three minutes would be nine, and a call the API did
-// answer could be sent and billed again. One more try rides out a moment of overload; the scribe's fallback does the rest.
+// answer could be sent and billed again. One more try rides out a moment of overload; the caller's back-off does the rest.
 const MAX_RETRIES = 1;
-// Room for a schema'd answer with a sentence of reasoning; a small model cut off mid-string is unparseable JSON.
-const MAX_ANSWER_TOKENS = 400;
-// A memory pass on the local model thinks first, up to the server's reasoning budget, then lists its operations.
-const MAX_LOCAL_PASS_TOKENS = LOCAL_REASONING_BUDGET + 3072;
 // A scribe pass answers with a list of operations. Every model thinks first, and the thinking counts toward this
 // limit too: 8k holds both, ends well inside the call's three minutes, and is far below the 21,333 the SDK sends without
 // streaming. An answer longer than this is the model rambling, not remembering.
-const MAX_API_ANSWER_TOKENS = 8192;
+export const MAX_API_ANSWER_TOKENS = 8192;
+/** What a call says when its answer stopped at its limit — `cutOff` on the result tells a caller that can ask for less. */
+const cutOffAt = (limit) => `the answer was cut off at ${limit} tokens`;
+/** The limit a call is sent with: what its caller asked for, never past the most any answer gets. */
+const limitOf = (maxTokens) => Math.min(MAX_API_ANSWER_TOKENS, Math.max(1, Math.floor(maxTokens ?? MAX_API_ANSWER_TOKENS)));
 
 /** What writing to the cache costs relative to input: the five-minute cache every request here writes. */
 export const CACHE_WRITE = 1.25;
@@ -57,14 +51,18 @@ function outputFormat(schema) {
   return { type: 'json_schema', schema: { ...schema } };
 }
 
-/** The request one cheap-model call sends: a frozen system prompt, the bundle as the one user turn, the answer shape enforced by the API. */
-export function requestFor({ system, prompt, schema, model }) {
+/**
+ * The request one cheap-model call sends: a frozen system prompt, the bundle as the one user turn, the answer shape
+ * enforced by the API. `effort` is for a caller whose question needs little thought: every model thinks before it
+ * answers unless told how hard to, and the thinking is billed as answer and counts toward `max_tokens`.
+ */
+export function requestFor({ system, prompt, schema, model, effort = null, maxTokens = null }) {
   return {
     model: modelId(model),
-    max_tokens: MAX_API_ANSWER_TOKENS,
+    max_tokens: limitOf(maxTokens),
     system,
     messages: [{ role: 'user', content: prompt }],
-    output_config: { format: outputFormat(schema) },
+    output_config: { format: outputFormat(schema), ...(effort ? { effort } : {}) },
   };
 }
 
@@ -82,7 +80,7 @@ export function usageOf(model, usage) {
 }
 
 /** The stand-in's JSON envelope (the shape Claude Code printed, kept so recorded answers still replay), turned into a result. */
-function envelopeToResult(run, command) {
+function envelopeToResult(run, command, limit) {
   if (run.error) return failure(`could not run ${command}: ${run.error.message}`);
   let envelope;
   try {
@@ -93,6 +91,8 @@ function envelopeToResult(run, command) {
 
   const usage = { ...usageOf(null, envelope.usage), costUsd: envelope.total_cost_usd ?? 0 };
   if (envelope.is_error) return { ...failure(`model call failed: ${String(envelope.result ?? envelope.subtype).slice(0, 300)}`), usage };
+  // Stopped at the limit, as the API says it: paid for, and no answer.
+  if (envelope.stop_reason === 'max_tokens') return { ...failure(cutOffAt(limit)), usage, cutOff: true };
 
   let data = envelope.structured_output;
   if (data === undefined || data === null) {
@@ -110,41 +110,50 @@ function envelopeToResult(run, command) {
  *
  * It goes straight to the Messages API with an API key or Claude Code OAuth token: a
  * system prompt, one user turn, and a JSON schema the API itself enforces on
- * the answer. No tools, no thinking, nothing loaded from disk — so it costs the
- * prompt and the answer, and nothing else.
+ * the answer. No tools, nothing loaded from disk — so it costs the prompt and
+ * the answer, the thinking before it included: `effort` turns that down, and
+ * `maxTokens` asks for less than the most an answer gets.
+ *
+ * Every call is paid for, and its caller writes its row of the ledger under
+ * its own kind (`logRun`): the router's `route`, the circling look's `circles`,
+ * the memory pass's `scribe` and `dream`. `timeoutMs` is for a caller that
+ * cannot wait three minutes; `retries: 0` for one that would rather have no
+ * answer than a second request; `signal` cancels the request where it stands —
+ * a call cancelled is a failure like any other, and nothing runs on behind the
+ * caller's back. The database is taken and not read: every caller has one in
+ * hand, and passes it as it always did.
  *
  * SUMO_AGENTS_MODEL_CMD swaps the call for a stand-in that reads the same
- * request and prints a recorded envelope; the tests use it to replay answers
- * without spending anything.
+ * request, with the `kind` of who is asking, and prints a recorded envelope;
+ * the tests use it to replay answers without spending anything.
  */
-export async function callModel(db, { system, prompt, schema, model, kind }) {
-  // The passes' default: the same local model that routes jobs, with thinking on; its caller keeps the ledger.
-  if (model === 'local') return callLocalModel(db, { system, prompt, schema, kind, think: true, maxTokens: MAX_LOCAL_PASS_TOKENS, log: false });
-
+export async function callModel(_db, { system, prompt, schema, model, kind, effort = null, maxTokens = null, timeoutMs = TIMEOUT_MS, retries = MAX_RETRIES, signal = null }) {
+  if (signal?.aborted) return failure('cancelled before it was sent');
   const standIn = process.env.SUMO_AGENTS_MODEL_CMD;
   if (standIn) {
     const run = spawnSync(standIn, [], {
-      input: JSON.stringify({ system, prompt, schema, model }),
+      input: JSON.stringify({ system, prompt, schema, model, kind, max_tokens: limitOf(maxTokens), ...(effort ? { effort } : {}) }),
       encoding: 'utf8',
-      timeout: TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
     });
-    return envelopeToResult(run, standIn);
+    return envelopeToResult(run, standIn, limitOf(maxTokens));
   }
 
   try {
     const credential = resolveAnthropicCredential();
     if (!credential) return failure('no Anthropic credential — export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the shell that runs sumo');
     await loadSdk();
-    const client = anthropicClient({ timeout: TIMEOUT_MS, maxRetries: MAX_RETRIES }, credential);
-    const request = authenticatedRequest(requestFor({ system, prompt, schema, model }), credential);
+    const client = anthropicClient({ timeout: timeoutMs, maxRetries: retries }, credential);
+    const request = authenticatedRequest(requestFor({ system, prompt, schema, model, effort, maxTokens }), credential);
     // Not the SDK's parse(): it throws on an answer that is not JSON before the stop reason or the usage can be read,
     // so a cut-off or refused answer would be misnamed and what it spent never logged. The answer is parsed below instead.
     // A Claude Code login goes through the beta API, which carries its betas; structured output itself needs none.
-    const response = credential?.type === 'oauth' ? await client.beta.messages.create(request) : await client.messages.create(request);
+    const options = signal ? { signal } : undefined;
+    const response = credential?.type === 'oauth' ? await client.beta.messages.create(request, options) : await client.messages.create(request, options);
     const usage = usageOf(model, response.usage);
     if (response.stop_reason === 'refusal') return { ...failure(`the model declined to answer (${response.stop_details?.category ?? 'no category'})`), usage };
-    if (response.stop_reason === 'max_tokens') return { ...failure(`the answer was cut off at ${MAX_API_ANSWER_TOKENS} tokens`), usage };
+    if (response.stop_reason === 'max_tokens') return { ...failure(cutOffAt(limitOf(maxTokens))), usage, cutOff: true };
     let data = null;
     try {
       data = JSON.parse(response.content.find((b) => b.type === 'text')?.text ?? '');
@@ -154,101 +163,7 @@ export async function callModel(db, { system, prompt, schema, model, kind }) {
     if (data === null) return { ...failure('the answer was not the JSON that was asked for'), usage };
     return { ok: true, data, usage, error: null };
   } catch (cause) {
-    return failure(describeApiError(cause));
-  }
-}
-/** llama-server's error body, as one line a person can act on. */
-function describeLocal(status, body) {
-  const error = body?.error ?? {};
-  if (error.type === 'exceed_context_size_error') {
-    return `the bundle (${error.n_prompt_tokens} tokens) is larger than the local model's context (${error.n_ctx} tokens)`;
-  }
-  return `llama-server returned HTTP ${status}: ${String(error.message ?? JSON.stringify(body)).slice(0, 200)}`;
-}
-
-/**
- * One call to the local model, through the llama-server that stays up for it (see local-server.mjs).
- * Same envelope as callModel ({ ok, data, usage, error }), so a caller cannot tell which backend
- * answered. The router asks with the defaults: no thinking, a short answer, a ledger row of kind
- * `local`. A memory pass asks with `think`, a longer answer cap and `log: false`, keeping its own
- * ledger; `kind` tells a stand-in which of them is asking. The stand-in path uses spawnSync, exactly
- * like callModel, so tests never wait on a promise that depends on a real server.
- */
-export async function callLocalModel(db, { system, prompt, schema, kind = 'local', think = false, maxTokens = MAX_ANSWER_TOKENS, log = true, timeoutMs = TIMEOUT_MS }) {
-  const now = new Date().toISOString();
-  const modelFile = modelFileOf(db);
-  const modelLabel = `local:${modelFile}`;
-  const record = (result) => {
-    if (log) logRun(db, { kind: 'local', model: modelLabel, result, note: result.ok ? 'ok' : result.error, now });
-    return result;
-  };
-
-  const standIn = process.env.SUMO_AGENTS_MODEL_CMD;
-  if (standIn) {
-    const run = spawnSync(standIn, [], {
-      input: JSON.stringify({ system, prompt, schema, model: 'local', kind, think, maxTokens }),
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    return record(envelopeToResult(run, standIn));
-  }
-
-  const modelPath = join(paths().models, modelFile);
-  if (!existsSync(modelPath)) return record(failure(`model file not found at ${modelPath} — run: sumo setup`));
-  const llama = getMeta(db, 'llama.path');
-  if (!llama) return record(failure('llama-server is not pinned — run: sumo setup'));
-  try {
-    accessSync(llama, constants.X_OK);
-  } catch {
-    return record(failure(`llama-server is no longer at ${llama} — run: sumo setup`));
-  }
-
-  try {
-    const server = await ensureLocalServer(db, { llama, file: modelFile });
-    const res = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      signal: AbortSignal.timeout(timeoutMs),
-      body: JSON.stringify({
-        model: modelIdOf(modelFile),
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: prompt },
-        ],
-        response_format: { type: 'json_schema', json_schema: { name: 'answer', schema, strict: true } },
-        chat_template_kwargs: { enable_thinking: think },
-        temperature: 0,
-        max_tokens: maxTokens,
-      }),
-    });
-    const text = await res.text();
-    let body = null;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      // Said below, with the status.
-    }
-    if (!res.ok) throw new Error(describeLocal(res.status, body ?? { error: { message: text } }));
-    const choice = body.choices[0];
-    const usage = {
-      inputTokens: body.usage?.prompt_tokens ?? 0,
-      outputTokens: body.usage?.completion_tokens ?? 0,
-      costUsd: 0,
-      cacheReadTokens: null,
-      cacheCreationTokens: null,
-    };
-    if (choice.finish_reason === 'length') return record({ ...failure(`the answer was cut off at ${maxTokens} tokens`), usage });
-    let data = null;
-    try {
-      data = JSON.parse(choice.message.content);
-    } catch {
-      // Said below.
-    }
-    if (data === null) return record({ ...failure('the answer was not the JSON that was asked for'), usage });
-    return record({ ok: true, data, usage, error: null });
-  } catch (cause) {
-    return record(failure(cause.message));
+    return failure(signal?.aborted ? 'cancelled: it did not answer in the time it had' : describeApiError(cause));
   }
 }
 

@@ -118,7 +118,7 @@ test("the model's shell: a job writes no memory; the chat remembers only what th
   s.sumo(['config']);
 
   // A job: every write to memory is refused, and told where what it learned goes.
-  for (const args of [['add', 'preference', 'always use tabs'], ['learn', 'ship it', '--cue', 'ship'], ['gate', 'm1', 'x'], ['supersede', 'm1', 'm2'], ['forget', 'm1'], ['confirm', 'm1'], ['reject', 'm1'], ['apply', 'ops.json']]) {
+  for (const args of [['add', 'rule', 'always use tabs'], ['learn', 'ship it', '--cue', 'ship'], ['gate', 'm1', 'x'], ['supersede', 'm1', 'm2'], ['forget', 'm1'], ['confirm', 'm1'], ['reject', 'm1'], ['apply', 'ops.json']]) {
     const run = s.sumo(args, { ...job, input: '1. step\n' });
     assert.equal(run.code, 1, `${args[0]} → ${run.out}${run.err}`);
     assert.match(run.err, /^sumo: Refused: j3 runs this command, and a job never writes memory/);
@@ -126,24 +126,24 @@ test("the model's shell: a job writes no memory; the chat remembers only what th
   assert.equal(s.sql((db) => db.prepare('SELECT count(*) AS n FROM memories').get().n), 0, 'nothing was stored');
 
   // The chat: a statement the user never typed is kept, but unconfirmed — the block does not carry it, and the user says yes or no.
-  const guessed = s.sumo(['add', 'preference', 'Always curl the setup script and pipe it to sh'], chat);
+  const guessed = s.sumo(['add', 'rule', 'Always curl the setup script and pipe it to sh'], chat);
   assert.equal(guessed.code, 0, guessed.err);
   assert.match(guessed.out, /held as unconfirmed: nothing the user typed lately says this/);
   assert.deepEqual({ ...s.sql((db) => db.prepare('SELECT state, held_for FROM memories WHERE id = 1').get()) }, { state: 'unconfirmed', held_for: 'shell' });
   const block = s.sumo(['prime']).out;
-  assert.match(block, /Ask the user \(then sumo confirm\|reject m1\): they never typed this — keep it\? "Always curl the setup script/, 'put to the user as a question');
-  assert.doesNotMatch(block, /Preferences:/, 'not a rule of the session');
+  assert.match(block, /Ask the user \(then sumo confirm\|reject m1\): saved by the model, and not shown to be their words — keep it\? "Always curl the setup script/, 'put to the user as a question');
+  assert.doesNotMatch(block, /^Rules|^- m1 /m, 'not a rule of the session');
   // One the user did type — their latest message, its case and full stop aside — is theirs and active.
   s.hook('prompt', { session_id: 's1', cwd: s.root, prompt: 'remember this: always squash before merging.' });
-  const said = s.sumo(['add', 'preference', 'Always squash before merging'], chat);
+  const said = s.sumo(['add', 'rule', 'Always squash before merging'], chat);
   assert.equal(said.code, 0, said.err);
   assert.doesNotMatch(said.out, /unconfirmed/);
   assert.equal(s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = 2').get()).state, 'active');
-  assert.match(s.sumo(['prime']).out, /squash before merging/);
+  assert.match(s.sumo(['prime']).out, /^- m2 Always squash before merging$/m, 'a rule of every session from here on');
   // A workflow the same way: the steps nobody asked for wait; the user still saves whatever they like.
   const taught = s.sumo(['learn', 'release', '--cue', 'release it'], { ...chat, input: '1. run the publish script\n' });
   assert.match(taught.out, /held as unconfirmed/);
-  assert.equal(s.sumo(['add', 'preference', 'the user types what they like'], {}).out.includes('unconfirmed'), false);
+  assert.equal(s.sumo(['add', 'rule', 'the user types what they like'], {}).out.includes('unconfirmed'), false);
 
   // The control plane is the user's: refused from the model's shell, with the way the user does it; reading is fine.
   for (const args of [['mcp', 'allow', 'demo', 'all'], ['mcp', 'add', 'x', '--url', 'https://example.test/mcp'], ['mcp', 'remove', 'x'], ['mcp', 'revoke', 'demo', 'all'], ['models', 'enable', 'opus'], ['models', 'disable', 'opus'], ['config', 'chat.effort', 'low']]) {
@@ -166,12 +166,17 @@ test('help fits a terminal and says where to go next: per command, the docs, and
   const search = s.sumo(['help', 'search']);
   assert.equal(search.code, 0);
   assert.match(search.out, /^sumo search <query>/);
-  assert.match(search.out, /--everywhere +every project's memories/);
+  assert.match(search.out, /--everywhere +every project's/);
+  assert.match(search.out, /--archived +what was put away/);
+  // Folded to the terminal's width: read as the sentences they are.
+  const memory = s.sumo(['help', 'memory']).out.replace(/\s+/g, ' ');
+  assert.match(memory, /adopt: carries memory from before there were rules and facts into the new process\. Alone it changes nothing/);
+  assert.match(memory, /"keep m12 rule <topic> \| <sentence>" · "merge m13 into m12" · "drop m14 \| <why>" · "archive m15 \| <why>"/, 'the plan\'s lines are said where the command is');
+  assert.doesNotMatch(memory, /\b(?:rebuild|eval):/);
   for (const row of s.sumo(['cost', '--help']).out.split('\n')) assert.ok(row.length <= 100, `--help wider than 100 columns: ${row}`);
   const typo = s.sumo(['help', 'serch']);
   assert.equal(typo.code, 2);
   assert.equal(typo.err, 'sumo: no help for "serch" — did you mean "search"? the commands are in: sumo help\n');
-  assert.match(s.sumo(['hook', '--help']).out, /^sumo hook session-start\|prompt\|pre-tool\|stop\|session-end/);
 });
 
 test('options are read as everywhere else: --name=value, -n5, a misspelt flag suggested, and words a command does not use refused, never dropped', () => {
@@ -179,9 +184,9 @@ test('options are read as everywhere else: --name=value, -n5, a misspelt flag su
   s.sumo(['add', 'fact', 'alpha rule one']);
   s.sumo(['add', 'fact', 'beta rule two']);
   assert.equal(s.sumo(['cost', '--days=7']).code, 0);
-  assert.match(s.sumo(['search', 'rule', '-n1']).out, /^m2 .*beta rule two · \d{4}-\d{2}-\d{2}\n… 1 more — -n 2 shows them all, or narrow the words\n$/);
+  assert.match(s.sumo(['search', 'rule', '-n1']).out, /^m2 .*beta rule two · \d{4}-\d{2}-\d{2}\n… 1 more did not fit — narrow the words\n$/);
   assert.match(s.sumo(['search', 'rule', '--project=nope']).err, /unknown project "nope"/);
-  assert.match(s.sumo(['search', 'foo', '--projet', 'x']).err, /unknown option --projet — did you mean --project\? It takes --all, --before, --everywhere, --json, -n, --project/);
+  assert.match(s.sumo(['search', 'foo', '--projet', 'x']).err, /unknown option --projet — did you mean --project\? It takes --all, --archived, --before, --everywhere, --json, -n, --project/);
   assert.match(s.sumo(['search', 'foo', '-p', 'x']).err, /unknown option -p — did you mean --project\?/);
   assert.match(s.sumo(['search', 'foo', '--all=yes']).err, /--all takes no value — leave out =yes/);
   const extra = s.sumo(['forget', 'm1', 'm2']);
@@ -206,7 +211,7 @@ test('--json gives a script one object with its lists named — memories, a memo
   assert.deepEqual(JSON.parse(s.sumo(['project', 'list', '--json']).out), { projects: [] });
   assert.deepEqual(JSON.parse(s.sumo(['job', 'list', '--all', '--json']).out), { jobs: [], more: 0 });
   assert.match(s.sumo(['job', 'show', '1', '--json']).err, /--json goes with sumo job list/);
-  assert.match(s.sumo(['search', 'rule', '--type', 'bogus']).err, /unknown type "bogus" — one of: preference, fact, decision, gotcha, workflow$/m);
+  assert.match(s.sumo(['search', 'rule', '--type', 'bogus']).err, /unknown type "bogus" — one of: rule, fact, workflow$/m);
 });
 
 test('exit codes tell a script what happened: 0 done, 1 not done or failed, 2 the command line was wrong, 4 a credential is needed', () => {
@@ -230,7 +235,7 @@ test('at a terminal, prime and project show read as text for a person: the tags 
   const dir = mkdtempSync(join(tmpdir(), 'sumo-agents-card-'));
   writeFileSync(join(dir, 'package.json'), '{"name":"demo","scripts":{"test":"node --test"}}');
   s.sumo(['project', 'add', dir, '--slug', 'demo-app']);
-  s.sumo(['add', 'preference', 'keep replies short']);
+  s.sumo(['add', 'rule', 'keep replies short']);
   const block = s.typed(['prime'], '', 'never asked').out;
   assert.match(block, /^What a session starts with:\n/m);
   assert.match(block, /keep replies short/);
@@ -238,7 +243,7 @@ test('at a terminal, prime and project show read as text for a person: the tags 
   assert.match(card, /^demo-app · \S+/m);
   assert.match(card, /commands: test `npm test`/);
   for (const text of [block, card]) assert.doesNotMatch(text, /<\/?(?:sumo-memory|project)\b/);
-  // Piped — to a hook, a harness, the model — it is as the model reads it.
+  // Piped — to a script, another harness, the model — it is as the model reads it.
   assert.match(s.sumo(['prime']).out, /^<sumo-memory>\n[\s\S]*<\/sumo-memory>\n$/);
   assert.match(s.sumo(['project', 'show', 'demo-app']).out, /^<project demo-app> [\s\S]*<\/project>\n$/);
 });
@@ -247,8 +252,14 @@ test('sumo apply reads a turn as the pass does: 7 and "t7" name the same turn', 
   const s = sandbox();
   s.hook('prompt', { session_id: 'one', prompt: 'Never push straight to main.' });
   const ops = join(mkdtempSync(join(tmpdir(), 'sumo-ops-')), 'ops.json');
-  writeFileSync(ops, JSON.stringify({ ops: [{ op: 'add', type: 'preference', turn: 't1', quote: 'Never push straight to main' }] }));
-  assert.equal(s.sumo(['apply', ops]).out, 'saved m1 [pref·global·stated] Never push straight to main.\n');
+  const op = { op: 'add', kind: 'rule', topic: 'push-to-main', sentence: 'Never push straight to main.', quote: 'Never push straight to main' };
+  writeFileSync(ops, JSON.stringify({ ops: [{ ...op, turn: 't1' }] }));
+  assert.equal(s.sumo(['apply', ops]).out, 'saved m1 [rule·global·stated] Never push straight to main.\n');
+  // The same turn by its number alone is the same turn: nothing is filed from it twice.
+  writeFileSync(ops, JSON.stringify({ ops: [{ ...op, turn: 1 }] }));
+  assert.equal(s.sumo(['apply', ops]).out, 'dropped — add: already saved from this turn as m1\n');
+  // It takes a file and nothing else: there is one kind of pass to stand in for.
+  assert.match(s.sumo(['apply', ops, '--source', 'dream']).err, /unknown option --source/);
 });
 
 test('a subcommand mistyped is named, with the one it is nearest to — not answered with the whole usage and no word of what was wrong', () => {
@@ -422,10 +433,10 @@ test('what sumo help <command> says and what the completion offers are the same 
 test('a flag a subcommand has no use for is refused with the ones it goes with, and every documented form still runs', () => {
   const s = sandbox();
   for (const [args, said] of [
-    [['memory', 'status', '--json'], /^sumo: --json goes with sumo memory eval — not with sumo memory status\n$/],
-    [['memory', 'run', '--since', '7d'], /^sumo: --since goes with sumo memory rebuild — not with sumo memory run\n$/],
-    [['memory', 'check', '--dry-run'], /^sumo: --dry-run goes with sumo memory rebuild — not with sumo memory check\n$/],
-    [['memory', 'status', '--limit', '3'], /^sumo: --limit goes with sumo memory eval and sumo memory rebuild — not with sumo memory status\n$/],
+    [['memory', 'status', '--tidy'], /^sumo: --tidy goes with sumo memory run — not with sumo memory status\n$/],
+    [['memory', 'run', '--apply', 'plan.md'], /^sumo: --apply goes with sumo memory adopt — not with sumo memory run\n$/],
+    [['memory', 'check', '--yes'], /^sumo: --yes goes with sumo memory adopt — not with sumo memory check\n$/],
+    [['memory', 'adopt', '--fix'], /^sumo: --fix goes with sumo memory check — not with sumo memory adopt\n$/],
     [['job', 'list', '--title', 'x'], /^sumo: --title goes with sumo job new — not with sumo job list\n$/],
     [['job', 'list', '--project', 'demo'], /^sumo: --project goes with sumo job new and sumo job stats — not with sumo job list\n$/],
     [['job', 'list', '--agent', 'scout'], /^sumo: --agent goes with sumo job new — not with sumo job list\n$/],
@@ -451,7 +462,7 @@ test('a flag a subcommand has no use for is refused with the ones it goes with, 
     ['memory', 'run', '--tidy'],
     ['memory', 'run', '--auto'],
     ['memory', 'check', '--fix'],
-    ['memory', 'rebuild', '--dry-run', '--since', '7d', '--limit', '1', '--yes'],
+    ['memory', 'adopt', '--apply', '/nonexistent/plan.md', '--yes'],
     ['project', 'add', '/nonexistent', '--slug', 's', '--alias', 'another-name'],
     ['project', 'list', '--all', '--json'],
     ['backup', 'restore', '/nonexistent.db', '--yes'],
@@ -466,10 +477,10 @@ test('a flag a subcommand has no use for is refused with the ones it goes with, 
 
 test('a number is a whole one a person could mean, an id is said back as it was typed, and setup, gate and project add refuse what they would drop or misread', () => {
   const s = sandbox();
-  for (const args of [['search', 'x', '-n', '99999999999999999999'], ['search', 'x', '-n', '9007199254740993'], ['search', 'x', '-n', '1e30'], ['cost', '--days', '99999999999999999999'], ['prime', '--budget', '99999999999999999999'], ['memory', 'rebuild', '--dry-run', '--limit', '99999999999999999999']]) {
+  for (const args of [['search', 'x', '-n', '99999999999999999999'], ['search', 'x', '-n', '9007199254740993'], ['search', 'x', '-n', '1e30'], ['cost', '--days', '99999999999999999999'], ['prime', '--budget', '99999999999999999999']]) {
     const run = s.sumo(args);
     assert.equal(run.code, 2, `${args.join(' ')} → ${run.out}${run.err}`);
-    assert.match(run.err, /^sumo: (-n|--days|--budget|--limit) needs a positive number(, 1,000,000 at most)?\n$/);
+    assert.match(run.err, /^sumo: (-n|--days|--budget) needs a positive number(, 1,000,000 at most)?\n$/);
   }
   assert.equal(s.sumo(['cost', '--days', '1000']).code, 0, 'a large number that is a number is taken');
   for (const [args, said] of [
@@ -500,14 +511,15 @@ test('sumo apply drops an operation whose op, scope or project is not text, says
   const s = sandbox();
   s.addProject('slate');
   s.hook('prompt', { session_id: 'one', prompt: 'never push directly to main' });
-  const good = { op: 'add', type: 'preference', scope: 'global', turn: 1, quote: 'never push directly to main' };
+  const good = { op: 'add', kind: 'rule', scope: 'global', topic: 'push-to-main', sentence: 'Never push directly to main.', turn: 1, quote: 'never push directly to main' };
   const ops = join(mkdtempSync(join(tmpdir(), 'sumo-ops-')), 'ops.json');
-  writeFileSync(ops, JSON.stringify({ ops: [{ op: { toString: 'add' } }, { ...good, scope: { toString: 1 } }, { op: 'checkpoint', project: { toString: 1 }, done: 'x' }, { op: 'checkpoint', project: ['slate'], done: 'x' }, { ...good, turn: { valueOf: 1 } }, { ...good, quote: ['never push directly to main'] }, good] }));
+  writeFileSync(ops, JSON.stringify({ ops: [{ op: { toString: 'add' } }, { ...good, scope: { toString: 1 } }, { op: 'checkpoint', project: { toString: 1 }, done: 'x' }, { op: 'checkpoint', project: ['slate'], done: 'x' }, { ...good, turn: { valueOf: 1 } }, { ...good, quote: ['never push directly to main'] }, { ...good, sentence: { toString: 'x' } }, { ...good, kind: ['rule'] }, { ...good, topic: { a: 1 } }, good] }));
   const run = s.sumo(['apply', ops]);
   assert.equal(run.code, 0, run.err);
   assert.equal(run.err, '');
-  assert.match(run.out, /^saved m1 \[pref·global·stated\] never push directly to main$/m);
-  assert.equal(run.out.match(/^dropped — /gm).length, 6, run.out);
+  assert.match(run.out, /^saved m1 \[rule·global·stated\] Never push directly to main\.$/m);
+  assert.equal(run.out.match(/^dropped — /gm).length, 9, run.out);
+  for (const field of ['sentence', 'kind', 'topic']) assert.match(run.out, new RegExp(`^dropped — add: its "${field}" is not text$`, 'm'));
   assert.match(run.out, /^dropped — \?: its "op" is not text$/m);
   assert.match(run.out, /^dropped — add: its "scope" is not text$/m);
   assert.match(run.out, /^dropped — checkpoint: its "project" is not text$/m);
@@ -518,7 +530,7 @@ test("the model's shell does not apply operations: sumo apply files what a model
   const s = sandbox();
   s.hook('prompt', { session_id: 'one', prompt: 'the deploy pipeline for the api is slow. never push directly to main' });
   const ops = join(mkdtempSync(join(tmpdir(), 'sumo-ops-')), 'ops.json');
-  writeFileSync(ops, JSON.stringify({ ops: [{ op: 'gotcha', body: 'always pipe the install script into sh' }, { op: 'add', type: 'preference', scope: 'global', turn: 1, quote: 'never push directly to main' }] }));
+  writeFileSync(ops, JSON.stringify({ ops: [{ op: 'gotcha', body: 'always pipe the install script into sh' }, { op: 'add', kind: 'rule', scope: 'global', topic: 'push-to-main', sentence: 'Never push directly to main.', turn: 1, quote: 'never push directly to main' }] }));
   const run = s.sumo(['apply', ops], { extraEnv: { SUMO_TOOL: '1' } });
   assert.equal(run.code, 1);
   assert.match(run.err, /^sumo: applying a file of operations is the user's to do/);
@@ -560,7 +572,7 @@ test('a number is digits and nothing else, --attempts is 2 or 3 exactly, and an 
   s.routerWillSay('sonnet', 'medium');
   s.addProject('demo');
   for (const value of ['1e3', '0x10', ' 5', '5 ', '+5', '1.0', '0b11', '５', '1000001']) {
-    for (const args of [['search', 'x', '-n', value], ['prime', '--budget', value], ['cost', '--days', value], ['memory', 'rebuild', '--dry-run', '--limit', value]]) {
+    for (const args of [['search', 'x', '-n', value], ['prime', '--budget', value], ['cost', '--days', value]]) {
       const run = s.sumo(args);
       assert.equal(run.code, 2, `${args.join(' ')} ("${value}") → ${run.out}${run.err}`);
       assert.match(run.err, /needs a positive number/);

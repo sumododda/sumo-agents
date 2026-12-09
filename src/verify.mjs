@@ -491,13 +491,24 @@ const some = (list) => `${list.slice(0, 8).join(', ')}${list.length > 8 ? ` and 
 
 /**
  * The verdict. `blocking` is what stops a job being called done; `flags` are
- * for a person to look at; `notes` say what could not be known.
+ * for a person to look at; `notes` say what could not be known. `inconclusive` is what
+ * could not be judged here, each line with its kind in `kinds`: `no-check` (nothing to run),
+ * `others-tests`, `others-secret`, `others-key` (changed only by commits that landed while no command of the
+ * job's ran), `uncompared` (a red check whose failures could not be told from the old ones), `unseen-work`
+ * (nothing git tracks changed, yet the job acted). `verifyJob` (src/jobs.mjs) adds `shared-source`. A verdict recorded
+ * before kinds were kept has none, and is of no kind.
  */
 export function verify(root, { snap, baseline, testsMayChange, declared, asked, others = [], mine = [], green = [], acts = 0 }, dir, now = new Date().toISOString()) {
   const blocking = [];
   const flags = [];
   const notes = [];
   const inconclusive = [];
+  // Why each line of `inconclusive` could not be judged, by kind and in the same order.
+  const kinds = [];
+  const unsure = (kind, reason) => {
+    inconclusive.push(reason);
+    kinds.push(kind);
+  };
   const comparable = Boolean(snap && stillThere(root, snap));
 
   // The checks that judged the start judge the end: one no longer run, or rewritten, is not part of the change.
@@ -505,7 +516,7 @@ export function verify(root, { snap, baseline, testsMayChange, declared, asked, 
   const named = (list) => list.map((c) => `\`${c.command}\``).join(', ');
   if (plan.gone.length > 0) blocking.push(`checks that were run when this job began are no longer run: ${named(plan.gone)} — they judge this change and are not part of it`);
   if (plan.rewritten.length > 0 && !testsMayChange) {
-    blocking.push(`checks that were already here were changed: ${named(plan.rewritten)} — they judge this change and are not part of it. If one is genuinely wrong, say why: sumo job ask`);
+    blocking.push(`checks that were already here were changed: ${named(plan.rewritten)} — they judge this change and are not part of it. If one is genuinely wrong, say why with the ask tool`);
   }
   if (plan.brief.length > 0) notes.push(plan.commands.length > plan.brief.length ? `the brief names ${named(plan.brief)} as the check that proves this work, so it was run beside the project's own` : `this project declares no check command of its own, so the brief's own check was run: ${named(plan.brief)}`);
   if (plan.setAside.length > 0) notes.push(`${named(plan.setAside)} was added since this job began; the checks it began with judged the start, so they judge the end, and it was not run beside them`);
@@ -594,18 +605,19 @@ export function verify(root, { snap, baseline, testsMayChange, declared, asked, 
   const proves = new Set((asked ?? []).map((c) => c.command));
   for (const c of checks.filter((each) => each.state === 'already-failing' || each.state === 'inconclusive' || (each.state === 'flaky' && run.stillRed.has(each.command)))) {
     if (!proves.has(c.command) && !idle) {
-      if (c.state === 'inconclusive') inconclusive.push(run.uncompared.get(c.command));
+      if (c.state === 'inconclusive') unsure('uncompared', run.uncompared.get(c.command));
       continue;
     }
-    if (proves.has(c.command)) blocking.push(`\`${c.command}\` still fails as it did when this job began, and the brief names it as the check that proves this work — it has to pass; read ${c.file}. If it cannot pass for a reason that is not this task's, say so: sumo job ask`);
+    if (proves.has(c.command)) blocking.push(`\`${c.command}\` still fails as it did when this job began, and the brief names it as the check that proves this work — it has to pass; read ${c.file}. If it cannot pass for a reason that is not this task's, say so with the ask tool`);
     // Nothing git tracks changed, yet the job ran commands or made edits: what it did may lie where git does not look — an
     // installed dependency, a build folder — and "no work was done" would be said of work nobody here can see. The user decides.
-    else if (idle && (acts > 0 || mine.length > 0)) inconclusive.push(`\`${c.command}\` still fails as it did when this job began, and nothing git tracks has changed — but this job ran commands or made edits, and work in files git ignores cannot be seen from here; read ${c.file}`);
+    else if (idle && (acts > 0 || mine.length > 0)) unsure('unseen-work', `\`${c.command}\` still fails as it did when this job began, and nothing git tracks has changed — but this job ran commands or made edits, and work in files git ignores cannot be seen from here; read ${c.file}`);
     else if (idle) blocking.push(`\`${c.command}\` still fails as it did when this job began, and nothing in the project has changed — no work was done; read ${c.file}`);
   }
-  if (checks.length === 0) inconclusive.push('this project declares no check, test, lint or typecheck command, and the brief names none that can be run — nothing was run');
+  if (checks.length === 0) unsure('no-check', 'this project declares no check, test, lint or typecheck command, and the brief names none that can be run — nothing was run');
 
   let fingerprint = null;
+  const commits = [];
   if (snap && !comparable) {
     notes.push('the recorded start of this job is no longer in the repository — what changed, and whether existing tests were touched, could not be checked');
   } else if (snap) {
@@ -619,19 +631,22 @@ export function verify(root, { snap, baseline, testsMayChange, declared, asked, 
     // good nor taken: it is left for the user, with the files and the commits to look at. Nothing is passed over on it.
     let apart = null;
     const onlyTheirs = (files) => files.length > 0 && files.every((f) => (apart ??= notTheJobs(root, snap, others, mine, changes)).has(f));
-    const commitsOn = (files) => [...new Set(files.flatMap((f) => lines(git(root, ['rev-list', `${snap.head}..HEAD`, '--', `:(top,literal)${f}`]))))].map((sha) => git(root, ['log', '-1', '--format=%h "%s"', sha])?.trim() || sha.slice(0, 7));
+    const shasOn = (files) => [...new Set(files.flatMap((f) => lines(git(root, ['rev-list', `${snap.head}..HEAD`, '--', `:(top,literal)${f}`]))))];
+    const commitsOn = (files) => shasOn(files).map((sha) => git(root, ['log', '-1', '--format=%h "%s"', sha])?.trim() || sha.slice(0, 7));
     const forTheUser = (what, files) => `${what} only by commits that landed while no command of this job's was running: ${commitsOn(files).join(', ')}. If those commits are the user's own, the change is not this job's; that cannot be told from here, so the user decides`;
     if (judges.length > 0 && !testsMayChange && onlyTheirs(judges)) {
-      inconclusive.push(forTheUser(`tests that were already here were changed — ${judges.join(', ')} —`, judges));
+      unsure('others-tests', forTheUser(`tests that were already here were changed — ${judges.join(', ')} —`, judges));
+      // Which commits those were, whole: whoever takes this DONE on them has to show each was nobody's here (`acceptInconclusive`, src/jobs.mjs).
+      commits.push(...shasOn(judges));
     } else if (judges.length > 0 && !testsMayChange) {
-      blocking.push(`tests that were already here were changed: ${judges.join(', ')} — they judge this change and are not part of it. If one is genuinely wrong, say why: sumo job ask`);
+      blocking.push(`tests that were already here were changed: ${judges.join(', ')} — they judge this change and are not part of it. If one is genuinely wrong, say why with the ask tool`);
     }
     const secretFiles = [...changes.tracked.filter((c) => c.status !== 'D').map((c) => c.to ?? c.path), ...changes.created].filter(isSecretPath);
-    if (onlyTheirs(secretFiles)) inconclusive.push(forTheUser(`a secret file was added or changed — ${some(secretFiles)} —`, secretFiles));
+    if (onlyTheirs(secretFiles)) unsure('others-secret', forTheUser(`a secret file was added or changed — ${some(secretFiles)} —`, secretFiles));
     else if (secretFiles.length > 0) blocking.push(`a secret file was added or changed: ${some(secretFiles)} — it belongs in the environment, never in the change`);
     const added = scanAdded(root, snap, changes);
     const keyFiles = [...new Set(added.key.map((where) => where.slice(0, where.lastIndexOf(':'))))];
-    if (onlyTheirs(keyFiles)) inconclusive.push(forTheUser(`a key, token or private key was added — ${some(added.key)} —`, keyFiles));
+    if (onlyTheirs(keyFiles)) unsure('others-key', forTheUser(`a key, token or private key was added — ${some(added.key)} —`, keyFiles));
     else if (added.key.length > 0) blocking.push(`a key, token or private key was added: ${some(added.key)} — remove it and read it from the environment`);
     // What is changed only when the user says so, in a project as anywhere: said with the verdict, and asked about when a
     // worktree's change is brought back (`applyTree`, src/jobs.mjs).
@@ -646,7 +661,7 @@ export function verify(root, { snap, baseline, testsMayChange, declared, asked, 
   }
 
   // `tree` is the commit and files the checks judged, when they held still: a check that passed there need not be run there again.
-  return { version: 2, at: now, ok: blocking.length === 0 && inconclusive.length === 0, fingerprint, tree: run.tree, checks, blocking, inconclusive, flags, notes };
+  return { version: 2, at: now, ok: blocking.length === 0 && inconclusive.length === 0, fingerprint, tree: run.tree, checks, blocking, inconclusive, kinds, commits, flags, notes };
 }
 
 /** git's own summary of what changed in tracked files since the snapshot: a line a file, at most `count` of them, then its totals. Empty when git cannot say. */

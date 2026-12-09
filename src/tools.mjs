@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { accessSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { CREDENTIAL_NAMES } from './auth.mjs';
 import { COMMAND_MAX, guardAsk, guardCommand, guardPath, judgedText } from './guard.mjs';
 import { paths, SELF } from './paths.mjs';
 import { readPlainFile } from './scan.mjs';
-import { redact } from './redact.mjs';
+import { redact, redactLong } from './redact.mjs';
 import { blockedWrite, closedPlaces, gitMistrust, guardedPlaces, guardedWhy, HOME_KEPT, openedPatterns, openedWhy, ownGit, pinOpened, readOnlyPatterns, readOnlyPlaces, sandboxWrap, unsandboxable, writablePlaces } from './sandbox.mjs';
 
 /**
@@ -27,7 +27,9 @@ export const DELEGATE_TOOL = {
     'Hand a piece of work to a sub-agent with a fresh context: scout looks — at the code or on the web (no edits), worker builds, reviewer judges a change it did not write. ' +
     'It runs on its own route. Its report is this call\'s result — or, when the result says the job is running in the background, it reaches you later ' +
     'as an automated event. Several calls in one reply run at the same time; one worker per project at a time. ' +
-    'To continue an open job instead (one from an earlier session), give only `job`.',
+    'Work that needs another job\'s result first: `after` — the job is made now and queued, code starts it when every job it names has closed DONE, ' +
+    'with their reports in its brief; if one fails or is stopped it is closed as not started and you are told. ' +
+    'To continue an open job instead (one from an earlier session, or one left queued), give only `job`; a failed one named so is tried again, a step up.',
   input_schema: {
     type: 'object',
     properties: {
@@ -41,8 +43,37 @@ export const DELEGATE_TOOL = {
       attempts: { type: 'integer', description: 'worker only, for a hard task: 2 or 3 attempts in worktrees of their own, the best verified one kept; costs that many times as much' },
       model: { type: 'string', description: 'only when the user named a model for this job, as `sumo models` lists it (haiku, sonnet, opus…); unsaid, the router picks' },
       effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'with `model` only: the effort the user named' },
-      job: { type: 'integer', description: 'continue this open job; nothing else is given' },
+      key: { type: 'string', description: 'a short name for this job, so a later call — in this reply or after — can name it in `after`' },
+      after: { type: 'array', items: { type: 'string' }, description: 'the jobs this one waits for: job numbers ("12") or keys given earlier' },
+      job: { type: 'integer', description: 'continue this open job, or retry this failed one; nothing else is given' },
     },
+  },
+};
+
+/** The chat's own: what it does with the jobs it has handed off — see where they stand, stop one, tell one something, answer one's question, take a DONE that could not be verified. */
+export const JOB_TOOL = {
+  name: 'job',
+  description:
+    'Direct the jobs you delegated. `status`: every open job — at work (on a request, a command, a check, or waiting on the user), stalled, waiting on a question, queued, stopped — with since when, and its meter: requests, cost and minutes against its limits. ' +
+    '`stop`: end a job at work where it is; it can be picked up again from its notes (`delegate` with `job`). ' +
+    '`tell`: a line a running job reads with its next request. ' +
+    '`answer`: answer a job\'s waiting question and resume it. Answer yourself only when memory or the code settles it — you looked: `sumo search`, the repository; ' +
+    'what is the user\'s to decide goes to them first with `ask`, and their answer is passed on with `from_user`. ' +
+    '`accept`: close as DONE a worker whose DONE could not be verified, for two reasons only — `no_check`: the project has no check at all; ' +
+    '`others_commits`: the only thing in the way is somebody else\'s commits that changed tests during the run — with your `evidence`: what you ran or read. ' +
+    'A check that failed or could not be compared, or tests the job itself changed, is never yours to accept: that is the user\'s. ' +
+    '`abandon`: close for good an open job that is not at work — not worth finishing; what was queued behind it is closed as not started.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['status', 'stop', 'tell', 'answer', 'accept', 'abandon'] },
+      job: { type: 'integer', description: 'the job; not needed for status' },
+      text: { type: 'string', description: 'tell: the line. answer: the answer, whole' },
+      from_user: { type: 'boolean', description: 'answer only: the answer is the user\'s own, from `ask` or their message — not yours' },
+      kind: { type: 'string', enum: ['no_check', 'others_commits'], description: 'accept only' },
+      evidence: { type: 'string', description: 'accept only: a sentence — the commit\'s author and time from git, or the commands you ran yourself and their result' },
+    },
+    required: ['action'],
   },
 };
 
@@ -81,27 +112,39 @@ const ASKED_MAX_S = 1800;
 const MAX_BUFFER_CHARS = 64 * 1024 * 1024;
 /** What is held of a command's output at each end: more than any cap keeps, so the cut is always made by the cap, never here. */
 const KEPT_EACH_END = 64 * 1024;
+/**
+ * What is held of a command's output from its start, for the file it is kept in: the whole of nearly every output — a
+ * test run prints a few hundred KB — and still quick to take the secrets out of, a piece at a time (`redactLong`): 8 MB
+ * of a test runner's lines in about a fifth of a second, and the worst 8 MB there is — key headers with no end, one
+ * unbroken token — in well under a second each (measured Dec 9 2026; test/redact-bounds.test.mjs holds them under a
+ * bound). Past it the file has this much and the end.
+ */
+const KEPT_WHOLE = 8 * 1024 * 1024;
 
-/** A stream's first and last KEPT_EACH_END characters, and how many fell between them — never the whole flood. */
-function keeper() {
+/** A stream's first `headMax` and last `tailMax` characters, and how many fell between them — never the whole flood. */
+function keeper(headMax = KEPT_EACH_END, tailMax = KEPT_EACH_END) {
   let head = '';
   let tail = '';
   let total = 0;
   return {
     push(chunk) {
       total += chunk.length;
-      const room = KEPT_EACH_END - head.length;
+      const room = headMax - head.length;
       if (room > 0) {
         head += chunk.slice(0, room);
         chunk = chunk.slice(room);
       }
-      if (chunk) tail = (tail + chunk).slice(-KEPT_EACH_END);
+      if (chunk) tail = (tail + chunk).slice(-tailMax);
     },
     get text() {
       return head + tail;
     },
     get omitted() {
       return total - head.length - tail.length;
+    },
+    /** The two ends apart, for whoever has to say where the gap is. */
+    get parts() {
+      return { head, tail, omitted: total - head.length - tail.length };
     },
   };
 }
@@ -196,14 +239,27 @@ export function cap(text, max = OUTPUT_CAP_CHARS, omitted = 0) {
   return `${text.slice(0, half)}\n${cutMark(text.length - 2 * half + omitted)}\n${text.slice(-half)}`;
 }
 
-/** The cut, and the way to what was cut: the file holding the output when there is one, else a narrower command. */
+/** A kept output as it is named: its path and how many lines it has, so a range of it can be asked for. */
+const fileSaid = (kept) => `${kept.file} (${kept.lines} line${kept.lines === 1 ? '' : 's'}${kept.unkept > 0 ? `; ${kept.unkept} characters between them were not kept` : ''})`;
+/** Said when keeping an output took others away: a path the model was told earlier may be gone. */
+const roomSaid = (kept) => (kept.removed > 0 ? `; the ${kept.removed} oldest saved output${kept.removed === 1 ? ' here was' : 's here were'} removed to make room` : '');
+
+/**
+ * The cut, and the way to what was cut: the file holding the output when there is one (`kept`, from `keepOutput`) —
+ * to be searched or read in part, not printed again by a second run — else a narrower command.
+ */
 const cutMark = (cut, kept = null) =>
-  `[cut ${cut} characters from the middle — ${kept ? `the first and last ${KEPT_EACH_END / 1024} KB of the output are in ${kept}: read a range of it, or ` : ''}narrow the command: tail, grep, or a line range]`;
+  `[cut ${cut} characters from the middle — ${
+    kept
+      ? `${kept.unkept > 0 ? `the first ${kept.first >= 1024 * 1024 ? `${kept.first / 1024 / 1024} MB` : `${kept.first / 1024} KB`} and the last ${KEPT_EACH_END / 1024} KB of the output are` : 'the whole output is'} in ${fileSaid(kept)}: grep it or read a range of it (sed -n '1,80p'), never run the command again for it${roomSaid(kept)}`
+      : 'narrow the command: tail, grep, or a line range'
+  }]`;
 
 /**
  * cap(), with the secrets taken out of what survives it. They are looked for before the cut, in a margin around each
- * end that is kept, so a key the cut would split is still whole when it is found — and a flood of output is never
- * scanned whole. `kept` names the file the whole of it went to, when it went somewhere.
+ * end that is kept, so a key the cut would split is still whole when it is found — and what is shown of a flood is
+ * never scanned whole. What is kept of it in a file is, a bounded piece at a time (`keepOutput`); `kept` is that file,
+ * when the whole of it went somewhere.
  */
 export function capRedacted(text, max = OUTPUT_CAP_CHARS, omitted = 0, kept = null) {
   // Capped after redacting too: what redaction adds — a marker for each hidden character — counts against the cap.
@@ -269,7 +325,7 @@ function shownOf(output, omitted) {
   const ends = omitted > 0 ? [tidy(output.slice(0, KEPT_EACH_END)), tidy(output.slice(KEPT_EACH_END))] : [tidy(output)];
   const capped = omitted > 0 || ends[0].text.length > OUTPUT_CAP_CHARS;
   const show = (kept) => {
-    if (ends.length === 1) return capRedacted(ends[0].text, OUTPUT_CAP_CHARS, 0, kept) + (kept && !capped ? `\n[a line cut short is whole in ${kept}]` : '');
+    if (ends.length === 1) return capRedacted(ends[0].text, OUTPUT_CAP_CHARS, 0, kept) + (kept && !capped ? `\n[a line cut short is whole in ${fileSaid(kept)}${roomSaid(kept)}]` : '');
     const [head, tail] = ends.map((end) => end.text);
     const half = Math.floor(OUTPUT_CAP_CHARS / 2);
     return cutBetween(head, tail, Math.max(0, head.length - half) + omitted + Math.max(0, tail.length - half), OUTPUT_CAP_CHARS, kept);
@@ -279,27 +335,129 @@ function shownOf(output, omitted) {
 
 /** How long a saved output is kept: long enough to be read back by a run picked up tomorrow, not a disk full of old logs. */
 const SPILL_KEEP_MS = 7 * 24 * 3_600_000;
+/** How many saved outputs a folder holds: every cut a long job or a day's chat is likely to look back at, and a folder still listed at a glance. */
+const SAVED_MAX_FILES = 40;
+/** And how much they may take together: eight of the largest (`KEPT_WHOLE`), so a job that floods on every command does not fill the disk. */
+const SAVED_MAX_BYTES = 64 * 1024 * 1024;
 let spilled = 0;
 
-/**
- * What was kept of an output too long to show — its two ends, the gap between them said — written where the model can
- * read a range of it instead of running the command again: the job's folder, or the logs. Without its secrets, like
- * everything that leaves a command; older files there go. Nowhere to write it is no file, and the cut says so.
- */
-function spill(dir, output, omitted) {
+/** A folder that is a folder: not a link to one, which would have sumo — outside the sandbox — list and remove files wherever it leads. */
+const realFolder = (dir) => {
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    for (const name of readdirSync(dir)) {
-      const old = join(dir, name);
-      if (Date.now() - statSync(old).mtimeMs > SPILL_KEEP_MS) rmSync(old, { force: true });
+    return lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Room made in a folder of saved outputs for one more of `size` bytes: whatever is a week old goes, a background
+ * command's log too; then the oldest saved outputs (`.txt` — never a log, which may still be being written) until the
+ * folder is within its count and its size. Another sumo may be tidying the same folder: each file is looked at and
+ * removed on its own, and one that is gone or will not go is passed over. Returns how many this call removed to make
+ * room — the ones it removed itself, not the week-old ones. `size` null only takes away what is a week old.
+ */
+function makeRoom(dir, size) {
+  const saved = [];
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    try {
+      const { mtimeMs, size: bytes } = lstatSync(path);
+      if (Date.now() - mtimeMs > SPILL_KEEP_MS) rmSync(path, { force: true });
+      else if (name.endsWith('.txt')) saved.push({ path, mtimeMs, bytes });
+    } catch {
+      // Gone since it was listed, or not to be removed: not this output's loss.
     }
+  }
+  if (size === null) return 0;
+  saved.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1));
+  let count = saved.length;
+  let bytes = saved.reduce((sum, file) => sum + file.bytes, 0);
+  let removed = 0;
+  for (const file of saved) {
+    if (count < SAVED_MAX_FILES && bytes + size <= SAVED_MAX_BYTES) break;
+    try {
+      rmSync(file.path);
+      removed++;
+    } catch (cause) {
+      // Still there: it keeps its place in the count. Removed by someone else: it has left it.
+      if (cause.code !== 'ENOENT') continue;
+    }
+    count--;
+    bytes -= file.bytes;
+  }
+  return removed;
+}
+
+/** The homes whose kept outputs this process has already swept. */
+const swept = new Set();
+
+/**
+ * Every folder of kept outputs under sumo's home — the chat's (`logs/output`) and each job's (`jobs/<id>/output`) —
+ * rid of what is a week old, once a process, when it first learns where outputs go (`contextFor`, src/loop.mjs: a
+ * chat's first turn, a job's run). A folder is otherwise tidied only when it gets another output, and a job that has closed
+ * never gets one: its outputs would stay for good. A folder left empty goes too. Never a reason to fail what called it.
+ */
+export function sweepKept() {
+  const { home, logs, jobs } = paths();
+  if (swept.has(home)) return;
+  swept.add(home);
+  let ids = [];
+  try {
+    ids = readdirSync(jobs);
+  } catch {
+    // No job has been made here yet.
+  }
+  for (const dir of [join(logs, 'output'), ...ids.map((id) => join(jobs, id, 'output'))]) {
+    if (!realFolder(dir)) continue;
+    try {
+      makeRoom(dir, null);
+      // Only when nothing is left in it: a folder with anything in it stays (ENOTEMPTY).
+      rmdirSync(dir);
+    } catch {
+      // Still in use, or not to be listed: the next process looks again.
+    }
+  }
+}
+
+/**
+ * An output too long to show, written whole where the model can search it or read a range of it instead of running
+ * the command again: the job's folder, or the logs — places the sandboxed shell reads and cannot write, and files sumo
+ * never reads back. `whole` is the output as `runCommand` held it: all of it, or past `KEPT_WHOLE` its start and its
+ * end, and then the file says how much was between them. Without its secrets, like everything that leaves a command —
+ * taken out a bounded piece at a time (`redactLong`), since this runs on the thread the chat runs on; for its owner
+ * alone; made new, never through a link at its name, in a folder that is a folder and not a link to one; the folder
+ * kept within its bounds (`makeRoom`). Returns the file, the lines in it, what was not kept and how many older files
+ * went — or null with nowhere to write it, and the cut then says to narrow the command.
+ */
+function keepOutput(dir, { head, tail, omitted }) {
+  try {
+    const text = redactLong(`${head}${omitted > 0 ? `\n[… ${omitted} characters between here and the end were not kept …]\n` : ''}${tail}`.trimEnd()).text.toWellFormed();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!realFolder(dir)) return null;
+    const removed = makeRoom(dir, Buffer.byteLength(text));
     const file = join(dir, `${Date.now()}-${process.pid}-${spilled++}.txt`);
-    const text = omitted > 0 ? `${output.slice(0, KEPT_EACH_END)}\n[… ${omitted} characters between here and the end were not kept …]\n${output.slice(KEPT_EACH_END)}` : output;
-    writeFileSync(file, redact(text).text.toWellFormed(), { mode: 0o600 });
-    return file;
+    const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try {
+      writeFileSync(fd, text);
+    } finally {
+      closeSync(fd);
+    }
+    return { file, lines: text.split('\n').length, first: head.length, unkept: omitted, removed };
   } catch {
     return null;
   }
+}
+
+/**
+ * capRedacted(), for a text that has a folder at hand (`dir`): when the cap cuts it, the whole of it is kept there
+ * and the cut names the file. `whole` is a command's output as `runCommand` held it for this, where `text` is only
+ * the ends of one (`omitted` > 0). With no folder, or nowhere to write, it is capRedacted() and nothing else.
+ */
+export function capKept(text, { dir = null, omitted = 0, whole = null } = {}) {
+  const from = whole ?? (omitted === 0 ? { head: text, tail: '', omitted: 0 } : null);
+  const cut = text.length > OUTPUT_CAP_CHARS || omitted > 0;
+  return capRedacted(text, OUTPUT_CAP_CHARS, omitted, dir && from && cut ? keepOutput(dir, from) : null);
 }
 
 /**
@@ -349,7 +507,9 @@ const result = (content, isError = false) => ({ content: redact(String(content))
  * output already on its way is drained and the command is over. `onOutput` is
  * handed each piece as it is printed, for a screen that shows the work.
  * `idleMs` stops a command that has printed nothing for that long; `wrap` is
- * what the shell runs under — the sandbox.
+ * what the shell runs under — the sandbox. `output` is the two ends of what it
+ * printed and `omitted` what fell between them; `whole` is the same output as
+ * far as it is held for a file (`keepOutput`), its two ends apart.
  */
 export function runCommand(command, { cwd, env, signal = null, timeoutMs = null, idleMs = null, onOutput = null, wrap = null }) {
   return new Promise((resolve) => {
@@ -357,7 +517,8 @@ export function runCommand(command, { cwd, env, signal = null, timeoutMs = null,
     if (child.pid) trackGroup(child.pid);
     let drain = null;
     // Each stream, and both together in the order they came, so an error stays beside the step that printed it.
-    const kept = { stdout: keeper(), stderr: keeper(), output: keeper() };
+    // And both together once more, nearly whole, for the file a long output is kept in.
+    const kept = { stdout: keeper(), stderr: keeper(), output: keeper(), whole: keeper(KEPT_WHOLE) };
     let size = 0;
     let stopped = null;
     let unstarted = null;
@@ -380,7 +541,7 @@ export function runCommand(command, { cwd, env, signal = null, timeoutMs = null,
       clearTimeout(drain);
       signal?.removeEventListener('abort', interrupt);
       live.delete(child.pid);
-      resolve({ stdout: kept.stdout.text, stderr: kept.stderr.text, output: kept.output.text, omitted: kept.output.omitted, status, signal: killedBy, stopped, error: unstarted });
+      resolve({ stdout: kept.stdout.text, stderr: kept.stderr.text, output: kept.output.text, omitted: kept.output.omitted, whole: kept.whole.parts, status, signal: killedBy, stopped, error: unstarted });
     };
     // What was stopped is not waited for: a child left in the background can hold the pipes open long after the shell is gone.
     const release = (status, killedBy) => {
@@ -402,6 +563,7 @@ export function runCommand(command, { cwd, env, signal = null, timeoutMs = null,
           heard();
           kept[name].push(chunk);
           kept.output.push(chunk);
+          kept.whole.push(chunk);
           onOutput?.(chunk);
         }
       });
@@ -465,13 +627,15 @@ const UNIT_S = { '': 1, s: 1, m: 60, h: 3600 };
 /**
  * The limit a command asks for with `timeout N` in front, at most half an hour: both how long it may run and how long
  * it may be silent. macOS has no `timeout`: without one on the PATH the prefix is taken off, and the limit is kept here
- * alone. Null for a command that asks for nothing.
+ * alone. Null for a command that asks for nothing. `over` is the seconds asked, when they were more than a command gets
+ * and the limit is not what was asked.
  */
 export function askedLimit(command, path) {
   const asked = ASKED.exec(command);
   if (!asked) return null;
-  const seconds = Math.min(Number(asked[1]) * UNIT_S[asked[2]] || ASKED_MAX_S, ASKED_MAX_S);
-  return { ms: seconds * 1000, command: onPath('timeout', path) ? command : command.slice(asked[0].length) };
+  const wanted = Number(asked[1]) * UNIT_S[asked[2]] || ASKED_MAX_S;
+  const seconds = Math.min(wanted, ASKED_MAX_S);
+  return { ms: seconds * 1000, command: onPath('timeout', path) ? command : command.slice(asked[0].length), ...(wanted > ASKED_MAX_S ? { over: wanted } : {}) };
 }
 
 /** Whether a program is on a PATH, looked for once for each PATH. */
@@ -563,11 +727,11 @@ async function runInBackground(command, ctx, { env, jail }) {
  * The sumo commands the model's shell runs as sumo itself, outside the sandbox — the sandbox keeps sumo's memory,
  * settings and MCP servers read-only, so from inside it they could not be read or written at all. The CLI refuses there
  * what only the user does (settings, MCP servers, models), and a job's shell what only the chat does. Never routed:
- * what installs or starts things — setup, a job's run, a hook, the chat.
+ * what installs or starts things — setup, a job's run, the chat.
  */
 const SUMO_ROUTED = new Set(['search', 'add', 'learn', 'show', 'history', 'gate', 'supersede', 'forget', 'confirm', 'reject', 'prime', 'memory', 'project', 'cost', 'config', 'mcp', 'models', 'route', 'export', 'doctor', 'job', 'help', 'version', '--version', '-v', '--help', '-h']);
-/** Of a job's commands, only those that read: verify and finish run the project's checks, which belong in the sandbox. */
-const ROUTED_JOB = new Set(['show', 'list', 'stats']);
+/** Of a job's commands, only those that read — a brief shows no more than `show` and the memory commands do: verify and finish run the project's checks, which belong in the sandbox. */
+const ROUTED_JOB = new Set(['show', 'list', 'stats', 'brief']);
 
 /**
  * A command's words when it is plain words alone — quoted or not — with nothing the shell would expand, redirect, pipe,
@@ -707,6 +871,28 @@ const SUMO_ALONE = "not run: a sumo command reads and writes sumo's memory, whic
 /** A limit as it is said: in minutes when it is whole minutes, else in seconds. */
 const span = (ms) => (ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} minute${ms === 60_000 ? '' : 's'}` : `${ms / 1000} second${ms === 1000 ? '' : 's'}`);
 
+/** The longest command said back whole in the line that runs it again; a longer one, or one of several lines, is told what to put in front of it. */
+const RERUN_SHOWN_CHARS = 200;
+/** The least a stopped command is told to ask for: after the nine minutes ran out, and after two of silence. */
+const ASK_AT_LEAST_S = { timeout: 1200, idle: 600 };
+const BEHIND = 'in the background with a trailing `&` and read its log';
+
+/**
+ * What a command stopped at a limit is told — `why` is `timeout` (it ran past `ms`) or `idle` (it printed nothing for
+ * `ms`): the line that runs this very command again with a longer limit — twice the one it had, never under
+ * `ASK_AT_LEAST_S` nor over the most, in place of a `timeout N` it already had — what `timeout N` means, and the
+ * background way. One stopped at the most a command gets is told only the background way.
+ */
+export function stoppedSaid(why, ms, command) {
+  if (why === 'timeout' && ms >= ASKED_MAX_S * 1000) return `(stopped: it ran past ${span(ms)}, the most a command gets — run it ${BEHIND})`;
+  const longer = Math.min(Math.max(Math.ceil((2 * ms) / 1000), ASK_AT_LEAST_S[why]), ASKED_MAX_S);
+  const given = command.trim();
+  const bare = given.replace(ASKED, '');
+  const again =
+    bare.length <= RERUN_SHOWN_CHARS && !bare.includes('\n') ? `run it again as \`timeout ${longer} ${bare}\`` : `run it again with \`timeout ${longer} \` in front of it${bare === given ? '' : ', in place of the limit it has'}`;
+  return `(stopped: ${why === 'idle' ? `it printed nothing for ${span(ms)} — to wait longer` : `it ran past ${span(ms)} — to give it longer`}, ${again} (\`timeout N\` in front gives one command N seconds to run and to stay silent, ${ASKED_MAX_S} at most), or ${BEHIND})`;
+}
+
 /**
  * A shell command, in the project directory, without the secrets, refused when the guard says so, and in the sandbox
  * where there is one. It is stopped when it runs past its limit or prints nothing for two minutes — a `timeout N` in
@@ -741,16 +927,19 @@ export async function runBash({ command, restart }, ctx, { signal = null, timeou
   const failed = run.stopped !== null || run.status !== 0;
   const output = run.output.trimEnd();
   const tail =
-    run.stopped === 'timeout' ? `\n(stopped: it ran past ${span(limit)})`
-    : run.stopped === 'idle' ? `\n(stopped: it printed nothing for ${span(quiet)} — to wait longer, run it again as \`timeout 600 ${command}\`, or in the background with a trailing \`&\` and read its log)`
+    // A sumo command runs as sumo only on a line of its own: with a `timeout` in front it would not, so it is not told to.
+    run.stopped === 'timeout' ? `\n${asSumo ? `(stopped: it ran past ${span(limit)})` : stoppedSaid('timeout', limit, command)}`
+    : run.stopped === 'idle' ? `\n${stoppedSaid('idle', quiet, command)}`
     : run.stopped === 'interrupted' ? `\n(${INTERRUPTED})`
     : run.stopped === 'overflow' ? `\n(stopped: it printed more than ${MAX_BUFFER_CHARS / 1024 / 1024} MB — narrow the command: tail, grep, or a line range)`
     : failed ? `\n(exit ${run.status ?? run.signal})` : '';
-  // Output the model is shown only the ends of, or with a line cut short, is kept as it was printed — as much as was
-  // held — where it can read a range of it.
+  // A model that asked for an hour must not think it got one.
+  const clamped = asked?.over ? `\n(the ${asked.over} seconds asked were held to ${ASKED_MAX_S}, the most a command gets)` : '';
+  // Output the model is shown only the ends of, or with a line cut short, is kept as it was printed — the whole of it,
+  // as far as it was held — where it can search it or read a range of it.
   const tidied = shownOf(output, run.omitted);
-  const kept = ctx.spill && (tidied.capped || tidied.cut > 0) ? spill(ctx.spill, output, run.omitted) : null;
-  const shown = tidied.show(kept) + tail;
+  const kept = ctx.spill && (tidied.capped || tidied.cut > 0) ? keepOutput(ctx.spill, run.whole) : null;
+  const shown = tidied.show(kept) + clamped + tail;
   // A refusal is the sandbox's when the command failed on one — or when it ended well only because a pipe, a `;` or an
   // `|| true` hid the failure, and what was refused is a path the sandbox does keep from the shell.
   if (jail.wrap && run.stopped === null && blockedWrite(output) && (run.status !== 0 || deniedPlace(output, command, ctx, jail))) return blocked(command, shown, ctx, jail, { signal, timeoutMs, idleMs, onOutput });
@@ -780,7 +969,7 @@ async function guarded(command, refused, ctx, options) {
 
 /** The line `sumo add` and `sumo learn` end on when what was saved is held for the user, and the two refusals `sumo confirm` gives the model's shell. */
 const HELD_LINE = /^held as unconfirmed: .* sumo confirm m(\d+), or sumo reject m\1$/m;
-const CONFIRM_REFUSED = /\bm(\d+) (?:is a guess, and the user has not said yes to it|came from a conversation that read the web or an MCP server: only the user confirms it)/;
+const CONFIRM_REFUSED = /\bm(\d+) (?:waits for the user's yes, and they have not said it|came from a conversation that read the web or an MCP server: only the user confirms it)/;
 
 /**
  * A memory held for the user, asked about on the screen at the moment it is held: the memory whole, as the database
@@ -805,7 +994,11 @@ async function heldForUser(shown, ctx, env, signal) {
   }
   if (memory?.state !== 'unconfirmed') return null;
   if (waitsToReplace) return replacesForUser(id, memory, waitsToReplace, ctx, sumo, signal);
-  const from = memory.held_for === 'outside' ? 'filed from a conversation that read the web or an MCP server' : 'the model saved it; nothing you typed says it';
+  // One the pass filed is shown with the words of the user's it was drawn from: the sentence is a model's, the quote is theirs.
+  const from =
+    memory.held_for === 'outside' ? 'filed from a conversation that read the web or an MCP server'
+    : memory.source_quote ? `filed from what you said: "${memory.source_quote}"${memory.held_for === 'full' ? ' — its scope is full of your own: a yes needs one of those let go first' : ''}`
+    : 'the model saved it; it is not shown to be your words';
   const text = [memory.title, memory.body].filter(Boolean).join('\n');
   const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
   const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'memory', tool: 'keep', input: {}, memory: { id: Number(id), type: memory.type, text, from }, signal }), stopped]);
@@ -837,7 +1030,9 @@ async function replacesForUser(id, held, replaced, ctx, sumo, signal) {
   const memory = { id: Number(replaced), type: old.type, text: textOf(old) };
   const by = { id: Number(id), type: held.type, text: textOf(held) };
   const command = `sumo confirm m${id}`;
-  const danger = `it keeps a guess of the model's in the place of a memory of your own — m${memory.id} · ${memory.type}: "${memory.text}" — replaced by m${by.id}: "${by.text}"`;
+  // Filed by the pass from the user's own words, it says so with them; saved by the model's shell, it is a guess.
+  const what = held.source_quote ? `it puts what the memory pass filed from your words ("${held.source_quote}")` : "it keeps a guess of the model's";
+  const danger = `${what} in the place of a memory of your own — m${memory.id} · ${memory.type}: "${memory.text}" — replaced by m${by.id}: "${by.text}"`;
   const stopped = new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null), { once: true }));
   const answer = signal?.aborted ? null : await Promise.race([ctx.approve({ name: BASH_TOOL.name, server: 'bash', tool: 'a guess that replaces a memory of yours', input: { command }, danger, retires: { command, memory, by }, signal }), stopped]);
   if (answer === null || signal?.aborted) return null;

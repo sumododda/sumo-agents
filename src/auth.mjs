@@ -1,6 +1,6 @@
 /**
  * The SDK, loaded the first time a request is to be made, not when this module is: it is a third of every command's
- * start, and most commands — a hook on every prompt, a search, the memory status — never call the API. The same ES
+ * start, and most commands — a search, a save, the memory status — never call the API. The same ES
  * module the rest of the process imports, so its error classes are the ones `instanceof` is checked against.
  */
 let sdk = null;
@@ -55,13 +55,14 @@ export function resolveAnthropicCredential(env = process.env) {
  */
 const clients = new Map();
 /** A client for the credential; the SDK is loaded first (`await loadSdk()`), by whoever is about to make the request. */
-export function anthropicClient({ timeout, maxRetries = undefined } = {}, credential = resolveAnthropicCredential(), env = process.env) {
+export function anthropicClient({ timeout, maxRetries = undefined, fetch: through = null } = {}, credential = resolveAnthropicCredential(), env = process.env) {
   if (!sdk) throw new Error('the Anthropic SDK is not loaded yet: await loadSdk() before asking for a client');
-  // The base URL is read from the shell when a client is made: one made for another is not this one.
-  const key = JSON.stringify([credential?.type ?? null, credential?.token ?? null, timeout ?? null, maxRetries ?? null, env.ANTHROPIC_BASE_URL ?? null]);
+  // The base URL is read from the shell when a client is made: one made for another is not this one. Nor is one whose
+  // requests go through a `fetch` of the caller's (the loop's, which watches a reply's bytes arrive).
+  const key = JSON.stringify([credential?.type ?? null, credential?.token ?? null, timeout ?? null, maxRetries ?? null, env.ANTHROPIC_BASE_URL ?? null, through ? 'through' : null]);
   let client = clients.get(key);
   if (!client) {
-    client = new sdk({ ...anthropicClientOptions(timeout, credential), ...(maxRetries === undefined ? {} : { maxRetries }) });
+    client = new sdk({ ...anthropicClientOptions(timeout, credential), ...(maxRetries === undefined ? {} : { maxRetries }), ...(through ? { fetch: through } : {}) });
     clients.set(key, client);
   }
   return client;

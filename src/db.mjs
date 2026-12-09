@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { homeProblem, paths } from './paths.mjs';
 import { DatabaseSync } from './sqlite.mjs';
@@ -456,7 +456,162 @@ const MIGRATIONS = [
     spec TEXT NOT NULL
   ) STRICT;
   `,
+  // 19 — the job graph, and what an open job waits on. `after_jobs`: the jobs this one was made to follow, as a JSON list of
+  // ids, kept for good so a list can say "after j12". `queued`: 1 while it has not been started — code starts it once every
+  // job it follows has closed DONE (jobs.mjs `startQueued`); null once started, or for a job made to run at once.
+  // `waits`: why a job that stopped on a question waits — `question`, or `accept:<kind>` when its DONE could not be verified
+  // and it asks for the work to be taken as it stands; null while it waits on nothing. All nullable: a job from before has none.
+  (db) => addColumnsIfMissing(db, 'jobs', ['after_jobs TEXT', 'queued INTEGER', 'waits TEXT']),
+  // 20 — two kinds of memory, and a state for what is put away. A rule is how the user wants things done; a fact is
+  // something true the code cannot say; a workflow (`procedure`) stays what it was. Every memory is carried over by
+  // code, none lost: a preference is a rule, and so is a decision the user pinned (pinned meant "first in the block",
+  // where only rules are now); every other decision, fact and trap is a fact. Its words, its quote, its state and its
+  // history stay, and the kind it had is written in its history (`retyped`, "was decision"). `archived` is the new
+  // state: put away by age, by a full scope or by `sumo memory adopt` — not shown, not counted, found with --archived.
+  // A topic meant a shelf ("git") and now names the one matter a memory is about, so the old word moves to the search
+  // terms, where it still finds the memory. What only served the pair judge and the eval goes: the notices, the judged
+  // pairs and the recorded misses, with their meta. SQLite cannot alter a CHECK, so the table is rebuilt; ids are kept.
+  // And one memory to a topic from here on, by an index (ONE_TOPIC).
+  (db) => {
+    // Done once: a table that already knows `archived` has had this step, and a second run would read its rules — no
+    // longer called preferences — as facts, and take its topics for shelves.
+    if (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories'`).get().sql.includes(`'archived'`)) return db.exec(ONE_TOPIC);
+    const now = new Date().toISOString();
+    db.exec('DROP TABLE IF EXISTS memories_next');
+    db.prepare(
+      `INSERT INTO memory_events (ts, memory_id, op, actor, reason)
+         SELECT ?, id, 'retyped', 'migration', 'was ' || type FROM memories WHERE type IN ('preference', 'decision', 'gotcha') ORDER BY id`,
+    ).run(now);
+    db.exec(`
+      DROP TABLE IF EXISTS notices;
+      DROP TABLE IF EXISTS memory_pairs;
+      DROP TABLE IF EXISTS search_misses;
+      DELETE FROM meta WHERE key LIKE 'notice.asked.%' OR key IN ('dream.repeats_cursor', 'dream.named_pairs', 'dream.keys_cursor', 'memory.eval', 'heard_at.claude', 'used.claude', 'heard.claude_told_at');
+
+      CREATE TABLE memories_next (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        type           TEXT NOT NULL CHECK (type IN ('rule', 'fact', 'procedure')),
+        scope          TEXT NOT NULL,
+        title          TEXT,
+        cue            TEXT,
+        body           TEXT NOT NULL,
+        topic          TEXT,
+        provenance     TEXT NOT NULL CHECK (provenance IN ('stated', 'observed', 'scanned', 'inferred')),
+        state          TEXT NOT NULL CHECK (state IN ('active', 'unconfirmed', 'superseded', 'invalid', 'rejected', 'archived')),
+        pinned         INTEGER NOT NULL DEFAULT 0,
+        importance     REAL NOT NULL,
+        scan_key       TEXT,
+        written_by     TEXT NOT NULL,
+        source_session TEXT,
+        source_turn    INTEGER,
+        source_quote   TEXT,
+        valid_from     TEXT NOT NULL,
+        invalid_at     TEXT,
+        superseded_by  INTEGER REFERENCES memories_next(id) ON DELETE SET NULL,
+        created_at     TEXT NOT NULL,
+        hits           INTEGER NOT NULL DEFAULT 0,
+        last_hit_at    TEXT,
+        gate           TEXT,
+        keys           TEXT,
+        held_for       TEXT,
+        derived_by     TEXT
+      ) STRICT;
+      INSERT INTO memories_next (id, type, scope, title, cue, body, topic, provenance, state, pinned, importance, scan_key, written_by,
+                                 source_session, source_turn, source_quote, valid_from, invalid_at, superseded_by, created_at, hits, last_hit_at,
+                                 gate, keys, held_for, derived_by)
+        SELECT id,
+               CASE WHEN type = 'procedure' THEN 'procedure' WHEN type = 'preference' OR (type = 'decision' AND pinned = 1) THEN 'rule' ELSE 'fact' END,
+               scope, title, cue, body,
+               CASE WHEN type = 'procedure' THEN topic END,
+               provenance, state, pinned,
+               CASE WHEN type = 'procedure' OR type = 'preference' OR (type = 'decision' AND pinned = 1) THEN 0.8 ELSE 0.6 END,
+               scan_key, written_by, source_session, source_turn, source_quote, valid_from, invalid_at, superseded_by, created_at, hits, last_hit_at,
+               gate,
+               CASE WHEN type = 'procedure' OR topic IS NULL OR instr(', ' || lower(COALESCE(keys, '')) || ',', ', ' || lower(topic) || ',') > 0 THEN keys
+                    WHEN keys IS NULL THEN lower(topic) ELSE keys || ', ' || lower(topic) END,
+               held_for, derived_by
+        FROM memories ORDER BY id;
+      -- An id is never handed out twice: the counter is carried over, not just the rows that are left.
+      DELETE FROM sqlite_sequence WHERE name = 'memories_next';
+      INSERT INTO sqlite_sequence (name, seq) SELECT 'memories_next', seq FROM sqlite_sequence WHERE name = 'memories';
+
+      DROP TRIGGER IF EXISTS memories_fts_insert;
+      DROP TRIGGER IF EXISTS memories_fts_delete;
+      DROP TRIGGER IF EXISTS memories_fts_update;
+      DROP TABLE IF EXISTS memories_fts;
+      DROP TABLE memories;
+      ALTER TABLE memories_next RENAME TO memories;
+
+      CREATE INDEX memories_scope_state ON memories(scope, state);
+      CREATE UNIQUE INDEX memories_active_scan_key ON memories(scope, scan_key)
+        WHERE scan_key IS NOT NULL AND state = 'active';
+
+      CREATE VIRTUAL TABLE memories_fts USING fts5(
+        title, cue, body, topic, keys,
+        content='memories', content_rowid='id', tokenize='porter unicode61'
+      );
+      INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');
+      -- A memory in force is given its topic a moment after it is stored, and the index keeps a changed entry's words
+      -- until it next merges unless told to drop them at once: told here, for good, so a purge finds nothing left behind.
+      INSERT INTO memories_fts(memories_fts, rank) VALUES ('secure-delete', 1);
+
+      CREATE TRIGGER memories_fts_insert AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, title, cue, body, topic, keys)
+        VALUES (new.id, new.title, new.cue, new.body, new.topic, new.keys);
+      END;
+      CREATE TRIGGER memories_fts_delete AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, title, cue, body, topic, keys)
+        VALUES ('delete', old.id, old.title, old.cue, old.body, old.topic, old.keys);
+      END;
+      CREATE TRIGGER memories_fts_update AFTER UPDATE OF title, cue, body, topic, keys ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, title, cue, body, topic, keys)
+        VALUES ('delete', old.id, old.title, old.cue, old.body, old.topic, old.keys);
+        INSERT INTO memories_fts(rowid, title, cue, body, topic, keys)
+        VALUES (new.id, new.title, new.cue, new.body, new.topic, new.keys);
+      END;
+    `);
+    db.exec(ONE_TOPIC);
+    // A home with something an adoption would act on waits for `sumo memory adopt`: rules and facts in force to sort,
+    // or a journal reaching past the thirty days it is kept (sessions.mjs). Until the user has seen and taken its plan,
+    // nothing is put away for its age and no turn is pruned — months of history do not go on an upgrade alone. A home
+    // with neither waits for nothing: marked all the same, it could never have been adopted, and never tidied.
+    const kept = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const old = db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM memories WHERE scan_key IS NULL AND type != 'procedure' AND state = 'active')
+              + (SELECT COUNT(*) FROM user_turns WHERE ts < ?1) + (SELECT COUNT(*) FROM replies WHERE ts < ?1) AS n`,
+      )
+      .get(kept).n;
+    if (old > 0) db.prepare(`INSERT INTO meta (key, value) VALUES ('memory.adopt', 'due') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
+  },
+  // 21: a topic is held once in a scope whatever the kind. Schema 20 held it once to a kind, so a correction the pass
+  // sorted as the other kind — "slate uses pnpm" a rule, "slate moved to bun" a fact — stood beside what it corrected,
+  // both in force on one topic. Where a rule and a fact share one, the newer keeps it; the older stays in force without
+  // (code cannot know which of the two the user still means), found by its words. Run again, it changes nothing.
+  (db) => {
+    db.exec(`
+      UPDATE memories SET topic = NULL
+        WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL
+          AND id NOT IN (SELECT MAX(id) FROM memories WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL GROUP BY scope, topic);
+      DROP INDEX IF EXISTS memories_one_topic;
+      CREATE UNIQUE INDEX memories_one_topic ON memories(scope, topic)
+        WHERE topic IS NOT NULL AND state = 'active' AND type != 'procedure';
+    `);
+  },
 ];
+
+/**
+ * One memory to a topic, held by the table itself, as schema 20 made it: of the rules and facts in force, a scope
+ * has one of a kind on a topic (schema 21 holds it once whatever the kind). Where two share one — a database a development build of this step already sorted — the newest keeps it and
+ * the others are left without (they stay findable by their words and search terms): the same every time it is run.
+ */
+const ONE_TOPIC = `
+  UPDATE memories SET topic = NULL
+    WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL
+      AND id NOT IN (SELECT MAX(id) FROM memories WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL GROUP BY scope, type, topic);
+  CREATE UNIQUE INDEX IF NOT EXISTS memories_one_topic ON memories(scope, type, topic)
+    WHERE topic IS NOT NULL AND state = 'active' AND type != 'procedure';
+`;
 
 /**
  * ALTER TABLE … ADD COLUMN for each definition whose column the table does not have yet, so a
@@ -540,23 +695,40 @@ const HALF_MADE_MS = 60_000;
  * made by a process that got here first. One that cannot be made stops the upgrade, said with why: a migration also
  * changes rows (16 rejected the guesses still waiting), and none runs without the copy that would undo it.
  */
+/** Whether the copy at this path is empty and was left a while ago: one a process died making. */
+function halfMade(copy) {
+  let fd;
+  try {
+    fd = openSync(copy, 'r');
+    const left = fstatSync(fd);
+    return left.size === 0 && Date.now() - left.mtimeMs > HALF_MADE_MS;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 function copyAside(db, file, version) {
   const copy = `${file}.pre-v${version}.bak`;
-  // An empty copy left a while ago is one a process died making: it is made again. A fresh empty one is another
-  // process's at work.
-  try {
-    const left = statSync(copy);
-    if (left.size === 0 && Date.now() - left.mtimeMs > HALF_MADE_MS) rmSync(copy, { force: true });
-  } catch {
-    // Not there: the usual case.
-  }
   const refused = (cause) =>
     new Error(`the database could not be copied aside before upgrading it (${cause.code ?? cause.message}) — nothing was changed: it is still at schema ${version}, and sumo runs again once a copy can be written beside it (free some disk space): ${file}`, { cause });
-  try {
-    closeSync(openSync(copy, 'wx', 0o600));
-  } catch (cause) {
-    if (cause.code === 'EEXIST') return;
-    throw refused(cause);
+  // Made only if it is not there (`wx`): one that is there is kept — except an empty copy left a while ago, which a
+  // process died making and is made again; a fresh empty one is another process's at work. What is there is judged
+  // through the one descriptor it was opened by, never by its name a second time.
+  const make = () => {
+    try {
+      closeSync(openSync(copy, 'wx', 0o600));
+      return true;
+    } catch (cause) {
+      if (cause.code === 'EEXIST') return false;
+      throw refused(cause);
+    }
+  };
+  if (!make()) {
+    if (!halfMade(copy)) return;
+    rmSync(copy, { force: true });
+    if (!make()) return;
   }
   try {
     db.exec(`VACUUM INTO '${copy.replaceAll("'", "''")}'`);
