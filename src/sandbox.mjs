@@ -376,8 +376,41 @@ const HOME_WHY = [...GUARDED_WHY, ...whyOf(HOME_GUARDED)];
  * the conversation itself) and each turn's /undo (whose files sumo writes back); the backups a restore puts back; and
  * the chat's history of what was typed; and the scorecard routing reads (a file the shell wrote would choose the models). Nothing sandboxed writes them: the passes and the chat run as sumo. The home is
  * not the shell's to write at all (`writablePlaces`); these hold where it lies in a place that is — a home under /tmp.
+ * `cursor` is the folder Cursor's agents are run in, with the `.git` that stops git looking above it (src/cursor.mjs).
+ * Two more are sumo's by shape, not by one name: every copy of the database beside it (`memory.db.pre-v18.bak`, one a
+ * restore set aside — a restore puts one back), and the jobs (`SUMO_JOBS`).
  */
-const SUMO_PRIVATE = ['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json', 'adopt'];
+const SUMO_PRIVATE = ['memory.db', 'memory.db-wal', 'memory.db-shm', 'mcp.json', 'bin', 'models', 'eval.env', 'scribe.lock', 'dream.lock', 'logs', 'backups', 'history', 'scorecard.json', 'adopt', 'cursor'];
+const SUMO_OWN = "it is sumo's own: its memory, settings or program";
+/**
+ * Every job's folder is sumo's too, all of it: the brief and the report (a report is carried into the briefs of the jobs
+ * that waited for it), the inbox (read as what the user told the job), the questions and answers, the pulse the stall
+ * watchdog reads, the verdict, the outputs kept whole. One folder there is a shell's to write — the worktree a job was
+ * given, `jobs/<id>/tree`, and only for the job whose root it is (`ownTreeIds`).
+ */
+const SUMO_JOBS = "it is sumo's own: a job's files — what it was asked, what it reported, what it is told and what judges it";
+
+/**
+ * The jobs whose worktree — `jobs/<id>/tree` in sumo's home — one of the roots is, or lies in (a project in a subfolder
+ * of its repository): their ids. None for a chat, or a job that works in the project itself.
+ */
+function ownTreeIds(roots, sumo) {
+  const given = roots.flatMap((root) => [root, real(root)]).filter(Boolean);
+  const ids = [sumo, real(sumo)].filter(Boolean).flatMap((place) => {
+    const tree = new RegExp(`^${literally(join(place, 'jobs'))}/([^/]+)/tree(?:/|$)`, 'i');
+    return given.map((root) => tree.exec(root)?.[1]);
+  });
+  return [...new Set(ids.filter(Boolean))];
+}
+
+/** Either case of a letter, for a character class: the disk does not tell them apart, whichever way a pattern is matched. */
+const eitherCase = (c) => [...new Set([c.toLowerCase(), c.toUpperCase()])].map((x) => (/[\]\\^-]/.test(x) ? `\\${x}` : x)).join('');
+/**
+ * One name on a path that is not `name`, as a pattern without look-ahead — seatbelt's regexes have none: it parts from
+ * the name at some letter, stops short of it, or runs on past it.
+ */
+const notNamed = (name) =>
+  `(${[...[...name].map((c, i) => `${literally(name.slice(0, i))}${i === 0 ? `[^/${eitherCase(c)}][^/]*` : `([^/${eitherCase(c)}][^/]*)?`}`), `${literally(name)}[^/]+`].join('|')})`;
 
 /** The directories on the PATH, absolute: a program put in one runs whenever its name is typed. */
 const pathDirs = (env = process.env) => [...new Set(String(env.PATH ?? '').split(':').filter((d) => d.startsWith('/')).map((d) => resolve(d)))];
@@ -393,7 +426,11 @@ export function guardedWhy(path, { roots = [], home = homedir(), sumo = paths().
   const lower = path.toLowerCase();
   for (const place of [sumo, real(sumo)].filter(Boolean)) {
     const name = SUMO_PRIVATE.find((n) => lower === join(place, n).toLowerCase() || lower.startsWith(`${join(place, n).toLowerCase()}/`));
-    if (name) return name === 'mcp.json' ? 'it is the MCP allow list, which says what may run unasked' : 'it is sumo\'s own: its memory, settings or program';
+    if (name) return name === 'mcp.json' ? 'it is the MCP allow list, which says what may run unasked' : SUMO_OWN;
+    // Every copy of the database, whatever a migration or a restore named it.
+    if (dirname(lower) === place.toLowerCase() && basename(lower).startsWith('memory.db')) return SUMO_OWN;
+    const jobs = join(place, 'jobs').toLowerCase();
+    if (inside(lower, jobs) && !ownTreeIds(roots, sumo).some((id) => inside(lower, join(jobs, id.toLowerCase(), 'tree')))) return SUMO_JOBS;
   }
   const homes = new Set([home, real(home)].filter(Boolean));
   const bases = [...new Set([...roots, home].flatMap((base) => [base, real(base)]).filter(Boolean))].sort((a, b) => b.length - a.length);
@@ -509,8 +546,8 @@ const literally = (path) => path.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`)
  * a repository's config and hooks below each root — one the shell made or cloned is as much git's to run later, by the
  * user's `git status` going into a submodule or an editor scanning the folder, as the root's own — and the `.git` there
  * itself, so neither a `.git` file pointing elsewhere nor a whole `.git` moved in brings its own; the config and hooks
- * of the root repository's submodules and worktrees; and the copies of the database a migration leaves, which a restore
- * puts back. A root's own `git init` still makes its own. Not caught: a folder moved in whole from a place the shell may
+ * of the root repository's submodules and worktrees; and, in sumo's home, every copy of the database beside it, which a
+ * restore puts back, and the jobs — all of them, but the one worktree a root is (`SUMO_JOBS`). A root's own `git init` still makes its own. Not caught: a folder moved in whole from a place the shell may
  * write, with a repository inside it — sumo's own git never runs what such a one names (`ownGit`).
  */
 export function readOnlyPatterns(roots, { sumo = paths().home } = {}) {
@@ -532,7 +569,12 @@ export function readOnlyPatterns(roots, { sumo = paths().home } = {}) {
       patterns.push(`^${literally(dir)}/${own}$`, `^${literally(dir)}/modules/(.+/)?${own}$`, `^${literally(dir)}/worktrees/(.+/)?${GIT_OWN_MADE}$`, ...worktreeLinks(dir).map((file) => `^${literally(file)}$`));
     }
   }
-  patterns.push(`^${literally(real(sumo) ?? sumo)}/memory\\.db\\.pre-v[0-9]+\\.bak$`);
+  const home = literally(real(sumo) ?? sumo);
+  patterns.push(`^${home}/memory\\.db[^/]*$`);
+  // The jobs, there or not: all of them — but, for a job at work in the worktree it was given, that one tree.
+  const [id] = ownTreeIds(roots, sumo);
+  if (id === undefined) patterns.push(`^${home}/jobs(/.*)?$`);
+  else patterns.push(`^${home}/jobs$`, `^${home}/jobs/${notNamed(id)}(/.*)?$`, `^${home}/jobs/${literally(id)}$`, `^${home}/jobs/${literally(id)}/${notNamed('tree')}(/.*)?$`);
   return [...new Set(patterns)];
 }
 

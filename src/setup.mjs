@@ -726,10 +726,12 @@ function launcherRuns() {
 
 /**
  * What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. `spool` is
- * from before the hooks for Claude Code were removed: a home made then may still hold one.
+ * from before the hooks for Claude Code were removed: a home made then may still hold one. A chat writes the scorecard
+ * unasked and the memory passes take their locks, so a home that was ever used holds those: left out, the folder stayed.
+ * `cursor` is where Cursor's agents are run (src/cursor.mjs); a scorecard's `.tmp` is one a write that died left half-made.
  */
-const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db', 'adopt']);
-const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name);
+const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db', 'adopt', 'scorecard.json', 'scribe.lock', 'dream.lock', 'cursor']);
+const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name) || /^scorecard\.json\.[0-9a-f-]{36}\.tmp$/.test(name);
 
 /** The servers of the local model an older Sumo ran for this home: every llama-server whose command line names its models folder. */
 function serversFor(home) {

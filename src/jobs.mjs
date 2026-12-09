@@ -517,9 +517,10 @@ function besideLines(project, other, tree) {
  * With `after` — the jobs this one waits for — the job is made queued: it has an id and a route and shows in the
  * lists, but no brief and no start yet. Those are written when it is started (`startQueued`), once every job it names
  * has closed DONE: where a worker begins, the change a reviewer judges and what the project looks like are all as they
- * stand then, after the work it waited for.
+ * stand then, after the work it waited for. A retry of such a job names them as `waited`: they are done, so it is made
+ * started, not queued, and furnished at once — their reports in its brief, their outside reads its own.
  */
-export async function newJob(db, { project: nameOrAlias, title, agent = 'worker', task, guide: guideName, reviews, testsMayChange = false, retryOf, start, attempts = 1, ownTree = false, route: routed, after = [], now = new Date().toISOString() }) {
+export async function newJob(db, { project: nameOrAlias, title, agent = 'worker', task, guide: guideName, reviews, testsMayChange = false, retryOf, start, attempts = 1, ownTree = false, route: routed, after = [], waited = [], now = new Date().toISOString() }) {
   // An option another kind of job has no use for is refused before anything is made: read and dropped, a review asked for in
   // two attempts made two workers and reviewed nothing, and a scout was told nothing of the tests it was let change.
   if (reviews !== undefined && agent !== 'reviewer') throw new UsageError('--reviews goes with --agent reviewer');
@@ -572,7 +573,7 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
         `INSERT INTO jobs (project, title, agent, status, session_id, created_at, updated_at, model, effort, route_reason, retry_of, risky, after_jobs, queued)
          VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(project.slug, title.trim(), agent, session?.id ?? null, now, now, route.model, route.effort, route.reason, retryOf ?? null, route.risky ? 1 : 0, waits.length > 0 ? JSON.stringify(waits) : null, waits.length > 0 ? 1 : null);
+      .run(project.slug, title.trim(), agent, session?.id ?? null, now, now, route.model, route.effort, route.reason, retryOf ?? null, route.risky ? 1 : 0, waits.length > 0 || waited.length > 0 ? JSON.stringify(waits.length > 0 ? waits : waited) : null, waits.length > 0 ? 1 : null);
     const id = Number(lastInsertRowid);
     // The sorting that routed it was asked before it was there: now it is the job's, in the ledger.
     sortingOf(db, route, id);
@@ -737,7 +738,13 @@ export async function retry(db, id, { now = new Date().toISOString() } = {}) {
   // Its baseline comes too: taken again now, it would call the first attempt's breakage "already there".
   // A first attempt made in a worktree of its own left nothing in the project to answer for.
   const start = !state?.tree && state?.snap && stillThere(getProject(db, old.project).path, state.snap) ? { snap: state.snap, declared: state.declared, baseline: state.baseline, asked: state.asked ?? [], green: state.green ?? [] } : undefined;
-  const { job, warnings } = await newJob(db, { project: old.project, title: `${old.title} (retry of j${id})`, agent: old.agent, task, reviews, testsMayChange, retryOf: id, start, now });
+  // What the first attempt waited for, the retry has too: those jobs closed DONE before it ran, so nothing is waited for
+  // again — it starts now, with their reports. The task alone, read back from the brief, would leave them behind.
+  const waited = afterOf(old).filter((dep) => standingOf(db, dep).state === 'done');
+  const { job, warnings } = await newJob(db, { project: old.project, title: `${old.title} (retry of j${id})`, agent: old.agent, task, reviews, testsMayChange, retryOf: id, start, waited, now });
+  // What the attempt read outside the machine — itself, or through a report it was handed — reaches the retry through its
+  // notes and report: the retry is marked as having read it, so what it says it learned is held for the user all the same.
+  for (const read of outsideReads(db, id)) noteOutsideRead(db, job.id, read);
 
   const oldNotes = readOr(fileOf(id, 'notes.md')).trim();
   const oldReport = readOr(fileOf(id, 'report.md')).trim();
