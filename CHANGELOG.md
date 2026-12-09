@@ -4,6 +4,60 @@ What each release changed for you. The commit of each version has the full detai
 
 ## Unreleased
 
+- **Memory keeps less, and says it better: two kinds, rules and facts.** Sumo saved nearly everything you said in
+  passing, searched it constantly, and a search answered with pages. Now a **rule** is how you want things done
+  (always, never, prefer, from now on): every rule in force is in the block a session starts with — those that hold
+  everywhere and the project's — each whole, and the model is never told to search for one. A **fact** is something
+  durable and true that the code cannot say (about you, your setup, a project, a trap that cost time): never in the
+  block, looked up when a question would otherwise be asked. `sumo add rule|fact "<text>"`; `preference` is still
+  read as rule, `decision` and `gotcha` as fact, with a line saying so. Taught workflows (`sumo learn`) are as they
+  were. The block no longer carries facts, look-alike questions or a list of topics to go and search.
+- **Nothing is filed unless you plainly stated it to last.** "Stated in passing still counts" is gone from the
+  pass, and so is filing traps out of sumo's own replies (a job's `## Learned` trap is still kept, as a fact). A
+  memory is one clean sentence the filing model writes — one line, 200 characters at most — kept with the evidence
+  for it: your exact words and the turn they were typed in. Code still checks that quote against the turn, letter
+  for letter, and drops a sentence whose quote is not there. `sumo show <id>` shows the sentence, the quote, the turn
+  and the day; a question about a held memory shows both. What you save yourself with `sumo add` is kept as typed.
+- **One memory to a matter.** Each memory has a short topic (`package-manager`). A new statement on the topic of a
+  memory the pass derived, in the same scope, takes its place — `sumo history` keeps what it said — instead of
+  standing beside it. One you wrote, confirmed or pinned is never rewritten by the pass: the new statement is held
+  and you are asked with both, "replace m7 … with …?". The pair judge, the look-alike and contradiction notices and
+  the "rules said twice" check are removed with what they were for.
+- **Memory has a size.** A scope — everything, or one project — holds 30 rules and 50 facts. When a full scope
+  takes a new memory, one the pass derived is archived to make room (of rules, one never loaded first); nothing you
+  wrote, confirmed or pinned is ever put away to make room — with only yours left, the new one is held and the
+  question says the scope is full and how to choose. A fact nobody was shown for 60 days is archived by the weekly
+  tidy; rules do not age. **Archived** is a state of its own: not deleted, not shown, not counted, found with
+  `sumo search --archived` — finding one sumo put away by itself brings it back, and `sumo confirm <id>` brings back
+  any.
+- **A search answers with facts, in about 300 tokens.** `sumo search` — and a job's `search_memory` — prints one
+  line a fact with its id, the best first, and counts what did not fit; no more turns and replies under it. Rules
+  are searched with `--type rule`, the journal with `--turns`. A search that finds nothing among the facts says
+  when rules or archived memories hold the words. The record of searches that found nothing is gone.
+- **The journal is kept 30 days.** A memory carries its quote, so it does not need its turn: the weekly tidy prunes
+  turns and replies older than 30 days and says how many. What Claude Code's hooks wrote before they were removed
+  is no longer read by the pass.
+- **After upgrading: `sumo memory adopt`.** The upgrade itself loses nothing and needs no model: every memory is
+  carried over by code — a preference is a rule, a pinned decision too, every other decision, fact and trap a fact —
+  with its words, its quote and its history, and a copy of the database is made first. Your memory then works, but
+  it is as large as it was, and until you adopt nothing is archived for its age and the journal is not pruned.
+  `sumo memory adopt` writes memory as it stands to a file, asks the model that files memory (a few cents, said
+  before it spends) to sort every memory — keep as a rule or a fact in one clean sentence with a topic, merge into
+  another, or drop with the reason — and writes a plan you can read and edit, printing where. It changes nothing.
+  `sumo memory adopt --apply <plan>` does exactly what that file says after showing the counts and taking a typed
+  yes, a copy of the database made first and the command that restores it printed: a drop is an archive with its
+  reason, nothing is deleted, the journal is pruned to its 30 days, and a plan made for memory that has changed
+  since is refused. What you typed, confirmed or pinned is kept as typed unless you move a suggestion under "Yours,
+  changed" yourself. With `memory.model` off the plan keeps every memory and only the caps and the prune apply.
+- **A project's card, and a job's brief, carry its rules and no longer its facts.** The card that arrives when a
+  project comes up says every rule of that project, whole — it used to cut them to fit and point at a search —
+  then what was read off its files, where it was left and its workflows. Its facts and the traps jobs learned are
+  looked up: by the chat before it asks you something, by a job through `search_memory`. A brief carries every
+  rule that holds everywhere, whole. `sumo memory status` says what memory holds — rules, facts, archived, the
+  journal — and whether the home still waits to be adopted.
+- `sumo memory rebuild` and `sumo memory eval` are removed: with a journal of 30 days there is little to read
+  again, and a memory rests on the quote it carries. `sumo apply` takes no `--source`.
+
 - **Sumo hears its own chat, and nothing else: the hooks for Claude Code are removed.** `sumo hook <event>` and
   `sumo help hooks` are gone, with the spool that kept what a hook could not write, the "last heard from Claude
   Code" row and failure in `sumo memory status`, `check` and `sumo doctor`, the warning in the memory block, and the

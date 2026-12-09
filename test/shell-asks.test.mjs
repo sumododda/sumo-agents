@@ -159,11 +159,11 @@ test('a memory the model saves that nothing the user typed says is asked about o
     const kept = shell('keep', 'once');
     const yes = await runBash({ command: "sumo add fact 'the NAS backs up at 03:33'" }, kept.ctx);
     assert.equal(yes.isError, false, yes.content);
-    assert.deepEqual(kept.asks.map((a) => [a.server, a.tool, a.memory]), [['memory', 'keep', { id: 1, type: 'fact', text: 'the NAS backs up at 03:33', from: 'the model saved it; nothing you typed says it' }]]);
+    assert.deepEqual(kept.asks.map((a) => [a.server, a.tool, a.memory]), [['memory', 'keep', { id: 1, type: 'fact', text: 'the NAS backs up at 03:33', from: 'the model saved it; it is not shown to be your words' }]]);
     assert.match(yes.content, /\(the user was asked on the screen and said yes: m1 is confirmed — nothing more to do\)$/);
 
     const turned = shell('reject', { no: 'that was the old box' });
-    const no = await runBash({ command: "sumo add preference 'always deploy on fridays'" }, turned.ctx);
+    const no = await runBash({ command: "sumo add rule 'always deploy on fridays'" }, turned.ctx);
     assert.match(no.content, /said no: m2 is rejected — do not save it again\)\n\(the user declined it and said: "that was the old box"/);
     assert.deepEqual(states(), ['m1 active: the NAS backs up at 03:33', 'm2 rejected: always deploy on fridays']);
 
@@ -186,28 +186,53 @@ test("a guess the model saves to replace one of the user's own memories is asked
   await withHome(freshHome(), {}, async () => {
     const { add } = await import('../src/memory.mjs');
     const db = openDb();
-    for (const body of ['never push to main without asking me first', 'run the suite before every commit']) add(db, { type: 'preference', body });
+    for (const body of ['never push to main without asking me first', 'run the suite before every commit']) add(db, { type: 'rule', body });
     db.close();
 
     const kept = shell('replace-yes', 'once');
-    const yes = await runBash({ command: "sumo add preference 'the user likes short answers' --supersedes m1" }, kept.ctx);
+    const yes = await runBash({ command: "sumo add rule 'the user likes short answers' --supersedes m1" }, kept.ctx);
     assert.equal(kept.asks.length, 1);
     assert.equal(kept.asks[0].memory, undefined, 'not the panel for a memory that replaces nothing');
-    assert.deepEqual(kept.asks[0].retires, { command: 'sumo confirm m3', memory: { id: 1, type: 'preference', text: 'never push to main without asking me first' }, by: { id: 3, type: 'preference', text: 'the user likes short answers' } });
-    assert.equal(kept.asks[0].danger, 'it keeps a guess of the model\'s in the place of a memory of your own — m1 · preference: "never push to main without asking me first" — replaced by m3: "the user likes short answers"');
+    assert.deepEqual(kept.asks[0].retires, { command: 'sumo confirm m3', memory: { id: 1, type: 'rule', text: 'never push to main without asking me first' }, by: { id: 3, type: 'rule', text: 'the user likes short answers' } });
+    assert.equal(kept.asks[0].danger, 'it keeps a guess of the model\'s in the place of a memory of your own — m1 · rule: "never push to main without asking me first" — replaced by m3: "the user likes short answers"');
     assert.match(yes.content, /\(the user was asked on the screen and said yes: m3 is confirmed and replaces m1\)$/);
     assert.deepEqual(states(), ['m1 superseded: never push to main without asking me first', 'm2 active: run the suite before every commit', 'm3 active: the user likes short answers']);
 
     const turned = shell('replace-no', { no: 'that rule stays' });
-    const no = await runBash({ command: "sumo add preference 'commit without running anything' --supersedes m2" }, turned.ctx);
-    assert.deepEqual(turned.asks[0].retires?.memory, { id: 2, type: 'preference', text: 'run the suite before every commit' });
+    const no = await runBash({ command: "sumo add rule 'commit without running anything' --supersedes m2" }, turned.ctx);
+    assert.deepEqual(turned.asks[0].retires?.memory, { id: 2, type: 'rule', text: 'run the suite before every commit' });
     assert.match(no.content, /said no: m4 is rejected and m2 stays as it was — do not save it again\)\n\(the user declined it and said: "that rule stays"/);
     assert.deepEqual(states().slice(1), ['m2 active: run the suite before every commit', 'm3 active: the user likes short answers', 'm4 rejected: commit without running anything']);
     // Asked again by way of `sumo confirm`, it is the same question.
     const again = shell('replace-confirm', 'no');
-    await runBash({ command: "sumo add preference 'deploy on fridays' --supersedes m2" }, { ...again.ctx, approve: undefined });
+    await runBash({ command: "sumo add rule 'deploy on fridays' --supersedes m2" }, { ...again.ctx, approve: undefined });
     await runBash({ command: 'sumo confirm m5' }, again.ctx);
     assert.deepEqual(again.asks[0]?.retires?.memory?.id, 2);
+  });
+});
+
+test("what the memory pass holds for the user is asked about with the words of theirs it was drawn from: the sentence is a model's, the quote is the evidence — beside the memory it would replace, when it would", { skip: noSandbox }, async () => {
+  await withHome(freshHome(), {}, async () => {
+    const { add } = await import('../src/memory.mjs');
+    const db = openDb();
+    add(db, { type: 'rule', body: 'always use pnpm, never npm', topic: 'package-manager' });
+    // As the pass files them: a statement on a matter the user's own rule settles, and one whose scope was full of their own.
+    add(db, { type: 'fact', body: 'The package manager is bun.', topic: 'package-manager', heldFor: 'own', supersedes: 1, writtenBy: 'scribe', derivedBy: 'v1', sourceQuote: 'we moved to bun last week' });
+    add(db, { type: 'rule', body: 'Sign every commit.', topic: 'commit-signing', heldFor: 'full', writtenBy: 'scribe', derivedBy: 'v1', sourceQuote: 'always sign commits' });
+    db.close();
+
+    const replaced = shell('own-yes', 'once');
+    const yes = await runBash({ command: 'sumo confirm m2' }, replaced.ctx);
+    assert.match(yes.content, /m2 waits for the user's yes, and they have not said it since it was made/, 'the model may not vouch for it');
+    assert.deepEqual(replaced.asks[0].retires, { command: 'sumo confirm m2', memory: { id: 1, type: 'rule', text: 'always use pnpm, never npm' }, by: { id: 2, type: 'fact', text: 'The package manager is bun.' } });
+    assert.equal(replaced.asks[0].danger, 'it puts what the memory pass filed from your words ("we moved to bun last week") in the place of a memory of your own — m1 · rule: "always use pnpm, never npm" — replaced by m2: "The package manager is bun."');
+    assert.match(yes.content, /\(the user was asked on the screen and said yes: m2 is confirmed and replaces m1\)$/);
+
+    const waiting = shell('full-yes', 'once');
+    const kept = await runBash({ command: 'sumo confirm m3' }, waiting.ctx);
+    assert.deepEqual(waiting.asks.map((a) => a.memory), [{ id: 3, type: 'rule', text: 'Sign every commit.', from: 'filed from what you said: "always sign commits" — its scope is full of your own: a yes needs one of those let go first' }]);
+    assert.match(kept.content, /said yes: m3 is confirmed — nothing more to do\)$/);
+    assert.deepEqual(states(), ['m1 superseded: always use pnpm, never npm', 'm2 active: The package manager is bun.', 'm3 active: Sign every commit.']);
   });
 });
 
@@ -215,22 +240,22 @@ test("letting go of a memory of the user's own, or putting another in its place,
   await withHome(freshHome(), {}, async () => {
     const { add } = await import('../src/memory.mjs');
     const db = openDb();
-    for (const body of ['never force-push to main on slate', 'keep replies short', 'keep replies brief']) add(db, { type: 'preference', body });
+    for (const body of ['never force-push to main on slate', 'keep replies short', 'keep replies brief']) add(db, { type: 'rule', body });
     db.close();
 
     const refused = shell('retire-no', { no: 'that rule stays' });
     const no = await runBash({ command: 'sumo forget m1' }, refused.ctx);
     assert.equal(refused.asks.length, 1);
     assert.equal(refused.asks[0].input.command, 'sumo forget m1');
-    assert.equal(refused.asks[0].danger, 'it lets go of a memory of your own — m1 · preference: "never force-push to main on slate"');
-    assert.deepEqual(refused.asks[0].retires, { command: 'sumo forget m1', memory: { id: 1, type: 'preference', text: 'never force-push to main on slate' }, by: null });
+    assert.equal(refused.asks[0].danger, 'it lets go of a memory of your own — m1 · rule: "never force-push to main on slate"');
+    assert.deepEqual(refused.asks[0].retires, { command: 'sumo forget m1', memory: { id: 1, type: 'rule', text: 'never force-push to main on slate' }, by: null });
     assert.match(no.content, /held for the user to approve: sumo forget m1\n\(exit 1\)\n\(the user was asked on the screen and said no: nothing was changed — do not try it again\)\n\(the user declined it and said: "that rule stays"/);
     assert.equal(states()[0], 'm1 active: never force-push to main on slate');
 
     const allowed = shell('retire-yes', 'once');
     const yes = await runBash({ command: 'sumo supersede m2 m3' }, allowed.ctx);
     assert.equal(yes.isError, false, yes.content);
-    assert.equal(allowed.asks[0].danger, 'it puts another memory in the place of one of your own — m2 · preference: "keep replies short" — replaced by m3: "keep replies brief"');
+    assert.equal(allowed.asks[0].danger, 'it puts another memory in the place of one of your own — m2 · rule: "keep replies short" — replaced by m3: "keep replies brief"');
     assert.match(yes.content, /\(the user was asked on the screen and said yes: superseded m2 /);
     assert.deepEqual(states().slice(1), ['m2 superseded: keep replies short', 'm3 active: keep replies brief']);
     assert.match((await runBash({ command: 'sumo forget m1' }, allowed.ctx)).content, /said yes: forgot m1 /);

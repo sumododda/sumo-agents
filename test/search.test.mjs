@@ -1,4 +1,4 @@
-// One search: memories first, then the conversations themselves — every word first, then any word.
+// One search: the facts remembered — or, when asked, the journal instead — every word first, then any word.
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,48 +34,75 @@ function talk(db, sessionId, lines, { project = null, from = 0 } = {}) {
     return who === 'you' ? `t${recordTurn(db, said)}` : `r${recordReply(db, said)}`;
   });
 }
-const misses = (db) => db.prepare('SELECT query, scope FROM search_misses ORDER BY rowid').all().map((r) => ({ ...r }));
 const hitsOf = (db, id) => db.prepare('SELECT hits FROM memories WHERE id = ?').get(id).hits;
 const refs = (found) => found.conversations.map((h) => h.ref);
 
-test('a topic talked through and never made a memory of is found in the conversations — the user\'s side and sumo\'s — and is not a miss', async () => {
+test('the journal is searched only when asked: a topic talked through and never made a memory of is nothing in memory, and with turns it is found on the user\'s side and on sumo\'s', async () => {
   await withDb((db) => {
     const [turn, reply] = talk(db, 's1', [
       ['you', 'what would a rewrite of the harness in rust buy us?'],
       ['sumo', 'A rust harness would start faster, but the ledger screen and the tool loop would have to be written again.'],
     ]);
-    const asked = searchAll(db, 'rust harness', { now: NOW });
+    const unasked = searchAll(db, 'rust harness', { now: NOW });
+    assert.deepEqual([unasked.memories, unasked.conversations, unasked.moreSaid], [[], [], 0], 'what was said is not memory');
+    const asked = searchAll(db, 'rust harness', { now: NOW, turns: true });
     assert.deepEqual(asked.memories, []);
     assert.deepEqual(new Set(refs(asked)), new Set([turn, reply]));
     assert.deepEqual(asked.conversations.map((h) => h.kind).sort(), ['reply', 'turn']);
     assert.equal(asked.loose, false);
 
-    // Only sumo said "ledger": before replies were kept this was a recorded miss.
-    const ledger = searchAll(db, 'ledger', { now: NOW });
+    // Only sumo said "ledger": its replies are kept beside the turns.
+    const ledger = searchAll(db, 'ledger', { now: NOW, turns: true });
     assert.deepEqual(refs(ledger), [reply]);
     assert.match(ledger.conversations[0].excerpt, /ledger screen/);
-    assert.deepEqual(misses(db), [], 'the conversations answered: nothing is kept as a miss');
   });
 });
 
-test('when a memory answers, a few lines of the conversations follow it, and only the memory shown counts as used', async () => {
+test('a memory answers alone: no line of the journal follows it, only the memory shown counts as used, and a search of the journal uses none', async () => {
   await withDb((db) => {
-    const { memory } = add(db, { type: 'decision', body: 'the roadmap is kept in the wiki, never in the repo', now: NOW });
+    const { memory } = add(db, { type: 'fact', body: 'the roadmap is kept in the wiki, never in the repo', now: NOW });
     talk(db, 's1', [1, 2, 3, 4, 5].map((n) => ['you', `roadmap idea ${n}: put the wiki page in order`]));
     const found = searchAll(db, 'roadmap wiki', { now: NOW });
     assert.deepEqual(found.memories.map((m) => m.id), [memory.id]);
-    assert.equal(found.conversations.length, 3, 'fewer than a search of the conversations alone would show');
-    assert.equal(found.moreSaid, 2, 'and the rest is counted');
+    assert.deepEqual([found.conversations, found.moreSaid], [[], 0], 'five turns say it, and none is shown or counted');
     assert.equal(hitsOf(db, memory.id), 1);
-    assert.equal(searchAll(db, 'roadmap wiki', { now: NOW, turns: true }).conversations.length, 5, '--turns is the conversations alone, all of them');
-    assert.equal(hitsOf(db, memory.id), 1, 'a search of the conversations alone uses no memory');
-    assert.deepEqual(misses(db), []);
+    const said = searchAll(db, 'roadmap wiki', { now: NOW, turns: true });
+    assert.deepEqual([said.memories, said.conversations.length], [[], 5], '--turns is the journal alone');
+    assert.equal(hitsOf(db, memory.id), 1, 'a search of the journal uses no memory');
+  });
+});
+
+test('a search answers with facts: a rule or a workflow holding the words is found only when its kind is asked for, and a search of the facts says how many rules hold them', async () => {
+  await withDb((db) => {
+    const fact = add(db, { type: 'fact', body: 'the release branch is cut on thursdays', now: NOW }).memory;
+    const rule = add(db, { type: 'rule', body: 'never push to the release branch without a review', now: NOW }).memory;
+    const flow = add(db, { type: 'procedure', title: 'cut the release branch', body: '1. tag\n2. push', now: NOW }).memory;
+    const plain = searchAll(db, 'release branch', { now: NOW });
+    assert.deepEqual([plain.memories.map((m) => m.id), plain.rules, plain.archived], [[fact.id], 1, 0]);
+    assert.equal(hitsOf(db, rule.id), 0, 'a rule counted is not a rule shown');
+    const asked = searchAll(db, 'release branch', { now: NOW, type: 'rule' });
+    assert.deepEqual([asked.memories.map((m) => m.id), asked.rules], [[rule.id], 0], 'asked for outright: found, and nothing to point at');
+    assert.deepEqual(searchAll(db, 'release branch', { now: NOW, type: 'procedure' }).memories.map((m) => m.id), [flow.id]);
+    assert.throws(() => search(db, 'release', { type: 'preference' }), /unknown type "preference" — one of: rule, fact, workflow/);
+  });
+});
+
+test('what is cut for room was not shown: within a budget the best lines that fit are the answer, the rest is counted, and only those shown count as used', async () => {
+  await withDb((db) => {
+    const ids = Array.from({ length: 6 }, (_, i) => add(db, { type: 'fact', body: `cache fact ${i}: ${'the build cache is keyed by the lockfile and the toolchain version '.repeat(2)}`, now: NOW }).memory.id);
+    const all = searchAll(db, 'build cache', { now: NOW, record: false });
+    assert.deepEqual([all.memories.length, all.more], [6, 0], 'no budget, no cut');
+    const cut = searchAll(db, 'build cache', { now: NOW, budget: 120 });
+    assert.ok(cut.memories.length >= 1 && cut.memories.length < 6, String(cut.memories.length));
+    assert.equal(cut.memories.length + cut.more, 6);
+    assert.equal(ids.filter((id) => hitsOf(db, id) > 0).length, cut.memories.length);
+    assert.equal(searchAll(db, 'build cache', { now: NOW, budget: 1, record: false }).memories.length, 1, 'always one: a budget too small for a line still answers');
   });
 });
 
 test('every word is looked for first: what holds them all is the answer, and what holds only one of them is left out', async () => {
   await withDb((db) => {
-    const both = add(db, { type: 'preference', body: 'deploy simba on weekdays only', now: NOW }).memory;
+    const both = add(db, { type: 'fact', body: 'deploy simba on weekdays only', now: NOW }).memory;
     const one = add(db, { type: 'fact', body: 'the deploy script lives in scripts/', now: NOW }).memory;
     assert.deepEqual(search(db, 'deploy weekdays', { now: NOW }).results.map((m) => m.id), [both.id]);
     assert.equal(hitsOf(db, one.id), 0, 'a candidate that was not shown was not used');
@@ -83,35 +110,22 @@ test('every word is looked for first: what holds them all is the answer, and wha
   });
 });
 
-test('only when nothing holds every word is any word tried; a result sharing two of several words answers, one sharing a single word is shown and still kept as a miss', async () => {
+test('only when nothing holds every word is any word tried; a result sharing two of several words answers, one sharing a single word is shown as loose and is no use of the memory', async () => {
   await withDb((db) => {
-    add(db, { type: 'preference', body: 'never push to main; always open a pull request', now: NOW });
-    const two = search(db, 'pull request template wording', { now: NOW });
+    const { id } = add(db, { type: 'fact', body: 'never push to main; always open a pull request', now: NOW }).memory;
+    const two = search(db, 'pull request template wording', { now: NOW, record: false });
     assert.deepEqual([two.results.length, two.fellBack, two.best, two.loose], [1, true, 2, false]);
-    assert.deepEqual(misses(db), []);
 
     const loose = search(db, 'how should I be pushing changes', { now: NOW });
     assert.deepEqual([loose.results.length, loose.fellBack, loose.best, loose.loose], [1, true, 1, true]);
-    assert.deepEqual(misses(db), [{ query: 'how should I be pushing changes', scope: 'global' }]);
 
     const all = searchAll(db, 'pushing kubernetes helm', { now: NOW });
     assert.deepEqual([all.memories.length, all.loose], [1, true]);
-    assert.equal(misses(db).length, 2, 'the one search keeps the same record');
+    assert.equal(hitsOf(db, id), 0, 'one word in common is an accident, not a use');
 
     // One word asked for is all the words: finding it is an answer.
     assert.equal(search(db, 'push', { now: NOW }).loose, false);
-    assert.equal(misses(db).length, 2);
-  });
-});
-
-test('a loose memory beside a conversation that holds the words is not a miss: the conversation answered', async () => {
-  await withDb((db) => {
-    add(db, { type: 'fact', body: 'the screen is redrawn by ink', now: NOW });
-    const [, reply] = talk(db, 's1', [['you', 'what next?'], ['sumo', 'Roadmap ideas, todo next: the ledger look, then session resume.']]);
-    const found = searchAll(db, 'roadmap ideas todo next', { now: NOW });
-    assert.deepEqual(found.memories, [], 'every word was found, so nothing holding one word is shown');
-    assert.deepEqual(refs(found), [reply]);
-    assert.deepEqual(misses(db), []);
+    assert.equal(hitsOf(db, id), 1);
   });
 });
 
@@ -119,10 +133,11 @@ test('a word in a memory\'s title or search terms outweighs the same word somewh
   await withDb((db) => {
     const inBody = add(db, { type: 'fact', body: 'the release notes mention the linter once', now: NOW }).memory;
     const inKeys = add(db, { type: 'fact', body: 'always run eslint --fix before committing code', keys: ['linter'], now: NOW }).memory;
+    const ranked = (type) => search(db, 'linter', { now: NOW, type, record: false }).results.sort((a, b) => a.rank - b.rank).map((m) => m.id);
+    assert.deepEqual(ranked('fact'), [inKeys.id, inBody.id], 'the search term before the word in passing');
     const inTitle = add(db, { type: 'procedure', title: 'linter setup', body: '1. install\n2. configure\n3. wire it into the editor and the hook that runs before a commit', now: NOW }).memory;
-    const ranked = search(db, 'linter', { now: NOW, record: false }).results.sort((a, b) => a.rank - b.rank).map((m) => m.id);
-    assert.equal(ranked.at(-1), inBody.id, `the body-only match ranks last: ${ranked}`);
-    assert.deepEqual(new Set(ranked.slice(0, 2)), new Set([inKeys.id, inTitle.id]));
+    const inSteps = add(db, { type: 'procedure', title: 'before a commit', body: '1. run the linter\n2. run the tests', now: NOW }).memory;
+    assert.deepEqual(ranked('procedure'), [inTitle.id, inSteps.id], 'and a title before a step');
   });
 });
 
@@ -133,33 +148,31 @@ test('what was said about another project is counted, not shown — unless the p
     const [simba] = talk(db, 's1', [['you', 'simba staging certificate expires in march']], { project: 'simba' });
     const [nala] = talk(db, 's2', [['you', 'nala staging certificate is a wildcard'], ['sumo', 'Noted: the staging certificate for nala is a wildcard.']], { project: 'nala' });
 
-    const plain = searchAll(db, 'staging certificate', { now: NOW });
+    const plain = searchAll(db, 'staging certificate', { now: NOW, turns: true });
     assert.deepEqual(refs(plain), [open], 'no project named: only what was said about none');
     assert.deepEqual(plain.elsewhere, { 'project:simba': 1, 'project:nala': 2 });
 
-    const inSimba = searchAll(db, 'staging certificate', { now: NOW, project: 'simba' });
+    const inSimba = searchAll(db, 'staging certificate', { now: NOW, project: 'simba', turns: true });
     assert.deepEqual(new Set(refs(inSimba)), new Set([open, simba]));
     assert.deepEqual(inSimba.elsewhere, { 'project:nala': 2 });
     assert.equal(inSimba.conversations.find((h) => h.ref === simba).project, 'simba');
 
-    const all = searchAll(db, 'staging certificate', { now: NOW, everywhere: true });
+    const all = searchAll(db, 'staging certificate', { now: NOW, everywhere: true, turns: true });
     assert.ok(refs(all).includes(nala));
     assert.deepEqual(all.elsewhere, {});
 
-    // What only another project holds is not shown, and the search is a miss in this scope.
-    assert.deepEqual(refs(searchAll(db, 'wildcard', { now: NOW })), []);
-    assert.deepEqual(misses(db), [{ query: 'wildcard', scope: 'global' }]);
+    // What only another project holds is not shown in this scope.
+    assert.deepEqual(refs(searchAll(db, 'wildcard', { now: NOW, turns: true })), []);
   });
 });
 
-test('the conversations can be held to when it was said, and a type asks for memories alone', async () => {
+test('the journal can be held to when it was said', async () => {
   await withDb((db) => {
     const [early] = talk(db, 's1', [['you', 'the deploy window is friday']], { from: 0 });
     const [late] = talk(db, 's2', [['you', 'the deploy window moved to monday']], { from: 3 * 24 * 60 });
     const cut = at(24 * 60);
-    assert.deepEqual(refs(searchAll(db, 'deploy window', { now: NOW, before: cut })), [early]);
-    assert.deepEqual(refs(searchAll(db, 'deploy window', { now: NOW, since: cut })), [late]);
-    assert.deepEqual(refs(searchAll(db, 'deploy window', { now: NOW, type: 'fact' })), [], 'a type is a kind of memory');
+    assert.deepEqual(refs(searchAll(db, 'deploy window', { now: NOW, before: cut, turns: true })), [early]);
+    assert.deepEqual(refs(searchAll(db, 'deploy window', { now: NOW, since: cut, turns: true })), [late]);
   });
 });
 
@@ -212,10 +225,9 @@ test('a turn or a reply is opened whole by the id a search printed, with what wa
 test('the words a line holds are counted as the index holds them: "policies" is "policy", so a line holding two of three words asked is an answer, not a loose match', async () => {
   await withDb((db) => {
     const [, reply] = talk(db, 's1', [['you', 'how are lookups kept'], ['sumo', 'We cache the lookup and the policy is strict.']]);
-    const asked = searchAll(db, 'caching policies kubernetes', { now: NOW });
+    const asked = searchAll(db, 'caching policies kubernetes', { now: NOW, turns: true });
     assert.deepEqual(asked.conversations.map((h) => [h.ref, h.held]), [[reply, 2]]);
     assert.equal(asked.loose, false);
-    assert.deepEqual(misses(db), []);
 
     // The same count holds a question back from the user: memory says "policies", the question "policy".
     const { id } = add(db, { type: 'fact', body: 'Retention policies for the backups are thirty days', now: NOW }).memory;
@@ -227,21 +239,21 @@ test('among any-word matches the line holding the most of the words comes first,
   await withDb((db) => {
     talk(db, 's1', [...Array.from({ length: 40 }, (_, i) => ['you', `${i % 2 ? 'box' : 'data'} ${i}`]), ...Array.from({ length: 9 }, (_, i) => ['you', `tunnel ${i}`])]);
     const [reply] = talk(db, 's2', [['sumo', `${'The move took all weekend and most of it was waiting on rsync to finish. '.repeat(40)}The old box had its data copied to the seagate drive before it was wiped.`]], { from: 60 });
-    const asked = searchAll(db, 'box data tunnel kubernetes', { now: NOW });
+    const asked = searchAll(db, 'box data tunnel kubernetes', { now: NOW, turns: true });
     assert.equal(asked.conversations[0].ref, reply, 'two of the four words: before the short lines that say one, and rank above it word for word');
     assert.equal(asked.loose, false);
-    assert.deepEqual(misses(db), []);
   });
 });
 
-test('a loose match is not a use of the memory it shows: a trap filed by an agent and only ever matched loosely still expires', async () => {
-  const { expireUnusedGotchas } = await import('../src/memory.mjs');
+test('a loose match is not a use of the memory it shows: a fact only ever matched loosely is still put away for want of use', async () => {
+  const { archiveUnused } = await import('../src/memory.mjs');
   await withDb((db) => {
-    const { id } = add(db, { type: 'gotcha', body: 'The widget cache must be warmed before the benchmark', provenance: 'observed', writtenBy: 'worker', now: at(0) }).memory;
+    const { id } = add(db, { type: 'fact', body: 'The widget cache must be warmed before the benchmark', provenance: 'observed', writtenBy: 'worker', derivedBy: 'worker', now: at(0) }).memory;
     assert.equal(searchAll(db, 'benchmark kubernetes ingress', { now: at(5) }).loose, true);
     assert.equal(search(db, 'benchmark kubernetes ingress', { now: at(6) }).loose, true);
     assert.equal(hitsOf(db, id), 0);
-    assert.equal(expireUnusedGotchas(db, new Date(Date.parse(at(0)) + 60 * 86_400_000).toISOString()), 1);
+    assert.equal(archiveUnused(db, new Date(Date.parse(at(0)) + 61 * 86_400_000).toISOString()), 1);
+    assert.equal(db.prepare('SELECT state FROM memories WHERE id = ?').get(id).state, 'archived');
   });
 });
 
@@ -282,19 +294,22 @@ test('all the words together in another project is said apart from a count of an
 test('a word no line holds as typed is tried as the start of longer words — only then, and only a word of four letters or more', async () => {
   await withDb((db) => {
     const [turn] = talk(db, 's1', [['you', 'we use Qwen3-4B for the scribe and an artisan theme']]);
-    const byStart = searchAll(db, 'qwen', { now: NOW });
+    const byStart = searchAll(db, 'qwen', { now: NOW, turns: true });
     assert.deepEqual([refs(byStart), byStart.prefix, byStart.loose], [[turn], true, false]);
     assert.match(byStart.conversations[0].excerpt, /Qwen3-4B/);
-    assert.deepEqual(refs(searchAll(db, 'art', { now: NOW })), [], '"art" is not every word that starts with it');
-    assert.equal(searchAll(db, 'scribe', { now: NOW }).prefix, false, 'a word found as typed is not widened');
-    assert.deepEqual(misses(db), [{ query: 'art', scope: 'global' }]);
+    assert.deepEqual(refs(searchAll(db, 'art', { now: NOW, turns: true })), [], '"art" is not every word that starts with it');
+    assert.equal(searchAll(db, 'scribe', { now: NOW, turns: true }).prefix, false, 'a word found as typed is not widened');
+    // The same of memories: "qwen" finds the fact that says "Qwen3-4B".
+    const { id } = add(db, { type: 'fact', body: 'the scribe ran on Qwen3-4B until October', now: NOW }).memory;
+    const fact = searchAll(db, 'qwen', { now: NOW });
+    assert.deepEqual([fact.memories.map((m) => m.id), fact.prefix], [[id], true]);
   });
 });
 
 test('a search that answered nothing offers a word one letter away that the indexes hold, and how many lines hold each word of a loose one', async () => {
   await withDb((db) => {
     talk(db, 's1', [['you', 'set the color theme of the header'], ['sumo', 'The header glyph is drawn in tty.mjs.'], ['you', 'check the logs for sleep calls']]);
-    const asked = searchAll(db, 'colour theme sleek', { now: NOW });
+    const asked = searchAll(db, 'colour theme sleek', { now: NOW, turns: true });
     assert.equal(asked.loose, true);
     assert.deepEqual(asked.byWord, [{ word: 'colour', lines: 0 }, { word: 'theme', lines: 1 }, { word: 'sleek', lines: 0 }]);
     assert.deepEqual(asked.didYouMean.find((w) => w.word === 'colour'), { word: 'colour', meant: 'color' });

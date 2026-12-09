@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { applyOps } from './apply.mjs';
-import { card } from './card.mjs';
+import { card, ruleLines } from './card.mjs';
 import { usableModels } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { autoGuides, guideBody, matchGuide, WORKER_GUIDES } from './guides.mjs';
@@ -11,7 +11,6 @@ import { alive, heldBy } from './lock.mjs';
 import { Refusal, UsageError } from './memory.mjs';
 import { callModel, failure, logRun } from './model.mjs';
 import { paths } from './paths.mjs';
-import { preferences } from './prime.mjs';
 import { getProject, isScratch } from './projects.mjs';
 import { redact } from './redact.mjs';
 import { gitMistrust, ownGit } from './sandbox.mjs';
@@ -30,8 +29,6 @@ const AGENTS = ['scout', 'worker', 'reviewer'];
 /** Work with a written way of doing it: guides/<name>.md, carried into the brief on request. */
 const GUIDES = ['fix', 'feature', 'review'];
 const BRIEF_CARD_BUDGET = 400;
-/** The user's own rules — global preferences and decisions — ride with every brief, the way the memory block opens every chat. */
-const BRIEF_RULES_BUDGET = 400;
 /** Where the project stands as a job begins — branch, what is uncommitted, the top level, the toolchain — heading included. */
 const BRIEF_SITUATION_BUDGET = 150;
 const MAX_LEARNED = 5;
@@ -438,7 +435,8 @@ function furnish(db, job, project, { task, guide, judged, reviews, testsMayChang
   let tree = null;
   try {
     const known = card(db, project.slug, { budget: BRIEF_CARD_BUDGET, now }).split('\n').slice(1, -1).join('\n') || 'Nothing yet.';
-    const rules = preferences(db, BRIEF_RULES_BUDGET).slice(1).join('\n');
+    // The user's rules ride with every brief, whole, the way the memory block opens every chat: those that hold everywhere here, the project's on its card.
+    const rules = ruleLines(db, 'global', now).join('\n');
     mkdirSync(dirOf(job.id), { recursive: true, mode: 0o700 });
     if (agent === 'reviewer' && reviews !== undefined) recordReviewTarget(job.id, reviews);
     if (own) tree = makeTree(trustedGit(project.path), join(dirOf(job.id), 'tree'));
@@ -1510,7 +1508,7 @@ function checkAgainstTask(db, job, state) {
 
 /**
  * Closes a job. What the sub-agent learned is filed by code, not by trust: only
- * as gotchas, only in this project, marked as observed, through the same
+ * as facts, only in this project, marked as observed, through the same
  * validator as every other model-written memory.
  */
 /** What a job is told when work cannot be checked here: the user takes it or not, and it has not failed. */
@@ -1597,7 +1595,7 @@ export function finish(db, id, { status, report, accept, acceptedAs = null }, no
   const outside = outsideReads(db, id);
   if (outside.length > 0 && learned.written.length > 0) {
     const held = db
-      .prepare(`UPDATE memories SET state = 'unconfirmed', provenance = 'inferred', held_for = 'outside' WHERE id IN (${learned.written.map(() => '?').join(', ')}) AND type = 'gotcha' AND state = 'active' RETURNING id`)
+      .prepare(`UPDATE memories SET state = 'unconfirmed', provenance = 'inferred', held_for = 'outside' WHERE id IN (${learned.written.map(() => '?').join(', ')}) AND type = 'fact' AND state = 'active' RETURNING id`)
       .all(...learned.written);
     if (held.length > 0) learned.applied = learned.applied.map((said) => `${said} — held for the user to confirm: this run read ${outside.join(', ')}`);
   }

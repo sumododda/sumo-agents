@@ -486,11 +486,11 @@ export function leftSpool() {
 /** How far back doctor looks for a crash to say. */
 const CRASH_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
 /** The folders of the home whose every file and folder holds the user's words or settings. */
-const PRIVATE_TREES = ['logs', 'backups', 'scribe'];
+const PRIVATE_TREES = ['logs', 'backups', 'scribe', 'adopt'];
 
 /**
  * What in the home others can read, by full path: the home and its own files; everything in the logs, the backups,
- * and the scribe's folder; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
+ * the scribe's folder and the plans and exports of `sumo memory adopt`; the jobs folder, each job's folder and the files directly in it — never deeper, where a job's
  * worktree holds a copy of a project whose files keep their own modes. The models, the launcher's folder and scratch (a
  * project) are not the user's words. Only group and other bits count: what the owner may do is the owner's.
  */
@@ -728,7 +728,7 @@ function launcherRuns() {
  * What sumo makes in its home, by name: an uninstall removes these and leaves anything else where it is. `spool` is
  * from before the hooks for Claude Code were removed: a home made then may still hold one.
  */
-const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db']);
+const MADE_HERE = new Set(['memory.db', 'memory.db-wal', 'memory.db-shm', 'backups', 'bin', 'logs', 'jobs', 'models', 'scratch', 'history', 'mcp.json', 'scribe', 'spool', 'sumo.db', 'adopt']);
 const madeHere = (name) => MADE_HERE.has(name) || /^memory\.db\.(?:pre-v\d+\.bak|damaged-|replaced-)/.test(name) || /^mcp\.json\.imported(?:-\d+)?$/.test(name);
 
 /** The servers of the local model an older Sumo ran for this home: every llama-server whose command line names its models folder. */

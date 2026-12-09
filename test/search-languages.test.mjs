@@ -23,7 +23,7 @@ test('a Japanese, Chinese or Korean word is found inside the run it was written 
   assert.match(s.sumo(['search', 'サーバー', '--turns']).out, /^t2 .*大阪[\s\S]*^t1 .*東京/m, 'newest first when both hold it');
   assert.match(s.sumo(['search', '東京 サーバー', '--turns']).out, /^t1 \[you said\] 東京のサーバーはテスト用です · \d{4}-\d{2}-\d{2}\n$/, 'every word first: only what holds them all');
   assert.match(s.sumo(['search', '東京 サーバー 名古屋', '--turns']).out, /^t1 .*東京のサーバー[\s\S]*^t2 /m, 'nothing holds them all, so any word: what holds more of the words first');
-  assert.match(s.sumo(['search', '名古屋', '--turns']).out, /^nothing in the conversations for: 名古屋/);
+  assert.match(s.sumo(['search', '名古屋', '--turns']).out, /^nothing in the journal for: 名古屋/);
 });
 
 test('of memories holding the Japanese words searched for, the one holding more of them ranks first', () => {
@@ -45,7 +45,7 @@ test('a search in English is the index\'s alone, as it was: stems still match, a
   assert.match(s.sumo(['search', 'servers running']).out, /^m1 /, 'other forms of the words, through the stemmer');
   assert.match(s.sumo(['search', 'erver']).out, /^nothing in memory for: erver/, 'never a piece of a word, as a text search would');
   s.hook('prompt', { session_id: 'one', prompt: 'the staging server runs on the mac mini' });
-  assert.match(s.sumo(['search', 'erver', '--turns']).out, /^nothing in the conversations for: erver/);
+  assert.match(s.sumo(['search', 'erver', '--turns']).out, /^nothing in the journal for: erver/);
   // What --turns is handed is the expression, not the words: the words of other scripts read back from it are the same.
   assert.deepEqual(cjkTerms(ftsQuery('東京 "サーバー" and server')), cjkTerms('東京 "サーバー" and server'));
 });

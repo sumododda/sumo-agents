@@ -462,6 +462,115 @@ const MIGRATIONS = [
   // `waits`: why a job that stopped on a question waits — `question`, or `accept:<kind>` when its DONE could not be verified
   // and it asks for the work to be taken as it stands; null while it waits on nothing. All nullable: a job from before has none.
   (db) => addColumnsIfMissing(db, 'jobs', ['after_jobs TEXT', 'queued INTEGER', 'waits TEXT']),
+  // 20 — two kinds of memory, and a state for what is put away. A rule is how the user wants things done; a fact is
+  // something true the code cannot say; a workflow (`procedure`) stays what it was. Every memory is carried over by
+  // code, none lost: a preference is a rule, and so is a decision the user pinned (pinned meant "first in the block",
+  // where only rules are now); every other decision, fact and trap is a fact. Its words, its quote, its state and its
+  // history stay, and the kind it had is written in its history (`retyped`, "was decision"). `archived` is the new
+  // state: put away by age, by a full scope or by `sumo memory adopt` — not shown, not counted, found with --archived.
+  // A topic meant a shelf ("git") and now names the one matter a memory is about, so the old word moves to the search
+  // terms, where it still finds the memory. What only served the pair judge and the eval goes: the notices, the judged
+  // pairs and the recorded misses, with their meta. SQLite cannot alter a CHECK, so the table is rebuilt; ids are kept.
+  (db) => {
+    // Done once: a table that already knows `archived` has had this step, and a second run would read its rules — no
+    // longer called preferences — as facts, and take its topics for shelves.
+    if (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories'`).get().sql.includes(`'archived'`)) return;
+    const now = new Date().toISOString();
+    db.exec('DROP TABLE IF EXISTS memories_next');
+    db.prepare(
+      `INSERT INTO memory_events (ts, memory_id, op, actor, reason)
+         SELECT ?, id, 'retyped', 'migration', 'was ' || type FROM memories WHERE type IN ('preference', 'decision', 'gotcha') ORDER BY id`,
+    ).run(now);
+    db.exec(`
+      DROP TABLE IF EXISTS notices;
+      DROP TABLE IF EXISTS memory_pairs;
+      DROP TABLE IF EXISTS search_misses;
+      DELETE FROM meta WHERE key LIKE 'notice.asked.%' OR key IN ('dream.repeats_cursor', 'dream.named_pairs', 'memory.eval', 'heard_at.claude', 'used.claude', 'heard.claude_told_at');
+
+      CREATE TABLE memories_next (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        type           TEXT NOT NULL CHECK (type IN ('rule', 'fact', 'procedure')),
+        scope          TEXT NOT NULL,
+        title          TEXT,
+        cue            TEXT,
+        body           TEXT NOT NULL,
+        topic          TEXT,
+        provenance     TEXT NOT NULL CHECK (provenance IN ('stated', 'observed', 'scanned', 'inferred')),
+        state          TEXT NOT NULL CHECK (state IN ('active', 'unconfirmed', 'superseded', 'invalid', 'rejected', 'archived')),
+        pinned         INTEGER NOT NULL DEFAULT 0,
+        importance     REAL NOT NULL,
+        scan_key       TEXT,
+        written_by     TEXT NOT NULL,
+        source_session TEXT,
+        source_turn    INTEGER,
+        source_quote   TEXT,
+        valid_from     TEXT NOT NULL,
+        invalid_at     TEXT,
+        superseded_by  INTEGER REFERENCES memories_next(id) ON DELETE SET NULL,
+        created_at     TEXT NOT NULL,
+        hits           INTEGER NOT NULL DEFAULT 0,
+        last_hit_at    TEXT,
+        gate           TEXT,
+        keys           TEXT,
+        held_for       TEXT,
+        derived_by     TEXT
+      ) STRICT;
+      INSERT INTO memories_next (id, type, scope, title, cue, body, topic, provenance, state, pinned, importance, scan_key, written_by,
+                                 source_session, source_turn, source_quote, valid_from, invalid_at, superseded_by, created_at, hits, last_hit_at,
+                                 gate, keys, held_for, derived_by)
+        SELECT id,
+               CASE WHEN type = 'procedure' THEN 'procedure' WHEN type = 'preference' OR (type = 'decision' AND pinned = 1) THEN 'rule' ELSE 'fact' END,
+               scope, title, cue, body,
+               CASE WHEN type = 'procedure' THEN topic END,
+               provenance, state, pinned,
+               CASE WHEN type = 'procedure' OR type = 'preference' OR (type = 'decision' AND pinned = 1) THEN 0.8 ELSE 0.6 END,
+               scan_key, written_by, source_session, source_turn, source_quote, valid_from, invalid_at, superseded_by, created_at, hits, last_hit_at,
+               gate,
+               CASE WHEN type = 'procedure' OR topic IS NULL OR instr(', ' || lower(COALESCE(keys, '')) || ',', ', ' || lower(topic) || ',') > 0 THEN keys
+                    WHEN keys IS NULL THEN lower(topic) ELSE keys || ', ' || lower(topic) END,
+               held_for, derived_by
+        FROM memories ORDER BY id;
+      -- An id is never handed out twice: the counter is carried over, not just the rows that are left.
+      DELETE FROM sqlite_sequence WHERE name = 'memories_next';
+      INSERT INTO sqlite_sequence (name, seq) SELECT 'memories_next', seq FROM sqlite_sequence WHERE name = 'memories';
+
+      DROP TRIGGER IF EXISTS memories_fts_insert;
+      DROP TRIGGER IF EXISTS memories_fts_delete;
+      DROP TRIGGER IF EXISTS memories_fts_update;
+      DROP TABLE IF EXISTS memories_fts;
+      DROP TABLE memories;
+      ALTER TABLE memories_next RENAME TO memories;
+
+      CREATE INDEX memories_scope_state ON memories(scope, state);
+      CREATE UNIQUE INDEX memories_active_scan_key ON memories(scope, scan_key)
+        WHERE scan_key IS NOT NULL AND state = 'active';
+
+      CREATE VIRTUAL TABLE memories_fts USING fts5(
+        title, cue, body, topic, keys,
+        content='memories', content_rowid='id', tokenize='porter unicode61'
+      );
+      INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');
+
+      CREATE TRIGGER memories_fts_insert AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, title, cue, body, topic, keys)
+        VALUES (new.id, new.title, new.cue, new.body, new.topic, new.keys);
+      END;
+      CREATE TRIGGER memories_fts_delete AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, title, cue, body, topic, keys)
+        VALUES ('delete', old.id, old.title, old.cue, old.body, old.topic, old.keys);
+      END;
+      CREATE TRIGGER memories_fts_update AFTER UPDATE OF title, cue, body, topic, keys ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, title, cue, body, topic, keys)
+        VALUES ('delete', old.id, old.title, old.cue, old.body, old.topic, old.keys);
+        INSERT INTO memories_fts(rowid, title, cue, body, topic, keys)
+        VALUES (new.id, new.title, new.cue, new.body, new.topic, new.keys);
+      END;
+    `);
+    // A home that holds anything from before waits for `sumo memory adopt`: until the user has seen and taken its plan,
+    // nothing is put away for its age and no turn is pruned — months of history do not go on an upgrade alone.
+    const old = db.prepare(`SELECT (SELECT COUNT(*) FROM memories WHERE scan_key IS NULL AND type != 'procedure') + (SELECT COUNT(*) FROM user_turns) AS n`).get().n;
+    if (old > 0) db.prepare(`INSERT INTO meta (key, value) VALUES ('memory.adopt', 'due') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
+  },
 ];
 
 /**

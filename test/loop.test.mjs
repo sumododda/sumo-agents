@@ -1222,7 +1222,7 @@ test('a job closes, notes and reads memory with tools of its own: each runs the 
     const db = openDb();
     try {
       const { id } = seed(db, { agent: 'scout', model: 'haiku', effort: 'none' });
-      add(db, { type: 'gotcha', body: 'The briefing cron runs in UTC, not local time', project: 'demo', now: NOW });
+      add(db, { type: 'fact', body: 'The briefing cron runs in UTC, not local time', project: 'demo', now: NOW });
       const { send, seen } = canned([
         reply('tool_use', [call('t1', 'search_memory', { query: 'briefing cron' }), call('t1b', 'search_memory', { query: '-n timezone' }), call('t2', 'note', { text: "found the cron; next: it's timezone" })]),
         reply('tool_use', [call('t3', 'finish', { status: 'DONE' }), call('t4', 'finish', { status: 'DONE', report: "## Summary\nthe cron's in UTC\n## Learned\nnone" })]),

@@ -4,8 +4,9 @@ A coding agent you talk to from one place. It works across every project on your
 you tell it, and hands big work to background jobs that are checked before they can say they are done.
 
 - **One chat for everything.** Mention a project by name; Sumo finds it on disk and works there.
-- **Memory that lasts.** Your preferences, project rules and where you left off are kept locally and
-  loaded into every new session. You never explain the same thing twice.
+- **Memory that lasts, and stays small.** Your rules — how you want things done — and where you left off are
+  kept locally and loaded into every new session; facts are looked up when they are needed. You never explain
+  the same thing twice.
 - **Background jobs.** Big, parallel or reading-heavy work goes to scout, worker and reviewer jobs. A
   cheap model sorts each one and code picks the cheapest model and effort that published benchmarks score high
   enough for it, so the dearest model is never the default.
@@ -35,19 +36,31 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 
 - Just talk. Name the project you mean; the first time, Sumo confirms its path and registers it. Started inside a
   registered project, the chat works there from the start.
-- Say how you like things done. "Always run the linter before you commit" is remembered in your words and
-  loaded next time. Nothing is kept as a guess: what cannot be found in your own words is not filed. What the
-  model saved without your saying it, or learned while reading the web or an MCP server, is put to you on the
-  screen the moment it is held, whole (`Keep this in memory?`: `y` keeps it as yours, `n` rejects it); left
-  unanswered it is asked in sessions about that project, for two weeks, then waits on the memory page (`/memory`).
-- Everything you say and every answer is kept whole in a journal on this machine, and `sumo search` looks in
-  memories first, then in those conversations. Memory looks after itself, in one background pass on the local
-  model: when a conversation is over it files what you stated, in your words; once a week it also goes over
-  memory and raises two memories that say one thing, or cannot both be true, for you to settle. A project's
-  facts are read again when its files change. A trap an agent filed that nobody was shown in 45 days is let go,
-  history kept. `sumo memory status` says how it is doing, `sumo memory check` tests it, and `sumo memory run
-  --tidy` tidies now. Memory hears sumo's chat only: nothing said in another tool is kept, and what a model
-  there saves with `sumo add` is held until you confirm it — in the chat, or with `sumo confirm <id>` at your terminal.
+- Say how you like things done. "Always run the linter before you commit" becomes a **rule**: one clean sentence,
+  kept with your exact words as the evidence for it, and loaded at the start of every session — every rule, whole.
+  Something true to know ("the staging database is on port 5433") becomes a **fact**: never loaded, found by
+  `sumo search` when a question would otherwise be asked. Only what you plainly state to last is filed, and
+  nothing is kept as a guess: a sentence whose quote is not in what you typed is dropped. `sumo show <id>` shows
+  the sentence, your words, the turn and the day.
+- What waits for you is put to you on the screen, whole, the moment it is held (`y` keeps it as yours, `n`
+  rejects it): what the model saved without your saying it, what a job learned while reading the web or an MCP
+  server, a new statement on a matter one of your own memories settles (shown with it: `Replace this memory?`),
+  and a memory whose scope is full of your own. Left unanswered it is asked in sessions about that project, for
+  two weeks, then waits on the memory page (`/memory`).
+- Memory has a size. A scope — everything, or one project — holds 30 rules and 50 facts; a new statement on a
+  topic takes the place of the memory the pass derived on it; a fact nobody was shown in 60 days is archived, and
+  so is the least used derived one when a full scope takes another. Archived is not deleted: `sumo search
+  --archived` finds it and `sumo confirm <id>` brings it back. Nothing you wrote, confirmed or pinned is ever put
+  away to make room. The journal of what was said is kept 30 days (`sumo search --turns`).
+- Memory looks after itself, in one background pass on the model you pick: when a conversation is over it files
+  what you stated; once a week it archives, prunes the journal and fills in topics and search terms. A project's
+  facts are read again when its files change. `sumo memory status` says how it is doing, `sumo memory check`
+  tests it, and `sumo memory run --tidy` tidies now. Memory hears sumo's chat only: nothing said in another tool
+  is kept, and what a model there saves with `sumo add` is held until you confirm it — in the chat, or with
+  `sumo confirm <id>` at your terminal.
+- Coming from an earlier Sumo: the upgrade carries every memory over and loses none, and `sumo memory adopt`
+  then sorts them into rules and facts — it writes a plan you read and edit, and `sumo memory adopt --apply
+  <plan>` does what the plan says after your yes. Until then nothing is archived or pruned.
 - `/fix`, `/feature` and `/review` load a short written procedure for that kind of work. They also load on
   their own when your message asks for one.
 - Big work is delegated without being asked. A row for the job appears under the box, you keep talking,
@@ -164,7 +177,7 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   memory, lists each turn and reply that will go, and asks you to type its id (`--yes` in a script). A conversation
   that only mentions part of it stays: `sumo search "<words>" --turns` finds it, and `sumo forget --purge t12` erases
   that one turn or reply (`r3`) the same way.
-- `sumo pin <id>` puts a memory first where room is short (its project's card, the block a session starts with);
+- `sumo pin <id>` puts a rule first in the block and keeps a memory from ever being archived;
   `sumo unpin <id>` lets it go. Adding a sentence memory already holds adds nothing and names the one there. Every
   day memory shows, and `--since` and `--before`, are your own days, as the machine's clock has them.
 - `NO_COLOR=1` turns colour off everywhere, the chat screen included; the cursor in the box and the changed part of an
@@ -190,7 +203,7 @@ first. Piped, with a key (`sumo config jobs.review`) or `--json`, `sumo config` 
 | Jobs › Smallest model (`jobs.floor`) | `haiku` | The smallest model a job may run on, up the ladder: every model that has a price, cheapest first, as `sumo models` lists them. `sonnet` keeps every job off the models cheaper than Sonnet, `opus` off all but Opus and dearer. |
 | Jobs › Time limit (`jobs.minutes`) | `60` | Minutes one job may run before it is stopped; `0` for no limit. |
 | Jobs › Review (`jobs.review`) | `risky` | Which verified work gets a reviewer without asking: `risky`, `all` or `off`. |
-| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what lasts itself). Every pass is a paid call. |
+| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what you plainly state to last itself). Every pass is a paid call. |
 | Projects › New ones go in (`projects.home`) | `~` | Where new projects are created. |
 | Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema — nor can a Claude model the API does not list as holding one. |
 | Routing › Scorecard (`route.scorecard`) | `on` | With no scorecard to read, a chat has one written in the background and says what it cost. `off`: only when you ask. |

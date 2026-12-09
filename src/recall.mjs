@@ -35,7 +35,7 @@ export function closingQuestions(reply) {
 export function recallBeforeAsking(db, { sessionId, agentId = null, asked, now }) {
   if (!/[\p{L}\p{N}]/u.test(asked)) return [];
 
-  // Nobody asked for this search, and the words are the assistant's: only what is handed over is counted, and a miss leaves nothing behind.
+  // Facts: the rules are in the block already. Nobody asked for this search, and the words are the assistant's: only what is handed over is counted.
   const { results } = search(db, asked, { project: currentProject(db, sessionId), minShared: MIN_SHARED_WORDS, now, record: false });
   const handed = new Set(db.prepare(`SELECT slug FROM session_injections WHERE session_id = ? AND slug LIKE 'recall:%'`).all(sessionId).map((r) => r.slug));
   const fresh = results.filter((m) => !handed.has(key(m, agentId)));
