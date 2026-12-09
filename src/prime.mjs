@@ -188,7 +188,6 @@ function warnings(db) {
   // As the ledger counts them, which is what the status says: failures kept under an extractor since changed are not this one's.
   const filing = filingState(db);
   const failures = filing.failures;
-  if (filing.fallbackUsed) out.push('Warning: the memory pass last ran on the hosted fallback — the local model could not answer, and each conversation read that way is paid for. Tell the user; sumo memory status says how the local model is.');
   if (failures >= SCRIBE_FAILURES_TO_WARN) out.push(`Warning: the background memory writer has failed ${failures} times in a row — nothing new is being remembered. Tell the user; sumo memory status shows why.`);
   // Paused for another reason — most of what it filed thrown out — nothing new is filed either, and it is said as plainly.
   else if (filing.paused) out.push(`Warning: the memory pass has stopped filing by itself — ${filing.reason}. Tell the user.`);

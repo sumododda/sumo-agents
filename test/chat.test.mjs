@@ -776,7 +776,7 @@ test('/model says the route, sets it for the next turn, and refuses a model or e
   });
 });
 
-test('on auto, each turn is routed by the local router before it is sent; a router that cannot answer refuses the turn', async () => {
+test('on auto, each turn is routed by the router before it is sent; a router that cannot answer refuses the turn', async () => {
   await withHome(freshHome(), { SUMO_AGENTS_SPAWN_LOG: join(mkdtempSync(join(tmpdir(), 'sumo-agents-spawn-')), 'spawned.log') }, async () => {
     const db = openDb();
     try {

@@ -80,15 +80,15 @@ test('a changed extractor starts with a clean record: the failures, the junk and
     db.prepare(`INSERT INTO extractions (session_id, extractor_version, status, attempts, first_turn, last_turn, started_at, ended_at) VALUES ('s', ?, 'quarantined', 3, 2, 2, ?, ?)`).run(version, at(1), at(1));
     setMeta(db, 'scribe.failures', 4);
     setMeta(db, 'scribe.failures_version', version);
-    setMeta(db, 'scribe.last_error', 'model file not found');
+    setMeta(db, 'scribe.last_error', 'the API answered 529');
     const before = filingState(db);
     assert.deepEqual({ paused: before.paused, failures: before.failures, quarantined: before.quarantined, junkRate: before.junkRate }, { paused: true, failures: 4, quarantined: 1, junkRate: 1 });
-    assert.match(before.reason, /^the last 4 passes failed \(model file not found\)/, 'the failures are said first: nothing is being filed at all');
+    assert.match(before.reason, /^the last 4 passes failed \(the API answered 529\)/, 'the failures are said first: nothing is being filed at all');
 
     // memory.model is part of the version: set to another, this is another extractor.
-    setMeta(db, 'config.memory.model', 'haiku');
+    setMeta(db, 'config.memory.model', 'sonnet');
     assert.notEqual(extractorVersion(db), version);
-    assert.deepEqual(filingState(db), { paused: false, reason: null, failures: 0, quarantined: 0, junkRate: null, fallbackUsed: false, lastOkAt: at(0) });
+    assert.deepEqual(filingState(db), { paused: false, reason: null, failures: 0, quarantined: 0, junkRate: null, lastOkAt: at(0) });
   });
 });
 

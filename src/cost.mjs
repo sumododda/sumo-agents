@@ -137,7 +137,7 @@ const dollars = (usd) => `$${usd.toFixed(2)}`;
 const count = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
 const percent = (part, whole) => (whole > 0 ? ` (${Math.round((part / whole) * 100)}%)` : '');
 /** Who made a request, in the words the user knows: the ledger keeps its own short kinds. */
-const KIND_NAMES = { scribe: 'memory pass, filing', dream: 'memory pass, tidying', local: 'router' };
+const KIND_NAMES = { scribe: 'memory pass, filing', dream: 'memory pass, tidying', route: 'router', circles: 'circling check', local: 'router' };
 const kindOf = (kind) => KIND_NAMES[kind] ?? kind;
 
 /** The four parts of a sum, and a search when one was paid for; with `of`, each part's share of it. */
@@ -183,7 +183,7 @@ export function costLines(db, { days, project } = {}) {
   const scope = `${window ?? `since ${since.slice(0, 10)}`}${slug ? ` · ${slug}` : ''}`;
   return [
     `${scope}: ${count(total.requests, 'request')}, ${dollars(total.usd)} — ${split(total, total.usd)}`,
-    // A group that cost nothing — the local model's — has nothing to split.
+    // A group that cost nothing — a call that never reached a model — has nothing to split.
     ...groups.map((g) => `  ${kindOf(g.kind)} · ${modelName(g.model)}: ${count(g.requests, 'request')}, ${dollars(g.usd)}${g.usd >= 0.005 ? ` — ${split(g)}` : ''}`),
     `cache rewrites: ${count(rewrites.requests, 'request')} read under ${REWRITE_READ_UNDER / 1000}k from the cache and wrote most of their context again, under ${CACHE_LIVES_MS / 60_000} minutes after the request before — ${dollars(rewrites.usd)} of cache writes${share}`,
     // Told apart at the time, whatever the gap: the ones a longer cache would have kept are the gap ones.

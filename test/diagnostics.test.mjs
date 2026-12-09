@@ -2,10 +2,10 @@
 // crash leaves behind, the report doctor bundles, and the home kept private — logs that never grow without end.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { appendLog, LOG_ROTATE_BYTES, rotate, trimLog } from '../src/logs.mjs';
+import { appendLog, LOG_ROTATE_BYTES, rotate } from '../src/logs.mjs';
 import { ENTRY } from '../src/paths.mjs';
 import { colourEnabled, VERSION } from '../src/tty.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
@@ -133,7 +133,7 @@ test('doctor says a recent crash, and --report bundles what is needed to read a 
   s.sumo(['config']);
   sumoAfter(s.home, `setTimeout(() => { throw new Error('report me'); }, 30);`, ['help']);
   // A log that is still quoted, its last 50 lines: the memory pass's and the session events' are counted instead (they hold what was said).
-  writeFileSync(join(s.home, 'logs', 'llama-server.log'), `${Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n')}\ntoken=${PLANTED_KEY}\n`, { mode: 0o600 });
+  writeFileSync(join(s.home, 'logs', 'herdr.log'), `${Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n')}\ntoken=${PLANTED_KEY}\n`, { mode: 0o600 });
   writeFileSync(join(s.home, 'mcp.json'), JSON.stringify({ mcpServers: { slack: { url: 'https://mcp.slack.com/mcp', headers: { Authorization: `Bearer ${PLANTED_SLACK}` } } } }), { mode: 0o600 });
 
   const doctor = s.sumo(['doctor']);
@@ -146,7 +146,7 @@ test('doctor says a recent crash, and --report bundles what is needed to read a 
   assert.match(report.out, /^## config\n/m);
   assert.match(report.out, /^## mcp servers\nslack\n/m);
   assert.match(report.out, /^## last crash: crash-.*\.log\nsumo .* crashed/m);
-  assert.match(report.out, /^## logs\/llama-server\.log \(last 50 lines\)\nline 11\n/m);
+  assert.match(report.out, /^## logs\/herdr\.log \(last 50 lines\)\nline 11\n/m);
   assert.doesNotMatch(report.out, /line 9\n/);
   assert.doesNotMatch(report.out, new RegExp(PLANTED_KEY));
   assert.doesNotMatch(report.out, new RegExp(PLANTED_SLACK));
@@ -210,27 +210,6 @@ test('a log past its limit is moved aside before the next line, so the newest li
     assert.equal(statSync(join(logs, 'scribe.log.1')).size, LOG_ROTATE_BYTES + 1);
     rotate(join(logs, 'not-there.log'));
     assert.equal(existsSync(join(logs, 'not-there.log.1')), false);
-  });
-});
-
-test('a log a long-lived process holds open is trimmed in place: its writer carries on in the file of that name, not in the copy', async () => {
-  await withHome(freshHome(), {}, async () => {
-    const logs = join(process.env.SUMO_AGENTS_HOME, 'logs');
-    mkdirSync(logs, { recursive: true });
-    const file = join(logs, 'llama-server.log');
-    writeFileSync(file, 'x'.repeat(LOG_ROTATE_BYTES + 1));
-    // Held open for appending, as the server's stdout is.
-    const held = openSync(file, 'a');
-    try {
-      trimLog('llama-server.log');
-      writeSync(held, 'still here\n');
-      assert.equal(readFileSync(file, 'utf8'), 'still here\n', 'the writer goes on at the start of the emptied file');
-      assert.equal(statSync(`${file}.1`).size, LOG_ROTATE_BYTES + 1, 'what it held is kept aside');
-      trimLog('llama-server.log');
-      assert.equal(readFileSync(file, 'utf8'), 'still here\n', 'a log under the limit is left alone');
-    } finally {
-      closeSync(held);
-    }
   });
 });
 

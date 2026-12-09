@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openDb, SCHEMA_VERSION, schemaVersion, tx } from '../src/db.mjs';
-import { CONFIG_DEFAULTS, modelFileOfUrl } from '../src/setup.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 
 const DB = fileURLToPath(new URL('../src/db.mjs', import.meta.url));
@@ -211,11 +210,11 @@ test('settings made one carry over in every combination: plain wins the screen, 
         const url = Object.keys(old).length === 0 ? undefined : `${s ?? 'https://huggingface.co'}/${r ?? 'Qwen/Qwen3-4B-GGUF'}/resolve/main/${f ?? 'Qwen3-4B-Q4_K_M.gguf'}`;
         const after = upgraded(old);
         assert.deepEqual(after, some([['model.url', url]]), JSON.stringify(old));
-        assert.equal(modelFileOfUrl(after['model.url']), f ?? modelFileOfUrl(), 'the same file is kept and fetched');
       }
     }
   }
-  assert.equal(upgraded({ 'model.source': 'https://huggingface.co' })['model.url'], CONFIG_DEFAULTS['model.url'], 'the old defaults make the new default');
+  // That step's own doing, kept as it was: the address is no setting any more (`sumo config model.url` says so), and nothing reads it.
+  assert.equal(upgraded({ 'model.source': 'https://huggingface.co' })['model.url'], 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf', 'the old defaults made the default of the time');
 
   assert.deepEqual(
     upgraded({ 'prime.budget': '1200', 'scratch.days': '30', 'jobs.escalate': 'off', 'guides.auto': 'off', 'chat.effort': 'high', 'jobs.review': 'all' }),

@@ -44,6 +44,7 @@ const HELP = `sumo — one chat across your projects, memory that lasts, and job
   sumo export [--json] · sumo backup [restore [file]] · sumo cost [--days N] [--project S]
   sumo config                                          every setting, on one page; /config in a chat
   sumo models · sumo mcp [tools <name>]                the API models · the MCP servers, as set
+  sumo scorecard [write]                               what routing reads · written again
   sumo route explain <kind> <surface> [--risky]        the route code would pick, and why
   sumo setup · sumo uninstall · sumo doctor [--fix] [--report] · sumo completion zsh
 
@@ -128,13 +129,15 @@ sumo job list [--all] [--json]         open jobs, each with its state: running, 
   export: 'sumo export [--json | --md]    (every memory, as Markdown — --md, and what is printed unsaid — or as one JSON object)',
   backup: 'sumo backup [restore [file] [--yes]]    (restore: the newest copy, or the one named, put back, the one there kept aside; over a database that is fine it asks first, or --yes)',
   models: 'sumo models    every model Sumo knows: on or off, its API id, and why, then the scorecard routing reads — switched on and off, discovered and scored, on the settings page (sumo config)',
+  scorecard: `sumo scorecard          (what routing reads: when the scorecard was written and from what, each model's score and cost per task at each effort, and whether jobs and auto go by it)
+sumo scorecard write    (the strongest Claude model that is on reads the benchmarks on the web and writes it again — minutes, $5 at most; what it searches and reads is said as it goes, then what was saved and what it cost. With none to read, a chat has one written by itself: Routing › Scorecard, on the settings page, sumo config)`,
   route: `sumo route explain <kind> <surface> [--risky]    the route code would pick for work sorted so, for a worker's first attempt and for a turn on auto, and why — the router is not asked, no job is made, no project's record weighed
         kind: mechanical | routine | hard | novel · surface: one spot | a few files | many interacting parts`,
   mcp: `sumo mcp [list] [--json]        every server: where it is, its tools or why it failed, what may run unasked; --json: {servers}
 sumo mcp tools <name>           the server's tools, one a line
         added, removed and allowed on the settings page: /config in the chat, or sumo config`,
-  setup: 'sumo setup [--bin-dir DIR] [--no-link] [--no-model]    (the local model comes from Memory › Local model, on the settings page: sumo config)',
-  uninstall: 'sumo uninstall [--yes] [--discard-memory]    (removes what setup made — the home\'s own files, its sumo links, the local model\'s server — after copying the memory out beside the home; asks first, or --yes)',
+  setup: 'sumo setup [--bin-dir DIR] [--no-link]    (makes the home, the database and the sumo command, and asks the API which models this login can use; run again, it changes nothing that is set)',
+  uninstall: 'sumo uninstall [--yes] [--discard-memory]    (removes what setup made — the home\'s own files, its sumo links — after copying the memory out beside the home; asks first, or --yes)',
   doctor: 'sumo doctor [--fix] [--report]    (--fix: make the files of the home private · --report: version, checks, settings, MCP server names, the last crash and the logs\' tails — redacted, printed here, sent nowhere)',
   config: 'sumo config [key] [--json]    every setting on one page, at a terminal — the arrows change one, it is saved as it changes, Esc closes it; with a key, --json or no terminal, the settings printed',
   completion: 'sumo completion zsh    (the script that completes sumo\'s commands, their subcommands and their options in zsh. Once: sumo completion zsh > ~/.zfunc/_sumo, with ~/.zfunc on $fpath before compinit runs — or, in ~/.zshrc after compinit: source <(sumo completion zsh))',
@@ -272,6 +275,8 @@ const COMMANDS = {
   export: { value: [], bool: ['json', 'md'], max: 0, run: runExport },
   backup: { value: [], bool: ['yes'], run: runBackup },
   models: { value: [], bool: [], run: runModels },
+  // `--unasked` is how a chat starts a writing by itself: never offered, and nothing is written unless one is due.
+  scorecard: { value: [], bool: ['unasked'], gone: ['unasked'], max: 1, run: runScorecard },
   route: { value: [], bool: ['risky'], run: runRoute },
   // The flags the retired `mcp add` took are still read, so that it is told where adding went rather than that a flag is unknown.
   mcp: { value: ['url'], multi: ['env', 'header'], bool: ['from-claude', 'json'], gone: ['url', 'env', 'header', 'from-claude'], run: runMcp },
@@ -279,7 +284,8 @@ const COMMANDS = {
 
 /** The options of the commands `main` runs itself, before the database is opened: read by `parse` there, and offered by `sumo completion`. */
 const OWN_OPTIONS = {
-  setup: { value: ['bin-dir'], bool: ['no-link', 'no-model'] },
+  // `--no-model` skipped a download setup no longer makes, and is still taken so a script that says it goes on working.
+  setup: { value: ['bin-dir'], bool: ['no-link', 'no-model'], gone: ['no-model'] },
   uninstall: { value: [], bool: ['yes', 'discard-memory'] },
   chat: { value: ['model', 'effort'], bool: ['resume'] },
   doctor: { value: [], bool: ['fix', 'report'] },
@@ -400,6 +406,7 @@ const SUBCOMMANDS = {
   mcp: ['list', 'tools'],
   backup: ['restore'],
   route: ['explain'],
+  scorecard: ['write'],
 };
 /**
  * The most words each of them takes after its own name, where that is not one — an id, a name, a path. A word more is
@@ -411,6 +418,7 @@ const SUB_WORDS = {
   memory: { run: 0, status: 0, check: 0, eval: 0, rebuild: 0, show: 0 },
   mcp: { list: 0 },
   route: { explain: Infinity },
+  scorecard: { write: 0 },
 };
 /**
  * The options each of them has a use for — '' is the command with no subcommand. One given to another is refused with
@@ -1291,15 +1299,38 @@ async function runMemoryPage(db) {
   return ['stopped'];
 }
 
+/** The saved scorecard as `sumo models` and `sumo scorecard` print it: when it was written and from what, how it scores each model, and whether routing goes by it. */
+async function cardLines(db) {
+  const [{ EFFORTS, jobModels, routingBy }, { scorecardLines }] = await Promise.all([import('./route.mjs'), import('./scorecard.mjs')]);
+  // Whether jobs are routed by the scorecard shown, said with it: a table drawn over routing that goes by the rule reads as if it decided.
+  // Auto is asked apart: it reads every model that is on, jobs only those from jobs.floor up.
+  const jobs = routingBy(db, jobModels(db));
+  return scorecardLines(db, EFFORTS, { aside: jobs.aside, auto: routingBy(db, usableJobModels(db), 'auto').aside, none: jobs.none, legacy: getMeta(db, 'scorecard') !== null });
+}
+
+/**
+ * `sumo scorecard`: the scorecard as it is saved; `sumo scorecard write`: written again, each search and page said on stderr as
+ * it goes, then what was saved — exit 1 when nothing was written. `--unasked` is a chat's own start of one (src/scorecard.mjs).
+ */
+async function runScorecard(db, { args, flags }) {
+  if (args[0] === undefined && !flags.unasked) return cardLines(db);
+  if (args[0] !== 'write') throw noSuch('scorecard', args[0]);
+  // A writing is minutes of the strongest model on, paid for: never the model's shell's to start.
+  if (fromTool()) throw new Refusal("writing the scorecard is the user's to ask for — it spends up to $5: they run sumo scorecard write, or /scorecard in the chat");
+  const { refreshScorecard, scorecardSummary, writeUnasked } = await import('./scorecard.mjs');
+  if (flags.unasked) {
+    const result = await writeUnasked(db);
+    return result ? [scorecardSummary(result)] : [];
+  }
+  const said = (call) => process.stderr.write(`  ${call.name} ${String(call.input?.query ?? call.input?.url ?? '').replace(/\s+/g, ' ').slice(0, 100)}\n`);
+  const result = await refreshScorecard(db, { onTool: said });
+  const lines = [scorecardSummary(result), '', ...(await cardLines(db))];
+  return result.ok ? lines : Object.assign(lines, { exitCode: 1 });
+}
+
 /** The models Sumo can run on and their switches, as the settings page set them, then how the saved scorecard scores each. */
 async function runModels(db, { args }) {
-  if (args[0] === undefined) {
-    const [{ EFFORTS, jobModels, routingBy }, { scorecardLines }] = await Promise.all([import('./route.mjs'), import('./scorecard.mjs')]);
-    // Whether jobs are routed by the scorecard shown, said with it: a table drawn over routing that goes by the rule reads as if it decided.
-    // Auto is asked apart: it reads every model that is on, jobs only those from jobs.floor up.
-    const jobs = routingBy(db, jobModels(db));
-    return [...modelLines(db), '', ...scorecardLines(db, EFFORTS, { aside: jobs.aside, auto: routingBy(db, usableJobModels(db), 'auto').aside, none: jobs.none, legacy: getMeta(db, 'scorecard') !== null })];
-  }
+  if (args[0] === undefined) return [...modelLines(db), '', ...(await cardLines(db))];
   if (['enable', 'disable', 'discover'].includes(args[0])) throw new UsageError(ON_THE_PAGE(`which models are on (${args[0]})`));
   throw new UsageError(`usage: ${USAGE.models}`);
 }
@@ -1430,12 +1461,12 @@ export async function main(argv) {
       return 0;
     }
     if (command === 'setup') {
-      if (rest.some((token) => /^--model-source(=|$)/.test(token))) throw new UsageError(ON_THE_PAGE("the local model's address (Memory › Local model), downloaded as it is set,"));
+      if (rest.some((token) => /^--model-source(=|$)/.test(token))) throw new UsageError('--model-source is no longer taken: Sumo has no local model now, and setup downloads nothing');
       const { args, flags } = parse(rest, OWN_OPTIONS.setup);
       if (args.length > 0) throw new UsageError(`setup takes no arguments, not ${args.length} ("${args.join(' ')}" is left over) — usage: ${USAGE.setup}`);
       // Said before the home is made: a link dropped in a folder that is not there is a setup half done.
       if (flags['bin-dir'] !== undefined && !(existsSync(flags['bin-dir']) && statSync(flags['bin-dir']).isDirectory())) throw new UsageError(`--bin-dir ${flags['bin-dir']} is not a folder that is there`);
-      const lines = await setup({ binDir: flags['bin-dir'], link: !flags['no-link'], noModel: !!flags['no-model'] });
+      const lines = await setup({ binDir: flags['bin-dir'], link: !flags['no-link'] });
       process.stdout.write(`${lines.join('\n')}\n`);
       return 0;
     }

@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ADVISOR_BETA, ADVISOR_SPENT, ADVISOR_SPENT_AT, ADVISOR_STOP_AT, advisorIn, advisorLine, advisorOf, advisorResult, advisorRuns, advisorTool, isAdvisorCall, isAdvisorResult } from './advisor.mjs';
 import { anthropicClient, authenticatedRequest, FALLBACK_BETA, loadSdk, resolveAnthropicCredential } from './auth.mjs';
-import { describeApiError, effortOn, laneOf, MODEL_IDS, modelId, modelName, offLine, switched, usableModels } from './catalog.mjs';
+import { describeApiError, effortOn, laneOf, MODEL_IDS, modelId, modelName, offLine, pickedModel, switched, usableModels } from './catalog.mjs';
 import { converseCursor } from './cursor.mjs';
 import { getMeta, tx } from './db.mjs';
 import { handleEvent } from './hooks.mjs';
@@ -12,7 +12,7 @@ import { takeLock } from './lock.mjs';
 import { DECLINED, gateMcp, isMcpTool, mcpReady, runMcpTool, TOOL_SEARCH } from './mcp.mjs';
 import { UsageError } from './memory.mjs';
 import { noteRewrite, prefixOf } from './cost.mjs';
-import { callLocalModel, costOf, logRun, usageOf } from './model.mjs';
+import { callModel, costOf, logRun, usageOf } from './model.mjs';
 import { paths, REPO_ROOT } from './paths.mjs';
 import { getProject } from './projects.mjs';
 import { noteSessionOutside } from './sessions.mjs';
@@ -100,9 +100,10 @@ const ERROR_NOTE_AT = 4;
 const ABSOLUTE_PATH = /(?<![\w.~-])\/[^\s'"`:,;()[\]{}<>]+/g;
 const HEX_ID = /\b0x[0-9a-f]+\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}\b/gi;
 /**
- * Every thirty requests a job's last twelve calls — the tool and its input, cut to 200 characters each — are put to the local model,
- * which says whether they go round in circles; a yes is said to the model with why. It costs nothing, and holds the turn for twenty
- * seconds at most: a check that is slower, fails, or has no local model to ask is skipped without a word.
+ * Every thirty requests a job's last twelve calls — the tool and its input, cut to 200 characters each — are put to the model that
+ * sorts work for routing (`route.model`, else the cheapest that is on), which says whether they go round in circles; a yes is said
+ * to the model with why. It costs a few hundred tokens, a row of the ledger each time (`circles`), and holds the turn for twenty
+ * seconds at most: a check that is slower, fails, or has no model to ask is skipped without a word.
  */
 export const CIRCLES = { every: 30, calls: 12, chars: 200, ms: 20_000 };
 const CIRCLES_SYSTEM =
@@ -449,7 +450,7 @@ export const heardFrom = (inbox) => (inbox?.() ?? []).map((said) => ({ type: 'te
  * What a conversation's tool results are watched for, on Claude (`converse`) and on Cursor (src/cursor.mjs) alike. `mark` takes a
  * round of calls and their results (tool_result blocks), adds to a result what the model is told of it — the same call again and
  * again, a round gone round, a file changed too often, an error come back — and says whether to stop: going round, or declined
- * too often. `circles` puts the last calls to the local model every so many requests; `notes` are said after the results — near
+ * too often. `circles` puts the last calls to the sorting model every so many requests; `notes` are said after the results — near
  * the budget, near the time limit, near the turn limit (at that request, or with `past`, at the first one past it); `reminder` is
  * the caller's plan; `outOfTurns`, the turn limit.
  */
@@ -461,7 +462,7 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
   /** Beside each of them, whether it was a wait. */
   const waited = [];
   const edited = new Map();
-  /** How many times each error has come back from a failed command, and the last calls made, as the local model is shown them. */
+  /** How many times each error has come back from a failed command, and the last calls made, as the sorting model is shown them. */
   const errors = new Map();
   const recent = [];
   let declined = 0;
@@ -515,9 +516,10 @@ export function roundWatch({ ctx = null, budget = null, clock = null, circling =
       declined += results.filter((r) => r.content === DECLINED).length;
       return { looping, waiting, declined: declined >= DECLINE_STOP_AT };
     },
-    // Every so many requests a job's last calls are put to the local model — free, and never for longer than its cap; a yes rides on the last answer, with why.
+    // Every so many requests a job's last calls are put to the sorting model — never for longer than its cap; a yes rides on the last answer, with why.
     async circles(turns, results, signal) {
-      if (circling && turns % circling.every === 0 && recent.length > 0) {
+      // Not at none: the Cursor lane counts a request when it ends, and its first results come while the count is still 0.
+      if (circling && turns > 0 && turns % circling.every === 0 && recent.length > 0) {
         const why = await within(Promise.resolve().then(() => circling.ask([...recent])), circling.ms, signal);
         if (typeof why === 'string' && why.trim()) results[results.length - 1] = { ...results.at(-1), content: `${results.at(-1).content}${inCircles(recent.length, why.trim())}` };
       }
@@ -945,7 +947,7 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
     // A job that outgrows the context is summarized and goes on; its brief is on disk for whatever the summary left out, and what code
     // recorded of its work is said after the summary.
     const compact = { at: COMPACT_AT, instructions: COMPACT_INSTRUCTIONS, brief: `Your brief, whole, is printed by: sumo job brief ${id}`, state: () => jobWork(db, id, ctx.cwd) };
-    const circling = { ...CIRCLES, ask: (calls) => circlingWhy(db, calls) };
+    const circling = { ...CIRCLES, ask: (calls) => circlingWhy(db, calls, id) };
     // The job's plan — the latest checklist among its notes — is put back in front of it every so often, as the notes have it then.
     const remind = (turns) => {
       const plan = turns % PLAN_EVERY === 0 ? planOf(id) : null;
@@ -1075,10 +1077,13 @@ function jobWork(db, id, root) {
   return parts.join('\n\n');
 }
 
-/** Why the local model finds a job's last calls going round in circles, or null: when it does not, answers outside its shape, or cannot be asked. */
-async function circlingWhy(db, calls) {
+/** Why the sorting model finds a job's last calls going round in circles, or null: when it does not, answers outside its shape, or cannot be asked. */
+async function circlingWhy(db, calls, jobId) {
+  const model = pickedModel(db, 'route.model');
+  if (model === null) return null;
   // Given up on as the turn gives up on it: a question still open when the cap is reached would hold the process after the job is over.
-  const result = await callLocalModel(db, { system: CIRCLES_SYSTEM, prompt: calls.join('\n'), schema: CIRCLES_SCHEMA, kind: 'loop', log: false, timeoutMs: CIRCLES.ms });
+  const result = await callModel(db, { system: CIRCLES_SYSTEM, prompt: calls.join('\n'), schema: CIRCLES_SCHEMA, model, kind: 'circles', timeoutMs: CIRCLES.ms });
+  logRun(db, { kind: 'circles', model, result, note: result.ok ? 'ok' : result.error, now: new Date().toISOString(), jobId });
   const { stuck, why } = result.ok ? (result.data ?? {}) : {};
   return stuck === true && typeof why === 'string' && why.trim() ? why.replace(/\s+/g, ' ').trim() : null;
 }

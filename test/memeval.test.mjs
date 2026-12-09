@@ -144,9 +144,9 @@ test('a model that is off or down is said and the eval exits 1 — it could not 
     derived(db, 'uses pnpm, never npm', turn);
     db.prepare('INSERT INTO search_misses (ts, query, scope) VALUES (?, ?, ?)').run(ago(3), 'pnpm', 'global');
 
-    const down = await memoryEval(db, { now: NOW, extract: async () => ({ ok: false, error: 'llama-server did not become healthy', wouldFile: [], dropped: [] }) });
+    const down = await memoryEval(db, { now: NOW, extract: async () => ({ ok: false, error: 'the API answered 529', wouldFile: [], dropped: [] }) });
     assert.deepEqual({ ran: down.replay.ran, score: down.score, worse: down.worse }, { ran: false, score: null, worse: false });
-    assert.deepEqual([...evalLines(down)], ['search: 1 of 1 recorded misses now find something', `extractor ${extractorVersion(db)}: not replayed — the model could not be asked — llama-server did not become healthy`]);
+    assert.deepEqual([...evalLines(down)], ['search: 1 of 1 recorded misses now find something', `extractor ${extractorVersion(db)}: not replayed — the model could not be asked — the API answered 529`]);
     assert.equal(evalLines(down).exitCode, 1, 'a script must be able to tell "not measured" from "measured, and fine"');
     assert.equal(getMeta(db, 'memory.eval'), null, 'a run that did not go through is not a score');
 
@@ -174,7 +174,7 @@ test('an extractor that scores below the last other version exits 1 and names bo
     assert.deepEqual({ score: first.score, previous: first.previous, worse: first.worse }, { score: 1, previous: null, worse: false });
 
     // The model named by memory.model is part of what the extractor is: another model, another version.
-    setMeta(db, 'config.memory.model', 'haiku');
+    setMeta(db, 'config.memory.model', 'sonnet');
     const is = extractorVersion(db);
     assert.notEqual(is, was);
     const second = await memoryEval(db, { now: NOW, extract: poor });

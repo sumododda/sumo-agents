@@ -2,7 +2,7 @@
 // the difference from what was derived before, and — unless asked only to show it — files what is missing and lets go
 // what is no longer found. What the user said to remember, confirmed or pinned is never part of it.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openDb } from '../src/db.mjs';
@@ -48,7 +48,7 @@ test('rebuild --dry-run reads the journal again and shows what it would add and 
   assert.match(run.out, /^derived, no longer supported: 1\n {2}- m1 \[pref·global·stated\] from now on always squash merge on github — derived by old00000 from t1$/m);
   assert.doesNotMatch(run.out, /m2 /, 'what it still finds is neither');
   assert.match(run.out, /^nothing was changed \(--dry-run\)$/m);
-  assert.deepEqual(counts(s), before, 'not a memory, not a ledger row, not a line of history, not a model run');
+  assert.deepEqual(counts(s), { ...before, runs: before.runs + 1 }, 'not a memory, not a ledger row, not a line of history — only the model call it paid for, in the ledger of model runs');
   // The model was shown the conversation and no memory: what it files is the conversation's alone.
   assert.doesNotMatch(s.modelWasShown().prompt, /Existing|m1 \[pref/);
 });
@@ -168,7 +168,7 @@ test('dryExtract says what the extractor would file from the turns asked about �
     { turnId: 3, type: 'preference', scope: 'global', body: 'I prefer short answers, everywhere', quote: SHORT.quote, existing: null },
   ]);
   assert.equal(out.dropped.filter((reason) => /not the user's words/.test(reason)).length, 1);
-  assert.deepEqual(counts(s), before);
+  assert.deepEqual(counts(s), { ...before, runs: before.runs + 1 }, 'nothing but the call it made, which is paid for and so in the ledger');
 });
 
 test('rebuild never lets go a derived memory that replaced another: it carries a change the user stated, and the one it replaced would not come back', () => {
@@ -253,7 +253,7 @@ test('a statement a rebuild let go is filed again when a later reading finds it:
   assert.deepEqual(rows(s, `SELECT id FROM memories WHERE state = 'active'`), []);
 });
 
-test("from the model's shell a dry rebuild reads only the newest few conversations, and never on the hosted fallback: a run nobody asked for spends nothing", () => {
+test("from the model's shell a dry rebuild reads only the newest few conversations: each is a model call nobody asked for, and a model that cannot answer is said", () => {
   const s = sandbox();
   for (let i = 0; i < 7; i++) {
     s.hook('prompt', { session_id: `c${i}`, prompt: `from now on always squash merge on github in repo ${i}` });
@@ -261,26 +261,23 @@ test("from the model's shell a dry rebuild reads only the newest few conversatio
   }
   s.modelWillSay([]);
   const shell = { SUMO_TOOL: '1' };
-  const local = s.sumo(['memory', 'rebuild', '--dry-run'], { extraEnv: shell });
-  assert.equal(local.code, 0, local.err);
-  assert.match(local.out, /^read 5 conversations, 5 turns, /, 'the newest five, unless --limit says');
+  const five = s.sumo(['memory', 'rebuild', '--dry-run'], { extraEnv: shell });
+  assert.equal(five.code, 0, five.err);
+  assert.match(five.out, /^read 5 conversations, 5 turns, /, 'the newest five, unless --limit says');
+  assert.equal(rows(s, `SELECT id FROM model_runs WHERE kind = 'scribe'`).length, 5, 'five calls, each in the ledger');
   assert.match(s.sumo(['memory', 'rebuild', '--dry-run', '--limit', '6'], { extraEnv: shell }).out, /^read 6 conversations/);
-  // The local model down and a key in the shell: the user's own run would pay; the model's does not.
-  const down = s.sumo(['memory', 'rebuild', '--dry-run'], { extraEnv: { ...shell, ANTHROPIC_API_KEY: 'sk-ant-test', STUB_LOCAL_FAILS: '1' } });
+  const down = s.sumo(['memory', 'rebuild', '--dry-run'], { extraEnv: { ...shell, STUB_FAILS: 'scribe' } });
   assert.equal(down.code, 1, 'could not be read, and said');
-  const asked = existsSync(join(s.root, 'model-saw.json.all')) ? readFileSync(join(s.root, 'model-saw.json.all'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).model) : [];
-  assert.deepEqual(asked.filter((m) => m !== 'local'), [], 'the hosted fallback was never asked');
-  assert.equal(rows(s, 'SELECT id FROM model_runs').length, 0);
 });
 
-test('every call the hosted fallback answers is in the ledger of model runs, with what it cost — a dry rebuild\'s too, which files nothing', () => {
+test('every call the model answers is in the ledger of model runs, with what it cost — a dry rebuild\'s too, which files nothing', () => {
   const s = sandbox();
   for (const id of ['a', 'b']) {
     s.hook('prompt', { session_id: id, prompt: `from now on always squash merge on github in ${id}` });
     s.hook('session-end', { session_id: id, reason: 'other' });
   }
   s.modelWillSay([]);
-  const run = s.sumo(['memory', 'rebuild', '--dry-run'], { extraEnv: { ANTHROPIC_API_KEY: 'sk-ant-test', STUB_LOCAL_FAILS: '1' } });
+  const run = s.sumo(['memory', 'rebuild', '--dry-run'], { extraEnv: { ANTHROPIC_API_KEY: 'sk-ant-test' } });
   assert.equal(run.code, 0, run.err);
   assert.match(run.out, /\$0\.0080\)/);
   assert.deepEqual(rows(s, 'SELECT kind, model, ok, cost_usd FROM model_runs ORDER BY id'), [

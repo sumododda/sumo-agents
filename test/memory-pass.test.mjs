@@ -13,13 +13,13 @@ const oldMemory = (s) => {
   s.sql((db) => db.prepare('UPDATE memories SET created_at = ?, valid_from = ?').run('2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z'));
 };
 
-/** What the tidy's calls to the local model answer: each kind its own, failing or with nothing to change. */
+/** What the tidy's calls to the model answer: each kind its own, failing or with nothing to change. */
 const tidyWill = (s, { fails }) => {
   const answers = { 'dream-keys': { memories: [] }, 'dream-repeats': { repeats: [] }, 'dream-pairs': { pairs: [] } };
   for (const [kind, output] of Object.entries(answers)) {
     writeFileSync(
       join(s.root, `model-answer.json.${kind}`),
-      JSON.stringify(fails ? { is_error: true, result: 'local model unavailable', structured_output: null, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 } : { is_error: false, result: '', structured_output: output, usage: { input_tokens: 900, output_tokens: 40 }, total_cost_usd: 0 }),
+      JSON.stringify(fails ? { is_error: true, result: 'model unavailable', structured_output: null, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 } : { is_error: false, result: '', structured_output: output, usage: { input_tokens: 900, output_tokens: 40 }, total_cost_usd: 0 }),
     );
   }
 };

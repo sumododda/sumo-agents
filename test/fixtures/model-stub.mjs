@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Stands in for the cheap model: records what it was shown, replays a recorded answer.
-// The local router gets its own answer when STUB_ROUTER_ANSWER is set, so a job can be routed
+// The router (kind `route`) gets its own answer when STUB_ROUTER_ANSWER is set, so a job can be routed
 // while the scribe replays something else; a router answer that is not there is a failed call.
-// A pass on the local model names its kind; STUB_LOCAL_FAILS makes every local call fail.
+// Every call names its kind; STUB_FAILS makes every call of the kinds it lists fail (`all` for every one).
 // Asked which models the API has (kind `models`), it answers from STUB_MODELS; none recorded is a failed call.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -26,12 +26,12 @@ if (asked.kind === 'cursor-models') {
   process.stdout.write(readFileSync(process.env.STUB_CURSOR_MODELS, 'utf8'));
   process.exit(0);
 }
-const local = asked.model === 'local';
-if (local && process.env.STUB_LOCAL_FAILS) {
-  process.stderr.write('local model unavailable');
+const failing = (process.env.STUB_FAILS ?? '').split(',').filter(Boolean);
+if (failing.includes('all') || failing.includes(asked.kind)) {
+  process.stderr.write('model unavailable');
   process.exit(1);
 }
-const router = process.env.STUB_ROUTER_ANSWER && local && (asked.kind ?? 'local') === 'local';
+const router = process.env.STUB_ROUTER_ANSWER && asked.kind === 'route';
 if (router && !existsSync(process.env.STUB_ROUTER_ANSWER)) {
   process.stderr.write('no router answer recorded');
   process.exit(1);

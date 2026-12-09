@@ -262,7 +262,7 @@ test('a model that is off is outside the router\'s grammar and prompt; an answer
   });
 });
 
-test('the local router is never told to pick a model that is off: its rule names, for each kind, the nearest model that is on — for jobs, scouts and chat turns', async () => {
+test('the router is never told to pick a model that is off: its rule names, for each kind, the nearest model that is on — for jobs, scouts and chat turns', async () => {
   const capture = join(mkdtempSync(join(tmpdir(), 'sumo-agents-route-rule-')), 'saw.json');
   const seen = () => JSON.parse(readFileSync(capture, 'utf8')).system;
   await withRouter({ model: 'sonnet', effort: 'low', reason: 'x' }, async (db, project) => {

@@ -11,6 +11,7 @@ import { addProject } from '../src/projects.mjs';
 import { chooseRoute, EFFORTS, jobModels, pickRoute } from '../src/route.mjs';
 import { activeScorecard, routeScore } from '../src/scorecard.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
+import { sorterOn } from './helpers.mjs';
 
 /** Models of every shape beside the six: no xhigh, nothing above high, nothing above medium, no effort at all. */
 const LISTED = {
@@ -180,6 +181,8 @@ async function world(seedFrom, fn, more = []) {
       setMeta(db, 'models.listed', JSON.stringify({ ...LISTED, cursor: [...LISTED.cursor, ...more] }));
       setMeta(db, 'models.prices', JSON.stringify({ ...LIST_PRICES, ...Object.fromEntries(more.map((m) => [`cursor/${m.id}`, { input: 4, output: 20, cacheRead: 0.1 }])) }));
       const all = allModels(db);
+      // Beside them, never among them: a model that sorts and is no route, so a round with only Cursor's models on can still be sorted.
+      sorterOn(db);
       const { project } = addProject(db, root, { slug: 'properties', now: '2026-11-18T12:00:00.000Z' });
       let seed = seedFrom;
       const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);

@@ -1,11 +1,11 @@
+import { NONE_ASKABLE } from './catalog.mjs';
 import { getMeta } from './db.mjs';
 import { tidyDue } from './dream.mjs';
 import { emptyRun, extractorVersion, filingState, memoryModel } from './ledger.mjs';
-import { localServerStatus } from './local-server.mjs';
 import { lockHolder, modelStats } from './scribe.mjs';
 import { searchAll } from './search.mjs';
 import { FINISHED_AFTER_MS, lastHeard, sessionsAwaitingExtraction } from './sessions.mjs';
-import { modelFileOf } from './setup.mjs';
+import { settingOf } from './setup.mjs';
 import { STOPWORDS } from './text.mjs';
 
 /**
@@ -243,7 +243,6 @@ export function memoryCheck(db, now = new Date().toISOString(), { fix = false, f
     filing.failures > 0 ? `${many(filing.failures, 'pass', 'passes')} failed in a row` : null,
     filing.quarantined > 0 ? `${many(filing.quarantined, 'turn')} set aside after failing three times` : null,
     filing.junkRate !== null ? `${Math.round(filing.junkRate * 100)}% of what was filed was thrown out` : null,
-    filing.fallbackUsed ? 'the last pass ran on the fallback model' : null,
     empty >= EMPTY_RUN_WARN ? `the last ${empty} conversations read filed nothing` : null,
   ].filter(Boolean);
   check('filing', { ok: !filing.paused, label: `filing ${filing.paused ? 'is paused' : 'is on'}${said.length > 0 ? ` — ${said.join(', ')}` : ''}`, fix: filing.reason ?? '' });
@@ -258,17 +257,17 @@ const LABEL_WIDTH = 11;
 const row = (label, value) => `${label.padEnd(LABEL_WIDTH)}${value}`;
 
 /**
- * `sumo memory status`: one screen that says how memory stands now — when the user was last heard; the model and
- * which rung of the ladder is in use (the local model, the fallback, or none); what waits; whether filing is on, and
- * why not; the last tidy; what the pass has spent. The lines carry `exitCode: 1` when finished conversations have
- * waited two days unread.
+ * `sumo memory status`: one screen that says how memory stands now — when the user was last heard; the model the pass
+ * runs on, picked or the cheapest that is on; what waits; whether filing is on, and why not; the last tidy; what the
+ * pass has spent. The lines carry `exitCode: 1` when finished conversations have waited two days unread.
  */
 export async function memoryStatus(db, now = new Date().toISOString()) {
   const filing = filingState(db);
   const health = memoryHealthLine(memoryHealth(db, now, { filing }), now);
   const model = memoryModel(db);
-  const server = model === 'local' ? await localServerStatus(db, { file: modelFileOf(db) }) : null;
-  const rung = model === 'off' ? 'none: the pass is off, what is said is still kept and found by search' : filing.fallbackUsed ? 'the fallback: the local model could not answer the last pass' : model === 'local' ? 'the local model' : `${model}, as set`;
+  // Said as it is in force: the model picked on the settings page, or the cheapest that is on while none is.
+  const picked = settingOf(db, 'memory.model') === model;
+  const runsOn = model === 'off' ? 'off: nothing is filed by itself, what is said is still kept and found by search' : model === null ? `none — ${NONE_ASKABLE}` : `${model}, ${picked ? 'as picked' : 'the cheapest that is on'} (Memory › Filed by, on the settings page)`;
   const version = extractorVersion(db);
   const finished = sessionsAwaitingExtraction(db, { now, limit: 1000 }).length;
   const tidied = db.prepare(`SELECT MAX(ts) AS at FROM model_runs WHERE kind = 'dream' AND ok = 1`).get()?.at ?? null;
@@ -281,7 +280,7 @@ export async function memoryStatus(db, now = new Date().toISOString()) {
     .map((l) => l.replace(/^(scribe|dream)/, (kind) => HALVES[kind]));
   const lines = [
     `${health.ok ? 'ok  ' : health.fail ? 'FAIL' : 'warn'}  ${health.label}${health.fix ? ` — ${health.fix}` : ''}`,
-    row('model', `${model}${server ? ` · ${server}` : ''} · in use: ${rung} · extractor ${version}`),
+    row('model', `${runsOn} · extractor ${version}`),
     row('waiting', `${many(finished, 'finished conversation')} to read · ${many(filing.quarantined, 'quarantined turn')}`),
     row('filing', filing.paused ? `paused — ${filing.reason}` : filing.failures > 0 ? `on — failed ${many(filing.failures, 'time')} in a row, pauses at three` : 'on'),
     row('last tidy', `${day(tidied)} · weekly sweep: ${day(sweep)}${tidyDue(db, now) ? ' — due: the next pass tidies' : ''}`),

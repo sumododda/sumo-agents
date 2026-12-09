@@ -1,15 +1,14 @@
 #!/usr/bin/env node
-// A live measurement, not a test: it calls the real cheap model (six calls: $0 on the local model, a few cents on an API one).
+// A live measurement, not a test: it calls the real cheap model (six calls, a few cents).
 // It answers one question — is the default model good enough at deciding WHAT to remember and WHERE?
-//   node probes/scope-accuracy.mjs            → runs with the configured memory.model
+//   node probes/scope-accuracy.mjs            → runs with the cheapest model that is on
 //   node probes/scope-accuracy.mjs haiku      → runs with another model, to compare
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ENTRY, paths, REPO_ROOT } from '../src/paths.mjs';
-import { modelFileOfUrl } from '../src/setup.mjs';
+import { ENTRY, REPO_ROOT } from '../src/paths.mjs';
 import { leaveNothing } from './throwaway.mjs';
 
 const G = 'global';
@@ -56,7 +55,7 @@ const TURNS = [
 ];
 
 const root = mkdtempSync(join(tmpdir(), 'sumo-agents-probe-'));
-// Its llama-server stopped and its home removed however the probe ends: done, failed, or stopped with Ctrl-C.
+// Its home removed however the probe ends: done, failed, or stopped with Ctrl-C.
 process.on('exit', () => leaveNothing(root));
 process.on('SIGINT', () => process.exit(130));
 const env = { ...process.env, SUMO_AGENTS_HOME: join(root, 'home'), SUMO_AGENTS_SPAWN_LOG: join(root, 'spawn.log') };
@@ -66,29 +65,17 @@ const sumo = (args, input) => spawnSync(process.execPath, ['--disable-warning=Ex
 /** One session event, raised as sumo's chat raises it. */
 const raise = (event, payload) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(REPO_ROOT, 'test', 'fixtures', 'session-event.mjs'), event], { env, input: JSON.stringify(payload), encoding: 'utf8' });
 
-// The local model and llama-server live in the real home; the throwaway one is pointed at the same files.
-const real = paths();
-if (existsSync(real.db)) {
-  const realDb = new DatabaseSync(real.db, { readOnly: true });
-  const llama = realDb.prepare(`SELECT value FROM meta WHERE key = 'llama.path'`).get()?.value;
-  const file = modelFileOfUrl(realDb.prepare(`SELECT value FROM meta WHERE key = 'config.model.url'`).get()?.value);
-  realDb.close();
-  if (llama && existsSync(join(real.models, file))) {
-    sumo(['config']); // the first touch creates the throwaway database
-    mkdirSync(join(env.SUMO_AGENTS_HOME, 'models'), { recursive: true });
-    symlinkSync(join(real.models, file), join(env.SUMO_AGENTS_HOME, 'models', file));
-    const db = new DatabaseSync(join(env.SUMO_AGENTS_HOME, 'memory.db'));
-    db.prepare(`INSERT INTO meta (key, value) VALUES ('llama.path', ?)`).run(llama);
-    db.close();
-  }
-}
-
 for (const name of ['simba', 'slate']) {
   mkdirSync(join(root, name));
   writeFileSync(join(root, name, 'go.mod'), `module ${name}\n`);
   sumo(['project', 'add', join(root, name)]);
 }
-if (process.argv[2]) sumo(['config', 'memory.model', process.argv[2]]);
+// A setting is stored as the settings page stores it: no command sets one by name.
+if (process.argv[2]) {
+  const db = new DatabaseSync(join(env.SUMO_AGENTS_HOME, 'memory.db'));
+  db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config.memory.model', ?)`).run(process.argv[2]);
+  db.close();
+}
 console.log(`model: ${sumo(['config', 'memory.model']).stdout.trim()}\n`);
 
 let session = null;

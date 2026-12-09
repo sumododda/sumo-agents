@@ -1,8 +1,8 @@
-import { EFFORTS, effortOn, effortsOf, ladderRank, modelId, MODELS, NAMED, sameModel, splitRoute, usableJobModels, usableModels } from './catalog.mjs';
+import { EFFORTS, effortOn, effortsOf, ladderRank, modelId, MODELS, NAMED, NONE_ASKABLE, pickedModel, sameModel, splitRoute, usableJobModels, usableModels } from './catalog.mjs';
 import { getMeta } from './db.mjs';
 import { activeScorecard, costSource, routeScore, savedScorecard, scorecardFault } from './scorecard.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
-import { callLocalModel, costOf } from './model.mjs';
+import { callModel, costOf, failure, logRun } from './model.mjs';
 import { UsageError } from './memory.mjs';
 import { elapsed } from './text.mjs';
 
@@ -23,7 +23,7 @@ const SURFACES = ['one spot', 'a few files', 'many interacting parts'];
  * Each router prompt: who is being routed, the kinds to sort the work into, and the rule from kind and surface to a route.
  * With a scorecard saved (src/scorecard.mjs) the same prompt is asked for the sorting alone, and code picks the route
  * (`pickRoute`); with none, the router still chooses by the rule, as it always has. The rule stays in the prompt either way:
- * measured on the router probe (Nov 18 2026), a prompt without it made the local model call a one-function change
+ * measured on the router probe (Nov 18 2026, on the 4B model that sorted then), a prompt without it had a one-function change called
  * "many interacting parts" and risky, and the same prompt with it sorted the change as routine, in one spot.
  */
 const JOB_KINDS =
@@ -301,10 +301,15 @@ export function ledgerCost(db, agent) {
 }
 
 /**
- * Prices each route for picking, in one unit. With a `ledger` (`ledgerCost`), what a job costs: what a job done on the route
- * has cost; else the benchmarks' cost of one of their tasks scaled to the size of Sumo's jobs — by how the routes the ledger has
- * priced compare with what the benchmarks say of them — so a dearer effort or model stays dearer; else the typical job's
- * tokens at the model's prices. Without one, what a benchmark task costs. A benchmark's cost is one `source`'s
+ * Prices each route for picking, in one unit. With a `ledger` (`ledgerCost`), what a job costs: the benchmarks' cost of one of
+ * their tasks scaled to the size of Sumo's jobs — by how the routes the ledger has priced compare with what the benchmarks say
+ * of them — so a dearer effort or model stays dearer; where the benchmarks price no such route, what a job done on the route
+ * has cost; else the typical job's tokens at the model's prices. The benchmarks come first because they ran every route on the
+ * same tasks: a route's own jobs are whatever work happened to be sent there, and read route by route they priced the owner's
+ * opus at high effort ($1.54 a job, five jobs, small fixes among them) under sonnet at high ($1.93, two jobs, one a lint
+ * clean-up of 145 requests) and under opus at medium — so routine work in many parts, and hard work in a few files, went to
+ * opus at high effort as "the cheapest" (Dec 8 2026). The ledger says how big this user's jobs are, never which route is
+ * cheaper. Without one, what a benchmark task costs. A benchmark's cost is one `source`'s
  * (`costSource`), never the first that has one for each route: a task on one board is not a task on another, and read that
  * way the order the sources were written in moved 13 of 24 picks. A route that source does not price has none here. A price
  * that is not above zero is none. `routes` are `{ model, effort, on }`; the scale is taken over every route the ledger has
@@ -329,9 +334,9 @@ function priceRoutes(routes, ledger, card, source) {
     return n * costOf(modelId(model), { input_tokens: Math.max(0, t.input - t.cached - t.written) / n, cache_read_input_tokens: t.cached / n, cache_creation_input_tokens: t.written / n, output_tokens: t.output / n });
   };
   return routes.map((r) => {
+    if (benchmark(r.on) > 0 && scale !== null) return { ...r, price: priced(benchmark(r.on) * scale, `a job, from the benchmarks scaled to the ledger's (×${scale.toPrecision(2)})`) };
     const mine = ledger.own.get(runOf(r.model, r.effort));
     if (mine) return { ...r, price: priced(mine.cost, `a job, by its ${mine.jobs} done in the ledger`) };
-    if (benchmark(r.on) > 0 && scale !== null) return { ...r, price: priced(benchmark(r.on) * scale, `a job, from the benchmarks scaled to the ledger's (×${scale.toPrecision(2)})`) };
     return { ...r, price: priced(typical(r.model), "a job, the ledger's typical one at its prices") };
   });
 }
@@ -513,7 +518,7 @@ const CHAT_ROUTER_SYSTEM = (models) =>
  * The turn as the router reads it: with no model's name in it. The router answers with a model's name, and one typed in the
  * turn was taken for the answer or the task — "bruh haiku low?" was a request for a haiku, "use opus for this" was opus,
  * "answer fable max" was fable at max. Fencing the turn in tags and telling the router it is data moved none of these, and
- * moved two ordinary turns of twelve (probed on the local model, Nov 29 2026), so the prompt stays as it was and the name
+ * moved two ordinary turns of twelve (probed Nov 29 2026, on the 4B model that sorted then), so the prompt stays as it was and the name
  * is not shown: a turn that names no model reads exactly as before.
  */
 function chatRouterPrompt(db, { project, text }, { classify = false } = {}) {
@@ -537,6 +542,11 @@ export function jobModels(db, { claude = false } = {}) {
   return above.length > 0 ? above : usable;
 }
 
+/** The model that sorts work for routing — its kind, its surface, whether it is risky: `route.model`, else the cheapest that is on. Null when none can. */
+export const sortingModel = (db) => pickedModel(db, 'route.model');
+/** A sorting's row in the ledger of model runs, and what a stand-in is told is asking. */
+const ROUTE_KIND = 'route';
+
 const askRouter = (db, { agent, project, task, title, retryOf }, { classify = false } = {}) =>
   askFor(db, (agent === 'scout' ? SCOUT_ROUTER_SYSTEM : ROUTER_SYSTEM)(jobModels(db, { claude: true })), routerPrompt(db, { agent, project, task, title, retryOf }, { classify }), jobModels(db, { claude: !classify }), { classify });
 
@@ -544,7 +554,10 @@ async function askFor(db, system, prompt, models = usableModels(db), { classify 
   const usable = models;
   if (usable.length === 0 && usableJobModels(db).length > 0) throw new UsageError("no Claude model is on, and without a scorecard the router picks among Claude's alone — turn one on under API models, on the settings page (sumo config), or name a model: /model <name>");
   if (usable.length === 0) throw new UsageError(cannotRun(db) ?? 'no model is on — turn one on under API models, on the settings page (sumo config)');
-  const result = await callLocalModel(db, { system, prompt, schema: classify ? CLASSIFY_SCHEMA : routerSchema(usable) });
+  // The sorting model (`route.model`, else the cheapest that is on) is asked: a paid call, and a row of the ledger whatever came back.
+  const sorter = sortingModel(db);
+  const result = sorter === null ? failure(NONE_ASKABLE) : await callModel(db, { system, prompt, schema: classify ? CLASSIFY_SCHEMA : routerSchema(usable), model: sorter, kind: ROUTE_KIND });
+  if (sorter !== null) logRun(db, { kind: ROUTE_KIND, model: sorter, result, note: result.ok ? 'ok' : result.error, now: new Date().toISOString() });
   if (!result.ok) return { ok: false, error: result.error };
   const { kind, surface, model, effort, reason, risky } = result.data ?? {};
   // The same pairing the schema enforces, checked again: a backend without grammar support can still answer anything.
@@ -663,7 +676,7 @@ export function explainRoute(db, { kind, surface, risky = false }) {
   const { card, rule } = routingBy(db, pool);
   const auto = routingBy(db, usableJobModels(db), 'auto');
   const said = (who, by, pick) => `${who}: ${by.card ? (pick ? `${pick.model}/${pick.effort} — ${pick.why}` : 'no route: the scorecard scores none of its models') : `${by.rule} — the router chooses, among Claude's models`}`;
-  if (!card && !auto.card) return [`${rule} — the router chooses, among Claude's models; /scorecard, in a chat, writes one`];
+  if (!card && !auto.card) return [`${rule} — the router chooses, among Claude's models; sumo scorecard write, or /scorecard in a chat, writes one`];
   const ask = { kind, surface, risky };
   const job = card && (pickRoute({ card, usable: startsOf(pool, 'worker'), ...ask, highest: 'high', ledger: ledgerCost(db, 'worker') }) ?? pickRoute({ card, usable: pool, ...ask, highest: 'high', ledger: ledgerCost(db, 'worker') }));
   const turn = auto.card && pickRoute({ card: auto.card, usable: usableJobModels(db), ...ask, ledger: ledgerCost(db, 'worker') });
@@ -684,7 +697,7 @@ function chainBefore(db, prev) {
 }
 
 /**
- * Chooses a job's model and effort: the local router is asked — every job, every retry, no exceptions — and
+ * Chooses a job's model and effort: the router is asked — every job, every retry, no exceptions — and
  * `routePolicy` holds its answer to a few rules. A router that cannot answer refuses the job, with no default
  * to fall back to. A retry tells the router what the previous attempt ran on and how it ended; the models it
  * may pick are the ones that are on (`sumo models`). Then the policy: a worker's first attempt starts on
@@ -721,7 +734,7 @@ export async function chooseRoute(db, { agent, project, task, title, retryOf, re
   const pick = (usable) => pickRoute({ card, usable, kind: routed.kind, surface: routed.surface, risky: routed.risky, hardens: agent !== 'scout', highest: first ? 'high' : null, lowest, avoid, tried, ledger: ledgerCost(db, agent), above, atLeast });
   const scored = card && (pick(starts) ?? pick(pool));
   // A scorecard read and no route picked is a refusal, never the router's sorting passed on as a route: it names no model.
-  if (card && !scored) throw new UsageError(`no model can run here: the scorecard scores no route this job may take, on ${pool.join(', ')} — /scorecard, in a chat, writes it again, or turn another model on under API models, on the settings page (sumo config) — no job was created`);
+  if (card && !scored) throw new UsageError(`no model can run here: the scorecard scores no route this job may take, on ${pool.join(', ')} — sumo scorecard write, or /scorecard in a chat, writes it again, or turn another model on under API models, on the settings page (sumo config) — no job was created`);
   const chosen = scored ? { ...routed, model: scored.model, effort: scored.effort } : routed;
   // A floor naming a model that is on the ladder no longer cuts nothing (`jobModels`), and is said, not held in silence.
   const floor = jobFloor(db);

@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { paths } from './paths.mjs';
 import { redact } from './redact.mjs';
@@ -42,31 +42,6 @@ export function appendLog(name, text) {
     }
   }
   appendFileSync(file, text, { mode: 0o600 });
-}
-
-/**
- * A log a long-lived process still holds open, kept in bounds where it lies: past the limit its lines are copied aside
- * to `<name>.1` and the file emptied in place, so the writer — appending — carries on at its new start. A rename would
- * leave the writer filling the moved file until it restarts.
- */
-export function trimLog(name, limit = LOG_ROTATE_BYTES) {
-  const file = join(paths().logs, name);
-  try {
-    if (statSync(file).size <= limit) return;
-    copyFileSync(file, `${file}.1`);
-    truncateSync(file, 0);
-  } catch {
-    // Not there, or not ours to trim: a log never stops the work.
-  }
-}
-
-/** A log opened for a child process to write to (llama-server's), moved aside first if it has grown too big. */
-export function openLog(name) {
-  const dir = paths().logs;
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, name);
-  rotate(file);
-  return openSync(file, 'a', 0o600);
 }
 
 const CRASH = /^crash-.+\.log$/;

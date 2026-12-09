@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { raiseNotice } from './apply.mjs';
+import { NONE_ASKABLE } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { memoryModel } from './ledger.mjs';
 import { storedKeys } from './memory.mjs';
-import { callModel, logRun } from './model.mjs';
+import { callModel, failure, logRun } from './model.mjs';
 import { REPO_ROOT } from './paths.mjs';
 import { redact } from './redact.mjs';
 import { clip, stem, words } from './text.mjs';
@@ -17,10 +18,10 @@ import { clip, stem, words } from './text.mjs';
 
 /** How long memory goes between tidies. */
 const TIDY_EVERY_MS = 7 * 86_400_000;
-/** Pairs put to the local model in one call, and calls in one tidy. */
+/** Pairs put to the model in one call, and calls in one tidy. */
 const PAIRS_PER_CALL = 10;
 const TIDY_JUDGE_CALLS = 3;
-/** Memories given search terms in one call: what the local model answers well at once. */
+/** Memories given search terms in one call: what a small model answers well at once. */
 const KEYS_PER_CALL = 20;
 /**
  * Calls a tidy makes for search terms, and for rules said twice, before it leaves the rest to next week. One call each
@@ -79,7 +80,7 @@ const COMMON_STEM = 200;
 /**
  * Pairs of memories worth asking about, most alike first: in one scope, or one of them global; and sharing three
  * stems, or two beside a topic or a search term — a topic alone is a shelf, not a likeness. Word overlap alone misses
- * the same rule in other words and two values for one setting, so code only picks the pairs and the local model says
+ * the same rule in other words and two values for one setting, so code only picks the pairs and the model says
  * what they are. A pair judged before, or already raised for the user, is never picked again. A memory is compared
  * only with those it shares a stem with, through an index, and only the best `limit` are kept as they are found:
  * thousands of memories cost a moment, not every pair of them.
@@ -149,14 +150,12 @@ const KEYS_SCHEMA = {
   additionalProperties: false,
 };
 
-/** Whether the tidy steps may run: they call the local model only, never one that is paid for. */
-const tidiesLocally = (db) => memoryModel(db) === 'local';
-
-/** One call of the tidy steps to the local model, with the tidy's own instructions, and its ledger row. */
-async function askLocal(db, { prompt, schema, kind, now }) {
+/** One call of the tidy steps to the model `memory.model` names, with the tidy's own instructions, and its ledger row: each is paid for. */
+async function askTidy(db, { prompt, schema, kind, now }) {
   const system = readFileSync(join(REPO_ROOT, 'prompts', 'dream.md'), 'utf8').trim();
-  const result = await callModel(db, { system, prompt, schema, model: 'local', kind });
-  return { result, log: (note) => logRun(db, { kind: 'dream', model: 'local', result, note, now }) };
+  const model = memoryModel(db);
+  const result = model === null ? failure(NONE_ASKABLE) : await callModel(db, { system, prompt, schema, model, kind });
+  return { result, log: (note) => logRun(db, { kind: 'dream', model: model ?? 'none', result, note, now }) };
 }
 
 const added = (x, y) => ({ ...x, inputTokens: x.inputTokens + y.inputTokens, outputTokens: x.outputTokens + y.outputTokens, costUsd: x.costUsd + y.costUsd });
@@ -189,7 +188,7 @@ async function judgePairs(db, { calls, now }) {
     const pairs = [...named, ...(named.length < PAIRS_PER_CALL ? candidatePairs(db, PAIRS_PER_CALL - named.length) : [])];
     if (pairs.length === 0) break;
     const prompt = ['Pairs to judge — how memory A relates to memory B in each:', ...pairs.flatMap(({ a, b }, i) => [`[p${i + 1}]`, `  A: ${describe(a)}`, `  B: ${describe(b)}`])].join('\n');
-    const { result, log } = await askLocal(db, { prompt, schema: PAIRS_SCHEMA, kind: 'dream-pairs', now });
+    const { result, log } = await askTidy(db, { prompt, schema: PAIRS_SCHEMA, kind: 'dream-pairs', now });
     out.calls++;
     out.usage = added(out.usage, result.usage);
     // A model that could not answer leaves the tidy owed; an answer in the wrong shape is a bad answer, dropped.
@@ -241,7 +240,7 @@ async function judgePairs(db, { calls, now }) {
 
 /**
  * A statement about to be filed that looks like a memory already there — "slate uses pnpm", then "slate uses bun":
- * the fact may have changed. Code picked each pair (`pairs`, as `applyOps` gives them); the local model says what it
+ * the fact may have changed. Code picked each pair (`pairs`, as `applyOps` gives them); the model says what it
  * is, with the same four labels the tidy uses. Returns `labels`, a Map from each statement's place in the answer it
  * came in to `{ old, label }` — only for pairs asked and labels of the four — or undefined when the model could not
  * be asked or did not answer in shape: the pairs then go to the user as notices, as they always did.
@@ -253,7 +252,7 @@ export async function judgeNewPairs(db, pairs, now) {
     'Pairs to judge — how memory A relates to memory B in each (B is a statement of the user\'s, not yet filed; each has the day it was said):',
     ...pairs.flatMap(({ old, type, scope, body, said }, i) => [`[p${i + 1}]`, `  A: ${describe(old)}`, `  B: new (${type}, ${scope}, ${(said ?? today).slice(0, 10)}): ${clip(body, 300)}`]),
   ].join('\n');
-  const { result, log } = await askLocal(db, { prompt, schema: PAIRS_SCHEMA, kind: 'dream-pairs', now });
+  const { result, log } = await askTidy(db, { prompt, schema: PAIRS_SCHEMA, kind: 'dream-pairs', now });
   if (!result.ok) {
     log(result.error);
     return { labels: undefined, usage: result.usage };
@@ -286,7 +285,7 @@ const REPEATS_SCHEMA = {
 
 /**
  * The same rule said twice in other words — "I prefer short answers", then "keep your replies brief" — shares no word,
- * so no pair index finds it. Each rule not yet checked is shown beside the other rules where it applies, and the local
+ * so no pair index finds it. Each rule not yet checked is shown beside the other rules where it applies, and the
  * model names any it says again: one call for a batch, each rule checked once (mem0 checks a new fact against its
  * neighbours the same way). What it names is judged on its own next, and raised for the user only as that judgement
  * says; nothing is retired here.
@@ -306,14 +305,14 @@ async function checkRepeats(db, { now }) {
   }
   const prompt = [
     // One list, said plainly to be the user's words as typed. Shown the rules twice — those checked, then all — the
-    // local model named "I prefer short answers, everywhere" and "keep your replies brief, always, in every project"
+    // 4B model Sumo ran then named "I prefer short answers, everywhere" and "keep your replies brief, always, in every project"
     // or missed them according to what kind a third rule was; asked this way it named them every time, and two other
-    // pairs, and nothing among rules that differ (tried on the local model, Nov 18 2026). Code keeps only an answer
+    // pairs, and nothing among rules that differ (tried Nov 18 2026). Code keeps only an answer
     // about a rule being checked.
     "Rules said twice — these are the user's own words, as they typed them. Name every two that ask for the same thing in other words (rule: the later one, same_as: the earlier):",
     ...[...shown.values()].sort((x, y) => x.id - y.id).map((m) => `m${m.id} (${m.type}, ${m.scope}): ${clip(m.body, 300)}`),
   ].join('\n');
-  const { result, log } = await askLocal(db, { prompt, schema: REPEATS_SCHEMA, kind: 'dream-repeats', now });
+  const { result, log } = await askTidy(db, { prompt, schema: REPEATS_SCHEMA, kind: 'dream-repeats', now });
   out.calls = 1;
   out.usage = result.usage;
   if (!result.ok) {
@@ -366,7 +365,7 @@ async function fillKeys(db, { now, asked: before }) {
   if (batch.length === 0) return out;
   for (const m of batch) before.add(m.id);
   const prompt = ['Search terms — a topic and keys for each memory:', ...batch.map((m) => `[m${m.id}] ${clip(m.body, 300)}`)].join('\n');
-  const { result, log } = await askLocal(db, { prompt, schema: KEYS_SCHEMA, kind: 'dream-keys', now });
+  const { result, log } = await askTidy(db, { prompt, schema: KEYS_SCHEMA, kind: 'dream-keys', now });
   out.calls = 1;
   out.usage = result.usage;
   if (!result.ok) {
@@ -437,13 +436,13 @@ export function tidyDue(db, now = new Date().toISOString()) {
 /**
  * The tidy: search terms filled in and rules checked for being said twice — each a few calls, until it has caught up
  * with what was said since (`untilCaughtUp`); and pairs judged — those the check named first. Run when the week is up, or now when asked (`sumo memory run --tidy`); the caller decides which, and holds
- * the lock. It calls the local model only, never one that is paid for: set to another model, there is nothing it does.
- * A tidy the local model could not answer stays due.
+ * the lock. It runs on the model `memory.model` names, and does nothing while that is off. A tidy the model could not
+ * answer stays due.
  */
 export async function runDream(db, { now = new Date().toISOString() } = {}) {
-  if (!tidiesLocally(db)) {
+  if (memoryModel(db) === 'off') {
     setMeta(db, LAST_TIDY, now);
-    return { skipped: 'memory is tidied by the local model only, and memory.model is not local' };
+    return { skipped: 'memory.model is off' };
   }
   const asked = new Set();
   const steps = [await untilCaughtUp(() => fillKeys(db, { now, asked })), await untilCaughtUp(() => checkRepeats(db, { now })), await judgePairs(db, { calls: TIDY_JUDGE_CALLS, now })];

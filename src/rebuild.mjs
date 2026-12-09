@@ -63,7 +63,7 @@ const SHELL_LIMIT = 5;
  * replaced another memory, which is shown as kept; each change is written to the memory's history with the reason `rebuilt`. A change wider than a pass may make (`tooWide`) is
  * refused whole unless `yes`. `since` (an ISO time) and `limit` (the newest N conversations) bound what is read: every
  * batch is a model call. `fromShell`, a run the model's shell started (only ever a dry one): the newest five unless
- * `limit` says, and never on the hosted fallback. Returns the lines to print; `exitCode` 1 when something could not be
+ * `limit` says. Returns the lines to print; `exitCode` 1 when something could not be
  * read or was refused.
  */
 export async function rebuild(db, { dryRun = false, since, limit: asked, yes = false, fromShell = false, now = new Date().toISOString() } = {}) {
@@ -82,7 +82,7 @@ export async function rebuild(db, { dryRun = false, since, limit: asked, yes = f
   const turnIds = sessions.flatMap((id) => turns.all(id, since ?? null).map((t) => t.id));
 
   const go = async () => {
-    const read = await extract(db, { turnIds, now, fallback: !fromShell });
+    const read = await extract(db, { turnIds, now });
     const readTurns = read.batches.flatMap((b) => b.turnIds);
     const adds = read.wouldFile.filter((f) => f.existing === null);
     // What an addition does to a memory it looks like, as far as can be said before the pair judge is asked — which a
