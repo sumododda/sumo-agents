@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { applyOps } from './apply.mjs';
-import { card, ruleLines } from './card.mjs';
+import { briefFacts, card, ruleLines } from './card.mjs';
 import { usableModels } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { autoGuides, guideBody, matchGuide, WORKER_GUIDES } from './guides.mjs';
@@ -434,7 +434,7 @@ function furnish(db, job, project, { task, guide, judged, reviews, testsMayChang
   const own = agent === 'worker' && (ownTree || other !== undefined) && hasCommit(project.path);
   let tree = null;
   try {
-    const known = card(db, project.slug, { budget: BRIEF_CARD_BUDGET, now }).split('\n').slice(1, -1).join('\n') || 'Nothing yet.';
+    const known = [...card(db, project.slug, { budget: BRIEF_CARD_BUDGET, now }).split('\n').slice(1, -1), ...briefFacts(db, project.slug, `${job.title}\n${task}`, now)].join('\n') || 'Nothing yet.';
     // The user's rules ride with every brief, whole, the way the memory block opens every chat: those that hold everywhere here, the project's on its card.
     const rules = ruleLines(db, 'global', now).join('\n');
     mkdirSync(dirOf(job.id), { recursive: true, mode: 0o700 });

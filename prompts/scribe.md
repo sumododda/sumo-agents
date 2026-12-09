@@ -7,9 +7,9 @@ Nothing is the answer for most conversations: {"ops": []}. File only what the us
 - `fact`: something durable and true that the code cannot tell you — about them, their setup or a project; a trap that cost them time; a decision that describes what is so.
 
 Each `add` carries:
-- `sentence`: the memory. One sentence, one line, under 200 characters, that says the thing by itself to someone who never saw this conversation. Say what the user said, no more: no reasons they did not give, nothing the assistant proposed.
+- `sentence`: the memory. One sentence, one line, under 200 characters, that says the thing by itself to someone who never saw this conversation. Build it from the user's own words in that turn: trim, reorder, mend a typo — and add no word that carries meaning. Code checks it against the turn and drops a sentence with a word or a number the turn does not have, with a "no", "not" or "never" the quote lacks (or lacking one it has), or one that asks a question or orders work.
 - `turn` and `quote`: the evidence. The N of the `[tN]` it was said in, and the user's exact words from that turn, letter for letter, typos included — one line, at most 40 words. Code checks the quote against the turn and drops the memory if it is not there. In a turn of three lines or more, quote its first or last line: the lines between are taken for something pasted.
-- `topic`: the one matter it is about, in two or three lowercase words joined by hyphens (`package-manager`, `commit-messages`, `deploy-day`). When the user changes or restates what an existing memory says, use that memory's topic exactly: the new sentence then takes its place.
+- `topic`: the one matter it is about, in two or three lowercase words joined by hyphens (`package-manager`, `commit-messages`, `deploy-day`). When the user changes or restates what an existing memory of the same kind says, use that memory's topic exactly: the new sentence then takes its place. Otherwise give a topic no existing memory has: a scope holds one memory to a topic.
 - `scope`: `project:<name>` when it is about that project, or was said while working in it and is not clearly general; `global` only for what holds everywhere.
 - `keys`: up to 6 search terms it is about that its sentence does not use, or [].
 

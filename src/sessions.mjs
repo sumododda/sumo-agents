@@ -10,8 +10,8 @@ import { ago, cjkTerms, clip, containing, ftsAllQuery, ftsPrefixQuery, ftsQuery,
 import { readBackwards } from './transcript.mjs';
 
 /**
- * How much of one turn or reply the journal keeps: whole, in practice. The journal is what memory is rebuilt from and
- * what search falls back on, and at 4,000 characters the pasted error or the long explanation a later question was
+ * How much of one turn or reply the journal keeps: whole, in practice. The journal is what the pass files from and
+ * what `sumo search --turns` reads, and at 4,000 characters the pasted error or the long explanation a later question was
  * about had been cut away. Past this it is a pasted file, and its head is kept.
  */
 const JOURNAL_MAX_CHARS = 64_000;
@@ -401,7 +401,7 @@ export function journalEntry(db, ref) {
   const kind = typed[1] === 't' ? 'turn' : 'reply';
   const id = Number(typed[2]);
   const row = db.prepare(`SELECT session_id FROM ${JOURNAL[kind].table} WHERE id = ?`).get(id);
-  if (!row) throw new Refusal(`no ${kind} ${typed[0]} in the conversations — sumo search "<words>" prints the ids it finds`);
+  if (!row) throw new Refusal(`no ${kind} ${typed[0]} in the journal, which keeps ${JOURNAL_DAYS} days — sumo search "<words>" --turns prints the ids it finds`);
   const said = sessionJournal(db, row.session_id).map((e) => ({ ...e, ref: `${JOURNAL[e.kind].mark}${e.id}` }));
   const at = said.findIndex((e) => e.kind === kind && e.id === id);
   return { entry: said[at], around: said.slice(Math.max(0, at - AROUND), at + AROUND + 1) };

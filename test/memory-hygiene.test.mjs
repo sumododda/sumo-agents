@@ -181,13 +181,13 @@ test('a refused rewrite is said where the pass says what it did, and written to 
   s.hook('prompt', { session_id: 'one', prompt: 'commit messages go in the past tense from now on' });
   s.hook('session-end', { session_id: 'one', reason: 'other' });
   s.modelWillSay([
-    { op: 'add', kind: 'rule', scope: 'global', topic: 'indentation', sentence: 'Indent with two spaces.', turn: 1, quote: 'use two spaces for indentation', keys: [] },
-    { op: 'add', kind: 'rule', scope: 'global', topic: 'commit-tense', sentence: 'Write commit messages in the past tense.', turn: 2, quote: 'in the past tense from now on', keys: [] },
+    { op: 'add', kind: 'rule', scope: 'global', topic: 'indentation', sentence: 'Use two spaces for indentation.', turn: 1, quote: 'use two spaces for indentation', keys: [] },
+    { op: 'add', kind: 'rule', scope: 'global', topic: 'commit-tense', sentence: 'Commit messages go in the past tense.', turn: 2, quote: 'in the past tense from now on', keys: [] },
   ]);
 
   const run = s.sumo(['memory', 'run']);
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /^ {2}saved m5 \[rule·global·stated\] Indent with two spaces\. — m1 is left as it is: this pass would rewrite 2 of the 4 memories in global, more than a quarter/m);
+  assert.match(run.out, /^ {2}saved m5 \[rule·global·stated\] Use two spaces for indentation\. — m1 is left as it is: this pass would rewrite 2 of the 4 memories in global, more than a quarter/m);
   assert.match(run.out, /^ {2}saved m6 [^\n]* — m2 is left as it is/m);
   assert.deepEqual(s.sql((db) => db.prepare(`SELECT id FROM memories WHERE state = 'active' ORDER BY id`).all().map((r) => r.id)), [1, 2, 3, 4, 5, 6], 'nothing was retired, and nothing the user said was lost');
   assert.match(readFileSync(join(s.home, 'logs', 'scribe.log'), 'utf8'), /nothing rewritten — this pass would rewrite 2 of the 4 memories in global/);

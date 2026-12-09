@@ -42,12 +42,12 @@ test('the same words of a turn are the evidence for one memory in a scope: a sec
   const s = sandbox();
   const quote = 'the deployment branch was Release but now the deployment branch is release';
   say(s, quote);
-  s.modelWillSay([add(1, quote, 'The deployment branch is release, no longer Release.', { topic: 'deployment-branch' }), add(1, quote, 'The deployment branch is Release.', { topic: 'old-deployment-branch' })]);
+  s.modelWillSay([add(1, quote, 'The deployment branch is now release.', { topic: 'deployment-branch' }), add(1, quote, 'The deployment branch was Release.', { topic: 'old-deployment-branch' })]);
   const run = s.sumo(['memory', 'run']);
   assert.equal(run.code, 0, run.err);
   assert.match(run.out, /dropped — add: already saved from this turn as m1/);
   const rows = s.sql((db) => db.prepare("SELECT body, source_quote FROM memories WHERE state = 'active' ORDER BY id").all());
-  assert.deepEqual(rows.map((r) => ({ ...r })), [{ body: 'The deployment branch is release, no longer Release.', source_quote: quote }]);
+  assert.deepEqual(rows.map((r) => ({ ...r })), [{ body: 'The deployment branch is now release.', source_quote: quote }]);
 });
 
 test('a resumed consolidated session becomes pending when the user speaks again', () => {
@@ -180,8 +180,8 @@ test('the writer files what the user plainly stated — one sentence, with their
   say(s, 'ok now fix the null date bug', session);
 
   s.modelWillSay([
-    add(1, 'never push to main in simba, always open a PR', 'Never push to main in simba; always open a pull request.', { kind: 'rule', scope: 'project:proj-simba', topic: 'push-to-main' }),
-    add(1, 'i review the briefing copy myself', 'The user reviews the briefing copy personally.', { scope: 'project:proj-simba', topic: 'briefing-review' }),
+    add(1, 'never push to main in simba, always open a PR', 'Never push to main in simba; always open a PR.', { kind: 'rule', scope: 'project:proj-simba', topic: 'push-to-main' }),
+    add(1, 'i review the briefing copy myself', 'The user reviews the briefing copy.', { scope: 'project:proj-simba', topic: 'briefing-review' }),
     add(1, 'i always open a PR', 'The user opens a PR for every simba change.', { topic: 'pr-habit' }),
     { op: 'gotcha', scope: 'project:proj-simba', body: 'The tests only pass with REDIS_URL set' },
     { op: 'checkpoint', project: 'proj-simba', done: 'Fixed the null date in the briefing generator; PR #42 open', next: 'address review on PR #42' },
@@ -190,8 +190,8 @@ test('the writer files what the user plainly stated — one sentence, with their
   const run = s.sumo(['memory', 'run']);
   assert.equal(run.code, 0, run.err);
   assert.match(run.out, /^read 2 turns \(3,400 tokens in, 120 out, \$0\.0040\)/);
-  assert.match(run.out, /saved m\d+ \[rule·proj-simba·stated\] Never push to main in simba; always open a pull request\.$/m);
-  assert.match(run.out, /saved m\d+ \[fact·proj-simba·stated\] The user reviews the briefing copy personally\.$/m, 'two statements of one line, each with its own words quoted');
+  assert.match(run.out, /saved m\d+ \[rule·proj-simba·stated\] Never push to main in simba; always open a PR\.$/m);
+  assert.match(run.out, /saved m\d+ \[fact·proj-simba·stated\] The user reviews the briefing copy\.$/m, 'two statements of one line, each with its own words quoted');
   assert.match(run.out, /dropped — add: not the user's words, not kept — the user never typed the quoted words in the turn it names/);
   assert.match(run.out, /dropped — gotcha: operation "gotcha" is not allowed from scribe/, 'what sumo said in its reply is not the user\'s to have remembered');
   assert.match(run.out, /checkpoint proj-simba: Fixed the null date/);
@@ -267,16 +267,16 @@ test('the words must be in the turn the model names: a quote from another turn o
   say(s, 'keep PR descriptions short');
 
   s.modelWillSay([
-    add(3, 'three lines max', 'Keep PR descriptions to three lines at most.', { kind: 'rule', topic: 'pr-description' }),
-    add(2, 'three lines max', 'Keep PR descriptions to three lines at most.', { kind: 'rule', topic: 'pr-description' }),
-    add(2, 'three lines max', 'The user loves long meetings.', { topic: 'meetings' }),
+    add(3, 'three lines max', 'Three lines max.', { kind: 'rule', topic: 'pr-description' }),
+    add(2, 'three lines max', 'Three lines max.', { kind: 'rule', topic: 'pr-description' }),
+    add(2, 'three lines max', 'Again a wall of text.', { topic: 'walls-of-text' }),
     add(1, 'ok', 'Use tabs.', { kind: 'rule', topic: 'indentation' }),
   ]);
   const run = s.sumo(['memory', 'run']).out;
   assert.match(run, /dropped — add: not the user's words, not kept — the user never typed the quoted words in the turn it names/);
-  assert.match(run, /saved m1 \[rule·global·stated\] Keep PR descriptions to three lines at most\.$/m);
+  assert.match(run, /saved m1 \[rule·global·stated\] Three lines max\.$/m);
   assert.match(run, /dropped — add: already saved from this turn as m1/, 'the same words under another meaning are the same words: they are evidence once');
-  assert.deepEqual(s.sql((db) => db.prepare('SELECT body FROM memories').all().map((m) => m.body)), ['Keep PR descriptions to three lines at most.'], 'no long meetings');
+  assert.deepEqual(s.sql((db) => db.prepare('SELECT body FROM memories').all().map((m) => m.body)), ['Three lines max.'], 'one memory from those words');
   assert.match(run, /dropped — add: not the user's words, not kept — the quote is too short to prove anything/);
   assert.deepEqual({ ...s.sql((db) => db.prepare('SELECT source_turn, source_quote FROM memories WHERE id = 1').get()) }, { source_turn: 2, source_quote: 'three lines max' }, 'it cites the turn the words are in, and keeps them');
 });
@@ -290,10 +290,10 @@ test('a correction is never mistaken for a repeat: on the topic of a memory the 
   say(s, 'in simba we moved from pnpm to bun last week');
 
   // Nearly the same words: it must not read as "already known".
-  s.modelWillSay([add(1, 'we moved from pnpm to bun', 'Use bun for package management in simba.', { kind: 'rule', scope: 'project:proj-simba', topic: 'package-manager', keys: ['installs'] })]);
-  assert.match(s.sumo(['memory', 'run']).out, new RegExp(`saved m\\d+ \\[rule·proj-simba·stated\\] Use bun for package management in simba\\. — it rewrites m${old}`));
+  s.modelWillSay([add(1, 'we moved from pnpm to bun', 'In simba we moved from pnpm to bun.', { kind: 'rule', scope: 'project:proj-simba', topic: 'package-manager', keys: ['installs'] })]);
+  assert.match(s.sumo(['memory', 'run']).out, new RegExp(`saved m\\d+ \\[rule·proj-simba·stated\\] In simba we moved from pnpm to bun\\. — it rewrites m${old}`));
   const found = s.sumo(['search', 'installs', '--project', 'simba', '--type', 'rule']).out;
-  assert.match(found, /Use bun for package management/, 'found by the search term the model gave it');
+  assert.match(found, /In simba we moved from pnpm to bun/, 'found by the search term the model gave it');
   assert.doesNotMatch(s.sumo(['search', 'package management', '--project', 'simba', '--type', 'rule']).out, /Use pnpm/);
 
   // The model gives a changed matter a topic of its own: both stand, and code does not guess that they are alike.
@@ -776,9 +776,9 @@ test('however a quote is cut — short of the comma, down to the alternative, wi
   say(s, 'staging uses postgres, never mysql');
   say(s, 'Tests run with vitest, not jest.');
   s.modelWillSay([
-    add(1, 'we moved from pnpm to bun', 'slate uses bun, not pnpm.', { topic: 'slate-installs' }),
+    add(1, 'we moved from pnpm to bun', 'In slate we moved from pnpm to bun.', { topic: 'slate-installs' }),
     // Quoted short of the comma.
-    add(2, 'slate uses pnpm', 'slate used pnpm, never npm.', { topic: 'slate-installs-before' }),
+    add(2, 'slate uses pnpm', 'slate uses pnpm.', { topic: 'slate-installs-before' }),
     // Quoted as nothing but the alternative.
     add(3, 'never mysql', 'Staging uses postgres, never mysql.', { topic: 'staging-database' }),
     // Quoted with quote marks and its full stop: still the words the user typed.
@@ -788,8 +788,8 @@ test('however a quote is cut — short of the comma, down to the alternative, wi
   ]);
   const out = s.sumo(['memory', 'run']).out;
   assert.deepEqual(s.sql((db) => db.prepare('SELECT body, source_quote FROM memories ORDER BY id').all().map((r) => [r.body, r.source_quote])), [
-    ['slate uses bun, not pnpm.', 'we moved from pnpm to bun'],
-    ['slate used pnpm, never npm.', 'slate uses pnpm'],
+    ['In slate we moved from pnpm to bun.', 'we moved from pnpm to bun'],
+    ['slate uses pnpm.', 'slate uses pnpm'],
     ['Staging uses postgres, never mysql.', 'never mysql'],
     ['Tests run with vitest, not jest.', '"Tests run with vitest, not jest."'],
   ], out);

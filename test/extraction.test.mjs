@@ -305,23 +305,23 @@ test('a changed extractor does not make every conversation owed again: one read 
 
   s.hook('session-start', { session_id: 'next', source: 'startup' });
   assert.deepEqual(s.spawned().filter((l) => l === 'memory run --auto'), ['memory run --auto'], 'only the pass the first conversation ending asked for');
-  s.modelWillSay([{ ...SQUASH, sentence: 'Squash-merge every pull request on GitHub.' }]);
+  s.modelWillSay([{ ...SQUASH, sentence: 'On GitHub, always squash merge.' }]);
   assert.match(s.sumo(['memory', 'run', '--auto']).out, /^nothing to do — nothing new was said/);
   assert.match(s.sumo(['memory', 'run']).out, /^nothing to do — nothing new was said/, 'nor when asked by hand');
   assert.match(s.sumo(['memory', 'status']).out, /^waiting {4}0 finished conversations to read/m);
   assert.equal(asked(s).filter((r) => r.kind === 'scribe').length, 1, 'the model was not asked again');
 });
 
-test('nothing is saved twice and a statement the user let go is not filed again — in another sentence, from the same words or on the same topic — until they say it again', () => {
+test('nothing is saved twice and a statement the user let go is not filed again — in another sentence, or from other words of the same stretch of its turn — until they say it again', () => {
   const s = sandbox();
   say(s, 'a', 'from now on always squash merge on github');
   say(s, 'a', 'we deploy from the main branch on fridays');
   end(s, 'a');
-  const deploy = { ...SQUASH, kind: 'fact', topic: 'deploy-day', sentence: 'Deploys go from the main branch on Fridays.', turn: 2, quote: 'we deploy from the main branch on fridays' };
+  const deploy = { ...SQUASH, kind: 'fact', topic: 'deploy-day', sentence: 'We deploy from the main branch on Fridays.', turn: 2, quote: 'we deploy from the main branch on fridays' };
   s.modelWillSay([SQUASH, deploy]);
   assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m1 [\s\S]*saved m2 /);
   // Read again while both stand: the same words of the same turn are the memory there, however the sentence is put.
-  assert.match(apply(s, [{ ...SQUASH, sentence: 'Squash-merge every pull request on GitHub.', quote: 'squash merge on github' }]), /dropped — add: already saved from this turn as m1/);
+  assert.match(apply(s, [{ ...SQUASH, sentence: 'On GitHub, always squash merge.', quote: 'squash merge on github' }]), /dropped — add: already saved from this turn as m1/);
 
   assert.match(s.sumo(['forget', 'm1']).out, /^forgot m1 /);
   // A guess the user refused before guesses stopped being kept, as the migration left its history.
@@ -331,12 +331,12 @@ test('nothing is saved twice and a statement the user let go is not filed again 
     db.prepare(`INSERT INTO memory_events (ts, memory_id, op, actor, reason) VALUES (?, 2, 'rejected', 'unknown', 'backfilled')`).run(at);
   });
 
-  // The same conversation read again: the same quote under another sentence and topic, other words of the turn on the
-  // same topic, and a part of what was quoted.
+  // The same conversation read again: the same quote under another sentence and topic, words of the turn that run
+  // into what was quoted, and a part of what was quoted.
   const again = apply(s, [
-    { ...SQUASH, topic: 'pull-requests', sentence: 'Squash-merge every pull request on GitHub.' },
-    { ...SQUASH, sentence: 'From now on, merges are squashed.', quote: 'from now on always squash' },
-    { ...deploy, topic: 'release-branch', sentence: 'Deploys go from the main branch.', quote: 'we deploy from the main branch' },
+    { ...SQUASH, topic: 'pull-requests', sentence: 'On GitHub, always squash merge.' },
+    { ...SQUASH, sentence: 'From now on, always squash.', quote: 'from now on always squash' },
+    { ...deploy, topic: 'release-branch', sentence: 'We deploy from the main branch.', quote: 'we deploy from the main branch' },
   ]);
   assert.equal(again.match(/dropped — add: the user let this go \(m1\)/g)?.length, 2, again);
   assert.match(again, /dropped — add: the user let this go \(m2\)/);
@@ -368,8 +368,11 @@ test('the block warns of failed passes as the ledger counts them: failures kept 
   assert.doesNotMatch(s.sumo(['prime']).out, /memory writer has failed/);
 });
 
-/** The sentence the stand-in writes for whatever it quotes: what is stored, when the quote holds. */
-const SENTENCE = 'What the user stated, as one sentence.';
+/**
+ * The sentence the stand-in writes for what it quotes: the quote itself, on one line — a sentence is held to the
+ * user's words, so one that said anything else would be dropped for that, and not for what a test is about.
+ */
+const sentenceFor = (quote) => (typeof quote === 'string' && quote.trim() ? quote.replace(/\s+/g, ' ').trim().slice(0, 200) : 'Nothing was quoted.');
 
 /**
  * A conversation — `[[user, reply], …]` — read by a pass whose model answers `op` about its last turn, quoting it
@@ -382,10 +385,13 @@ function filedFrom(convo, op) {
     if (reply) s.hook('stop', { session_id: 'a', last_assistant_message: reply, stop_hook_active: false });
   }
   end(s, 'a');
-  s.modelWillSay([{ op: 'add', kind: 'fact', scope: 'global', topic: 'the-matter', keys: [], sentence: SENTENCE, turn: convo.length, quote: convo.at(-1)[0], ...op }]);
+  const asked = { op: 'add', kind: 'fact', scope: 'global', topic: 'the-matter', keys: [], turn: convo.length, quote: convo.at(-1)[0], ...op };
+  const sentence = op.sentence ?? sentenceFor(asked.quote);
+  s.modelWillSay([{ ...asked, sentence }]);
   const run = s.sumo(['memory', 'run', '--auto']);
   const kept = rows(s, 'SELECT body, source_quote FROM memories');
-  return { s, out: run.out + run.err, memories: kept.map((m) => m.body), quotes: kept.map((m) => m.source_quote) };
+  // `asProposed`: one memory, and it is the sentence the stand-in wrote.
+  return { s, out: run.out + run.err, sentence, memories: kept.map((m) => m.body), quotes: kept.map((m) => m.source_quote), asProposed: kept.length === 1 && kept[0].body === sentence };
 }
 
 test('the evidence for a memory is what the user typed in the turn, never the reply beside it: the assistant\'s words, quoted, are no quote at all', () => {
@@ -398,7 +404,7 @@ test('the evidence for a memory is what the user typed in the turn, never the re
   }
   // Their own words under the sentence: kept, with those words beside it for whoever reads it later.
   const got = filedFrom(convo, { quote: 'the deploy pipeline for the api is slow' });
-  assert.deepEqual([got.memories, got.quotes], [[SENTENCE], ['the deploy pipeline for the api is slow']]);
+  assert.deepEqual([got.memories, got.quotes], [[got.sentence], ['the deploy pipeline for the api is slow']]);
   assert.match(got.s.sumo(['show', 'm1']).out, /^quote: "the deploy pipeline for the api is slow" {3}\(the user's words it was drawn from\)\nfrom: t1 \(sumo show t1\)$/m);
 });
 
@@ -417,7 +423,7 @@ test('an agreement or a pointer is not a memory: a line must say something by it
   }
   // Short is not empty: a rule of two or three words stands by itself.
   for (const rule of ['no emojis', 'never push to main', 'short answers please', 'yes, always squash merge on github', 'ok from now on use pnpm for that repo']) {
-    assert.deepEqual(filedFrom([[rule]], { kind: 'rule' }).memories, [SENTENCE], rule);
+    assert.equal(filedFrom([[rule]], { kind: 'rule' }).asProposed, true, rule);
   }
 });
 
@@ -439,7 +445,7 @@ test('a statement is filed whenever its quote is what the user typed — typos, 
     ['dont add comments that just restate the code'],
   ]) {
     const got = filedFrom([[typed, 'Understood.']], { kind: 'rule', ...(quote ? { quote } : {}) });
-    assert.deepEqual([got.memories, got.quotes], [[SENTENCE], [quote ?? typed]], got.out);
+    assert.deepEqual([got.memories, got.quotes], [[got.sentence], [quote ?? typed]], got.out);
   }
 });
 
@@ -459,8 +465,8 @@ test('a quote is taken from the user\'s own lines: not from a code block or a qu
   dropped('always squash merge on github', 'on', /the quote is too short to prove anything/);
 
   // The line that opens or closes a long turn is theirs.
-  assert.deepEqual(filedFrom([[`From now on always squash merge on github.\n\nHere is the log ${filler}`]], { quote: 'always squash merge on github' }).memories, [SENTENCE]);
-  assert.deepEqual(filedFrom([[`here is the log ${filler}\n\nSo from now on always squash merge on github`]], { quote: 'always squash merge on github' }).memories, [SENTENCE]);
+  assert.equal(filedFrom([[`From now on always squash merge on github.\n\nHere is the log ${filler}`]], { quote: 'always squash merge on github' }).asProposed, true);
+  assert.equal(filedFrom([[`here is the log ${filler}\n\nSo from now on always squash merge on github`]], { quote: 'always squash merge on github' }).asProposed, true);
 });
 
 test('in a turn of three lines or more only the first and the last line are the user\'s own: a line between them is something pasted, however short the turn', () => {
@@ -485,7 +491,7 @@ test('in a turn of three lines or more only the first and the last line are the 
     assert.match(got.out, MIDDLE, JSON.stringify(br));
   }
   // What opens or closes such a turn is theirs.
-  assert.deepEqual(filedFrom([[`From now on always squash merge on github.\n\n${pasted}\n${'ERROR the build failed again. '.repeat(10)}\n\nThat is the log.`]], { quote: 'always squash merge on github' }).memories, [SENTENCE]);
+  assert.equal(filedFrom([[`From now on always squash merge on github.\n\n${pasted}\n${'ERROR the build failed again. '.repeat(10)}\n\nThat is the log.`]], { quote: 'always squash merge on github' }).asProposed, true);
 });
 
 test('a correction is not what the user let go: forgetting the old memory after saying what replaced it does not drop the new statement', () => {
@@ -532,16 +538,16 @@ test('what the user let go does not come back by another door: saved by the chat
   assert.match(chat.sumo(['add', 'rule', 'Remember: from now on always squash merge on github.'], { extraEnv: { SUMO_TOOL: '1' } }).out, /^saved m1 \[rule·global·stated\]/);
   assert.deepEqual(rows(chat, 'SELECT source_turn, source_session, source_quote FROM memories'), [{ source_turn: 1, source_session: 'a', source_quote: null }], 'the turn it was said in is kept with it; its words are the message itself');
   // While it stands, what the pass would file from that turn is the memory the chat saved: no second one beside it.
-  assert.match(apply(chat, [ADD('Squash-merge every pull request on GitHub.', 'always squash merge on github')]), /dropped — add: already saved from this turn as m1/);
+  assert.match(apply(chat, [ADD('On GitHub, always squash merge.', 'always squash merge on github')]), /dropped — add: already saved from this turn as m1/);
   say(chat, 'a', 'actually no, drop that one');
   chat.sumo(['forget', 'm1']);
   end(chat, 'a');
-  chat.modelWillSay([ADD('Squash-merge every pull request on GitHub.', 'always squash merge on github'), ADD('From now on, merges are squashed.', 'from now on always squash', { topic: 'merging' })]);
+  chat.modelWillSay([ADD('On GitHub, always squash merge.', 'always squash merge on github'), ADD('From now on, always squash.', 'from now on always squash', { topic: 'merging' })]);
   const read = chat.sumo(['memory', 'run', '--auto']).out;
   assert.equal(read.match(/dropped — add: the user let this go \(m1\)/g)?.length, 2, read);
   assert.deepEqual(rows(chat, 'SELECT id, state FROM memories'), [{ id: 1, state: 'invalid' }]);
 
-  for (const op of [ADD('Squash-merge every pull request on GitHub.', 'from now on always squash'), ADD('Squash-merge every pull request on GitHub.', 'always squash merge on github', { scope: 'project:slate', topic: 'pull-requests' })]) {
+  for (const op of [ADD('On GitHub, always squash merge.', 'from now on always squash'), ADD('On GitHub, always squash merge.', 'always squash merge on github', { scope: 'project:slate', topic: 'pull-requests' })]) {
     const s = sandbox();
     s.addProject('slate');
     say(s, 'a', 'from now on always squash merge on github');
@@ -550,10 +556,13 @@ test('what the user let go does not come back by another door: saved by the chat
     s.modelWillSay([SQUASH]);
     s.sumo(['memory', 'run', '--auto']);
     s.sumo(['forget', 'm1']);
-    // The same turn by other words on its topic, or the same words under another scope and topic — and another turn of before, on the topic.
-    const again = apply(s, [op, { ...SQUASH, sentence: 'Merges on GitHub are squashed.', turn: 2, quote: 'on github we squash merge, always' }]);
-    assert.equal(again.match(/dropped — add: the user let this go \(m1\)/g)?.length, 2, again);
+    // The same turn by words that run into what was quoted, or the same words under another scope and topic.
+    const again = apply(s, [op]);
+    assert.match(again, /dropped — add: the user let this go \(m1\)/, again);
     assert.deepEqual(rows(s, 'SELECT id, state FROM memories'), [{ id: 1, state: 'invalid' }]);
+    // Another turn's statement on the topic is not what was let go: "we moved to pnpm, forget the npm rule" keeps the pnpm rule.
+    assert.match(apply(s, [{ ...SQUASH, sentence: 'On GitHub we squash merge, always.', turn: 2, quote: 'on github we squash merge, always' }]), /saved m2 /);
+    s.sumo(['forget', 'm2']);
 
     // Said again after it was let go, it is theirs again.
     const later = new Date(Date.now() + 60_000).toISOString();
@@ -562,7 +571,7 @@ test('what the user let go does not come back by another door: saved by the chat
       db.prepare(`INSERT INTO user_turns (session_id, ts, text) VALUES ('b', ?, 'remember: always squash merge on github')`).run(later);
     });
     s.modelWillSay([{ ...SQUASH, turn: 3 }]);
-    assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m2 \[rule·global·stated\] Always squash merge on GitHub\./);
+    assert.match(s.sumo(['memory', 'run', '--auto']).out, /saved m3 \[rule·global·stated\] Always squash merge on GitHub\./);
   }
 });
 
@@ -620,7 +629,7 @@ test('a rule followed by a bare "Got it?" in a sentence of its own is still a ru
     ['We deploy slate from the release branch on fridays. Understood?', 'We deploy slate from the release branch on fridays'],
   ]) {
     const got = filedFrom([[typed]], { kind: 'rule', quote });
-    assert.deepEqual([got.memories, got.quotes], [[SENTENCE], [quote]], got.out);
+    assert.deepEqual([got.memories, got.quotes], [[got.sentence], [quote]], got.out);
   }
   for (const [typed, quote] of [
     ['Always squash merge on trunk. Why did the deploy fail?', 'Always squash merge on trunk'],

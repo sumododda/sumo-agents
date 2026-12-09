@@ -111,8 +111,8 @@ ${LEARN_USAGE}`,
   reject: "sumo reject <id>    (drops a memory that waits for the user's yes; from the model's shell too, when they said no)",
   memory: `sumo memory [run [--tidy] | status | check [--fix] | adopt [--apply <plan> [--yes]] | show]    (no argument serves the page on this machine and opens it; Ctrl-C stops it)
         run: reads the conversations not yet read — also one still going on, and when filing is paused — and tidies when a week has gone by, or now with --tidy: facts unused for 60 days are archived, the journal is pruned to 30 days, topics and search terms filled in (--auto is how a session runs it: finished conversations only, nothing while paused)
-        adopt: carries memory from before there were rules and facts into the new process. Alone it changes nothing: it writes memory as it stands to a file, asks the filing model (a few cents, said first) to sort every memory — keep as a rule or a fact in one clean sentence, merge, or drop with the reason — and writes the plan to a file, printing where. --apply <plan> does exactly what that file says after showing the counts and taking a typed yes (--yes with no terminal), a copy of the database made first: a drop is an archive, nothing is deleted, and the journal is pruned to 30 days. Refused if memory changed since the plan was made.
-               the plan is yours to edit, one memory a line: "keep m12 rule <topic> | <sentence>" · "merge m13 into m12" · "drop m14 | <why>" · "archive m15 | <why>". A line taken out leaves that memory as it is; what you typed, confirmed or pinned is changed only by a line under "Yours, changed"
+        adopt: carries memory from before there were rules and facts into the new process. Alone it changes nothing: it writes memory as it stands to a file, asks the filing model (a few cents, said first) to sort every memory — keep as a rule or a fact in one clean sentence, merge, or drop with the reason — and writes the plan to a file, printing where. --apply <plan> does exactly what that file says — read once, when the question is put — after showing the counts and taking a typed yes (--yes with no terminal), a copy of the database made first, beside the plan: a merge or a drop is an archive (found by a search of what was archived, brought back by sumo confirm <id>), nothing is deleted, and the journal is pruned to 30 days. Refused, naming it, if a memory the plan names has changed since the plan was made; one filed meanwhile does not matter.
+               the plan is yours to edit, one memory a line: "keep m12 rule <topic> | <sentence>" · "merge m13 into m12" · "drop m14 | <why>" · "archive m15 | <why>". A line taken out leaves that memory as it is; a merge stays within one kind and scope, and no topic is held twice; what you typed, confirmed or pinned keeps its words, kind and topic unless a line under "Yours, changed" says otherwise
         status: when you were last heard, the model in use, what waits, whether filing is on
         check: the search indexes, the newest turn found by search, the backup, passes left unfinished — exit 1 when one fails; --fix rebuilds an index that fails`,
   project: `sumo project add <path> [--slug S] [--alias A]...
@@ -594,8 +594,10 @@ function runShow(db, { args, flags }) {
   return [detail(row, { turnKept, archivedFor: memory.archivedFor(db, row.id) })];
 }
 
-function savedLines({ memory: saved, similar, redacted, archived }) {
+function savedLines({ memory: saved, similar, redacted, archived, topicTaken }) {
   const out = [`saved ${line(saved)}`];
+  // One memory to a topic: named for one another memory holds, it is kept as typed, without it.
+  if (topicTaken) out.push(`topic ${topicTaken.topic} is m${topicTaken.id}'s: saved without a topic`);
   // One in, one out: said, with how the one put away is found again.
   if (archived) out.push(`${scopeLabel(saved.scope)} already held ${memory.capOf(saved.type)}: m${archived}, which the pass derived, was archived to make room — sumo search --archived finds it`);
   if (redacted > 0) out.push(`redacted ${redacted} secret-looking value${redacted === 1 ? '' : 's'} before storing`);
@@ -752,11 +754,14 @@ function runConfirm(db, { args }) {
   let yes = null;
   if (fromTool()) {
     const row = memory.get(db, id);
-    // Their whole latest message, typed since the guess was made, in the conversation it was made in: the yes, or the thing itself.
+    // Their whole latest message, typed since it was held, in a conversation the question was put in — its block or a
+    // card asked about it: the yes, or the thing itself. A yes typed where nobody asked answers something else.
     const turn = latestTurn(db);
     const where = memory.heldIn(db, id);
-    // …or a later one whose block or card asked about it: asked there, a yes there answers.
-    const here = turn && (where === null || where === turn.session_id || askedIn(db, turn.session_id, `asked:m${id}`));
+    // What the model's shell saved is also answered in the conversation it was saved in — where the model asks — and one
+    // saved before conversations were written on a save names none. What the pass held is asked only by a block or a card.
+    const savedHere = row.held_for === 'shell' && (where === null || where === turn?.session_id);
+    const here = turn && (savedHere || askedIn(db, turn.session_id, `asked:m${id}`));
     const since = turn && turn.ts > row.created_at && here ? turn.text.trim() : null;
     // One line, and no question: "yes？" is not a yes, nor is the thing itself asked.
     const plain = since !== null && !LINE_ENDS.test(since) && !asks(since);
@@ -790,7 +795,7 @@ const stillIn = (failed) => (failed.length > 0 ? [`still in ${failed.length} bac
 const unsearched = () => [
   ...(leftSpool() ? [`not searched: the spool left from when sumo heard Claude Code, which nothing reads now — delete it: rm -r ${leftSpool()}`] : []),
   // The plans and exports sumo memory adopt wrote hold memory as it read then.
-  ...(existsSync(paths().adopt) ? [`not searched: the plans and exports sumo memory adopt wrote — delete them: rm -r ${paths().adopt}`] : []),
+  ...(existsSync(paths().adopt) ? [`not searched: the plans and the readable exports sumo memory adopt wrote (its database copies were cleaned) — delete them: rm -r ${paths().adopt}`] : []),
 ];
 const fromCopies = (cleaned) => (cleaned > 0 ? `, and from ${cleaned} backup${cleaned === 1 ? '' : 's'}` : '');
 

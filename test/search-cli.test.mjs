@@ -101,7 +101,7 @@ test('sumo show opens a turn or a reply whole, by the id a search printed, with 
   assert.deepEqual(JSON.parse(s.sumo(['show', 't2', '--json']).out).turn.text, 'go ahead');
   const none = s.sumo(['show', 't99']);
   assert.equal(none.code, 1);
-  assert.match(none.err, /no turn t99 in the conversations/);
+  assert.match(none.err, /no turn t99 in the journal, which keeps 30 days — sumo search "<words>" --turns prints the ids it finds/);
 });
 
 test('a purge erases sumo\'s replies that said the purged words back — in its conversation and in any other — from the database files and the reply index too, and leaves the other replies', () => {

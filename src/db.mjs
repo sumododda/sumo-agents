@@ -471,10 +471,11 @@ const MIGRATIONS = [
   // A topic meant a shelf ("git") and now names the one matter a memory is about, so the old word moves to the search
   // terms, where it still finds the memory. What only served the pair judge and the eval goes: the notices, the judged
   // pairs and the recorded misses, with their meta. SQLite cannot alter a CHECK, so the table is rebuilt; ids are kept.
+  // And one memory to a topic from here on, by an index (ONE_TOPIC).
   (db) => {
     // Done once: a table that already knows `archived` has had this step, and a second run would read its rules — no
     // longer called preferences — as facts, and take its topics for shelves.
-    if (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories'`).get().sql.includes(`'archived'`)) return;
+    if (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories'`).get().sql.includes(`'archived'`)) return db.exec(ONE_TOPIC);
     const now = new Date().toISOString();
     db.exec('DROP TABLE IF EXISTS memories_next');
     db.prepare(
@@ -485,7 +486,7 @@ const MIGRATIONS = [
       DROP TABLE IF EXISTS notices;
       DROP TABLE IF EXISTS memory_pairs;
       DROP TABLE IF EXISTS search_misses;
-      DELETE FROM meta WHERE key LIKE 'notice.asked.%' OR key IN ('dream.repeats_cursor', 'dream.named_pairs', 'memory.eval', 'heard_at.claude', 'used.claude', 'heard.claude_told_at');
+      DELETE FROM meta WHERE key LIKE 'notice.asked.%' OR key IN ('dream.repeats_cursor', 'dream.named_pairs', 'dream.keys_cursor', 'memory.eval', 'heard_at.claude', 'used.claude', 'heard.claude_told_at');
 
       CREATE TABLE memories_next (
         id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -550,6 +551,9 @@ const MIGRATIONS = [
         content='memories', content_rowid='id', tokenize='porter unicode61'
       );
       INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');
+      -- A memory in force is given its topic a moment after it is stored, and the index keeps a changed entry's words
+      -- until it next merges unless told to drop them at once: told here, for good, so a purge finds nothing left behind.
+      INSERT INTO memories_fts(memories_fts, rank) VALUES ('secure-delete', 1);
 
       CREATE TRIGGER memories_fts_insert AFTER INSERT ON memories BEGIN
         INSERT INTO memories_fts(rowid, title, cue, body, topic, keys)
@@ -566,12 +570,26 @@ const MIGRATIONS = [
         VALUES (new.id, new.title, new.cue, new.body, new.topic, new.keys);
       END;
     `);
+    db.exec(ONE_TOPIC);
     // A home that holds anything from before waits for `sumo memory adopt`: until the user has seen and taken its plan,
     // nothing is put away for its age and no turn is pruned — months of history do not go on an upgrade alone.
     const old = db.prepare(`SELECT (SELECT COUNT(*) FROM memories WHERE scan_key IS NULL AND type != 'procedure') + (SELECT COUNT(*) FROM user_turns) AS n`).get().n;
     if (old > 0) db.prepare(`INSERT INTO meta (key, value) VALUES ('memory.adopt', 'due') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
   },
 ];
+
+/**
+ * One memory to a topic, held by the table itself: of the rules and facts in force, a scope has one of a kind on a
+ * topic. Where two share one — a database a development build of this step already sorted — the newest keeps it and
+ * the others are left without (they stay findable by their words and search terms): the same every time it is run.
+ */
+const ONE_TOPIC = `
+  UPDATE memories SET topic = NULL
+    WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL
+      AND id NOT IN (SELECT MAX(id) FROM memories WHERE type != 'procedure' AND state = 'active' AND topic IS NOT NULL GROUP BY scope, type, topic);
+  CREATE UNIQUE INDEX IF NOT EXISTS memories_one_topic ON memories(scope, type, topic)
+    WHERE topic IS NOT NULL AND state = 'active' AND type != 'procedure';
+`;
 
 /**
  * ALTER TABLE … ADD COLUMN for each definition whose column the table does not have yet, so a

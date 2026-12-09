@@ -110,22 +110,22 @@ test('a sentence without a quote that checks out is dropped, never kept as a gue
   assert.match(apply(s, [{ op: 'gotcha', scope: 'global', body: 'the cache must be cleared by hand' }]), /dropped — gotcha: operation "gotcha" is not allowed from scribe/);
 });
 
-test('one memory to a matter: a new statement on the topic of a derived memory takes its place, history kept — whatever its kind, and only in its own scope', () => {
+test('one memory to a matter: a new statement on the topic of a derived memory takes its place, history kept — one of its own kind, and only in its own scope', () => {
   const s = home(['we use pnpm, never npm', 'actually we moved to bun last week', 'in slate, installs go through yarn']);
   apply(s, [add(1, 'we use pnpm, never npm', 'Use pnpm, never npm.')]);
-  const out = apply(s, [add(2, 'we moved to bun last week', 'The package manager is bun.', { kind: 'fact' })]);
-  assert.match(out, /^saved m2 \[fact·global·stated\] The package manager is bun\. — it rewrites m1$/m);
+  const out = apply(s, [add(2, 'we moved to bun last week', 'We moved to bun last week.')]);
+  assert.match(out, /^saved m2 \[rule·global·stated\] We moved to bun last week\. — it rewrites m1$/m);
   assert.deepEqual(rows(s).map((m) => [m.id, m.state, m.superseded_by]), [[1, 'superseded', 2], [2, 'active', null]]);
-  assert.match(s.sumo(['history', 'm2']).out, /^m1 .*superseded +Use pnpm, never npm\.\nm2 .*active +The package manager is bun\.$/m);
+  assert.match(s.sumo(['history', 'm2']).out, /^m1 .*superseded +Use pnpm, never npm\.\nm2 .*active +We moved to bun last week\.$/m);
   // The same topic in a project is the project's own matter: the one that holds everywhere stays.
   assert.match(apply(s, [add(3, 'in slate, installs go through yarn', 'slate installs with yarn.', { scope: 'project:slate' })]), /^saved m3 \[rule·slate·stated\] slate installs with yarn\.$/m);
   assert.equal(rows(s, `state = 'active'`).length, 2);
   // The same turn read again files nothing twice; the same sentence said again is known.
-  assert.match(apply(s, [add(2, 'we moved to bun last week', 'Bun is the package manager now.', { kind: 'fact' })]), /dropped — add: already saved from this turn as m2/);
+  assert.match(apply(s, [add(2, 'we moved to bun last week', 'We moved to bun, last week.')]), /dropped — add: already saved from this turn as m2/);
   // An old turn read late never rewrites what was said after it.
-  assert.match(apply(s, [add(1, 'we use pnpm, never npm', 'pnpm is used, npm is not.')]), /dropped — add: already saved from this turn as m1/);
+  assert.match(apply(s, [add(1, 'we use pnpm, never npm', 'We use pnpm, never npm.')]), /dropped — add: already saved from this turn as m1/);
   s.sql((db) => db.prepare(`UPDATE memories SET source_turn = NULL WHERE id = 1`).run());
-  assert.match(apply(s, [add(1, 'we use pnpm, never npm', 'pnpm is used, npm is not.')]), /dropped — add: said before m2, which holds what the user said after it/);
+  assert.match(apply(s, [add(1, 'we use pnpm, never npm', 'We use pnpm, never npm.')]), /dropped — add: said before m2, which holds what the user said after it/);
   assert.equal(rows(s, `state = 'active'`).length, 2);
 });
 
@@ -135,14 +135,14 @@ test('what the user wrote, confirmed or pinned is never rewritten by the pass: t
     assert.equal(s.sumo(['add', 'rule', 'always use pnpm, never npm', '--topic', 'package-manager']).code, 0);
     // Said last week; the conversation read is yesterday's.
     s.sql((db) => db.prepare('UPDATE memories SET valid_from = ?').run(ago(7)));
-    const out = apply(s, [add(1, 'we moved to bun last week', 'The package manager is bun.', { kind: 'fact' })]);
-    assert.match(out, /^held for the user m2 \[fact·global·inferred·unconfirmed\] The package manager is bun\. — m1 is their own on this topic, and a pass does not rewrite what they wrote: they are asked with both$/m);
+    const out = apply(s, [add(1, 'we moved to bun last week', 'We moved to bun last week.')]);
+    assert.match(out, /^held for the user m2 \[rule·global·inferred·unconfirmed\] We moved to bun last week\. — m1 is their own on this topic, and a pass does not rewrite what they wrote: they are asked with both$/m);
     assert.deepEqual(rows(s).map((m) => [m.state, m.held_for]), [['active', null], ['unconfirmed', 'own']]);
     // Asked once: the same matter said again while it waits adds no second question.
-    assert.match(apply(s, [add(1, 'we moved to bun', 'Bun replaced pnpm.', { kind: 'fact' })]), /dropped — add: already saved from this turn as m2/);
+    assert.match(apply(s, [add(1, 'we moved to bun', 'We moved to bun.')]), /dropped — add: already saved from this turn as m2/);
 
     const block = s.sumo(['prime']).out;
-    assert.match(block, /^Ask the user \(then sumo confirm\|reject m2\): replace m1 "always use pnpm, never npm" with "The package manager is bun\."\? — they said: "we moved to bun last week"$/m, 'the question shows the memory that would go, the sentence that would come, and their own words');
+    assert.match(block, /^Ask the user \(then sumo confirm\|reject m2\): replace m1 "always use pnpm, never npm" with "We moved to bun last week\."\? — they said: "we moved to bun last week"$/m, 'the question shows the memory that would go, the sentence that would come, and their own words');
     assert.match(block, /^- m1 always use pnpm, never npm$/m, 'until they answer, their rule stands');
     assert.equal(JSON.parse(s.sumo(['show', 'm2', '--json']).out).waitsToReplace, 1);
 
@@ -151,25 +151,26 @@ test('what the user wrote, confirmed or pinned is never rewritten by the pass: t
     if (answer === 'confirm') assert.deepEqual(after, [['superseded', 2, null], ['active', null, null]], 'theirs now, in the place of the old');
     else assert.deepEqual(after, [['active', null, null], ['rejected', null, after[1][2]]]);
     // Said no, the same turn read again does not bring it back.
-    if (answer === 'reject') assert.match(apply(s, [add(1, 'we moved to bun last week', 'The package manager is bun.', { kind: 'fact' })]), /dropped — add: the user let this go \(m2\)/);
+    if (answer === 'reject') assert.match(apply(s, [add(1, 'we moved to bun last week', 'We moved to bun last week.')]), /dropped — add: the user let this go \(m2\)/);
   }
   // A derived memory the user pinned is theirs in this too.
   const s = home(['we moved to bun last week']);
   const [id] = seed(s, 1, { type: 'rule', body: () => 'use pnpm' });
   s.sql((db) => db.prepare(`UPDATE memories SET topic = 'package-manager', pinned = 1 WHERE id = ?`).run(id));
-  assert.match(apply(s, [add(1, 'we moved to bun last week', 'The package manager is bun.')]), /^held for the user m2 /m);
+  assert.match(apply(s, [add(1, 'we moved to bun last week', 'We moved to bun last week.')]), /^held for the user m2 /m);
 });
 
 test('said anew before they answered, the newer statement waits in the older one\'s place: one question on one matter — and in the chat their yes to it is the yes to the replacement', () => {
   const s = home(['we moved to bun last week', 'scratch that, we are on deno now']);
   s.sumo(['add', 'rule', 'always use pnpm, never npm', '--topic', 'package-manager']);
   s.sql((db) => db.prepare('UPDATE memories SET valid_from = ?').run(ago(7)));
-  apply(s, [add(1, 'we moved to bun last week', 'The package manager is bun.', { kind: 'fact' })]);
-  assert.match(apply(s, [add(2, 'we are on deno now', 'The package manager is deno.', { kind: 'fact' })]), /^held for the user m3 \[fact·global·inferred·unconfirmed\] The package manager is deno\./m);
+  apply(s, [add(1, 'we moved to bun last week', 'We moved to bun last week.')]);
+  assert.match(apply(s, [add(2, 'we are on deno now', 'We are on deno now.')]), /^held for the user m3 \[rule·global·inferred·unconfirmed\] We are on deno now\./m);
   assert.deepEqual(rows(s).map((m) => [m.id, m.state]), [[1, 'active'], [2, 'invalid'], [3, 'unconfirmed']]);
   assert.equal(s.sql((db) => db.prepare(`SELECT op || '/' || actor AS said FROM memory_events WHERE memory_id = 2 ORDER BY id DESC LIMIT 1`).get().said), 'restated/scribe', 'not the user\'s letting go, and not counted as thrown out');
-  const asked = s.sumo(['prime']).out.match(/^Ask the user.*$/gm);
-  assert.deepEqual(asked, ['Ask the user (then sumo confirm|reject m3): replace m1 "always use pnpm, never npm" with "The package manager is deno."? — they said: "we are on deno now"']);
+  // The block of the conversation asks — and is written on it as having asked.
+  const asked = s.sumo(['prime'], { extraEnv: { SUMO_SESSION: 's1' } }).out.match(/^Ask the user.*$/gm);
+  assert.deepEqual(asked, ['Ask the user (then sumo confirm|reject m3): replace m1 "always use pnpm, never npm" with "We are on deno now."? — they said: "we are on deno now"']);
 
   // From the model's shell: not before the user has said yes; and then the yes is to what was asked — both.
   const shell = { SUMO_TOOL: '1', SUMO_SESSION: 's1' };
@@ -179,7 +180,7 @@ test('said anew before they answered, the newer statement waits in the older one
   s.sql((db) => db.prepare(`INSERT INTO user_turns (session_id, ts, text) VALUES ('s1', ?, 'yes')`).run(new Date(Date.now() + 5000).toISOString()));
   const yes = s.sumo(['confirm', 'm3'], { extraEnv: shell });
   assert.equal(yes.code, 0, yes.err);
-  assert.equal(yes.out, 'confirmed m3 [fact·global·stated] The package manager is deno.\nm3 now replaces m1\n');
+  assert.equal(yes.out, 'confirmed m3 [rule·global·stated] We are on deno now.\nm3 now replaces m1\n');
   assert.deepEqual(rows(s).map((m) => [m.id, m.state, m.superseded_by]), [[1, 'superseded', 3], [2, 'invalid', null], [3, 'active', null]]);
 });
 
@@ -212,7 +213,7 @@ test('a scope holds thirty rules: a derived rule no session ever loaded goes fir
   const own = seed(s, 28, { type: 'rule', own: true, body: (i) => `my own rule number ${i}` });
   const [used] = seed(s, 1, { type: 'rule', hits: 1, at: ago(60), body: () => 'a derived rule that was loaded' });
   const [unused] = seed(s, 1, { type: 'rule', hits: 0, at: ago(5), body: () => 'a derived rule nobody loaded' });
-  const sign = (n) => add(1, 'always sign commits', `Sign every commit, said ${n}.`, { topic: `signing-${n}` });
+  const sign = (n) => add(1, 'always sign commits', ['Always sign commits.', 'Sign commits, always.', 'Commits: always sign.'][n - 1], { topic: `signing-${n}` });
 
   assert.match(apply(s, [sign(1)]), new RegExp(`it rewrites|m${unused} was archived to make room \\(30 rules to a scope\\)`));
   assert.equal(rows(s, `id = ${unused}`)[0].state, 'archived', 'the newer one, never loaded, before the older one that was');
@@ -221,11 +222,11 @@ test('a scope holds thirty rules: a derived rule no session ever loaded goes fir
   // Twenty-eight of the user's own and two the pass just filed: those two go next, and then nothing may.
   s.sql((db) => db.prepare(`UPDATE memories SET derived_by = NULL, source_turn = NULL WHERE state = 'active'`).run());
   const held = apply(s, [sign(3)]);
-  assert.match(held, /^held for the user m\d+ \[rule·global·inferred·unconfirmed\] Sign every commit, said 3\. — global memory already holds 30 rules, each one theirs$/m);
+  assert.match(held, /^held for the user m\d+ \[rule·global·inferred·unconfirmed\] Commits: always sign\. — global memory already holds 30 rules, each one theirs$/m);
   const [waiting] = rows(s, `state = 'unconfirmed'`);
   assert.equal(waiting.held_for, 'full');
   assert.equal(rows(s, `state = 'active' AND type = 'rule'`).length, 30, 'nothing of the user\'s was put away');
-  assert.match(s.sumo(['prime']).out, new RegExp(`^Ask the user \\(then sumo confirm\\|reject m${waiting.id}\\): "Sign every commit, said 3\\." waits: global memory holds 30 rules, each one theirs — which one goes \\(sumo forget <id>\\)\\? — they said: "always sign commits"$`, 'm'));
+  assert.match(s.sumo(['prime']).out, new RegExp(`^Ask the user \\(then sumo confirm\\|reject m${waiting.id}\\): "Commits: always sign\\." waits: global memory holds 30 rules, each one theirs — which one goes \\(sumo forget <id>\\)\\? — they said: "always sign commits"$`, 'm'));
 
   // The user's own save is held the same way, and says how to choose.
   const typed = s.sumo(['add', 'rule', 'never rebase a shared branch']);
@@ -239,7 +240,7 @@ test('a scope holds thirty rules: a derived rule no session ever loaded goes fir
   assert.deepEqual([rows(s, `id = ${waiting.id}`)[0].state, rows(s, `state = 'active' AND type = 'rule'`).length], ['active', 30]);
 });
 
-test('a fact nobody was shown in sixty days is archived by the tidy, a rule never; archived is found only when asked for, and being found brings back what sumo put away by itself', () => {
+test('a fact the pass derived that nobody was shown in sixty days is archived by the tidy, a rule never; archived is found only when asked for, and being found brings back what sumo put away by itself', () => {
   const s = home();
   s.sql((db) => db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config.memory.model', 'off')`).run());
   const [stale] = seed(s, 1, { at: ago(61), body: () => 'the old vpn needs the legacy certificate' });
@@ -252,9 +253,9 @@ test('a fact nobody was shown in sixty days is archived by the tidy, a rule neve
 
   const tidy = s.sumo(['memory', 'run', '--tidy']);
   assert.equal(tidy.code, 0, tidy.err);
-  assert.match(tidy.out, /archived 2 facts nobody was shown in 60 days \(sumo search --archived finds them, and brings one back\)/);
+  assert.match(tidy.out, /archived 1 fact nobody was shown in 60 days \(sumo search --archived finds them, and brings one back\)/);
   const state = (id) => rows(s, `id = ${id}`)[0].state;
-  assert.deepEqual([stale, usedLately, fresh, pinned, ownOld, rule].map(state), ['archived', 'active', 'active', 'active', 'archived', 'active']);
+  assert.deepEqual([stale, usedLately, fresh, pinned, ownOld, rule].map(state), ['archived', 'active', 'active', 'active', 'active', 'active'], 'only what a pass derived: the user\'s own fact does not age out');
   assert.equal(s.sql((db) => db.prepare(`SELECT reason FROM memory_events WHERE memory_id = ? AND op = 'archived'`).get(stale).reason), 'unused');
 
   // Not shown, and said to be there; not in the export's list of what holds, but not lost from it.
@@ -266,8 +267,6 @@ test('a fact nobody was shown in sixty days is archived by the tidy, a rule neve
   assert.equal(found.out, `m${stale} [fact·global·stated] the old vpn needs the legacy certificate · ${ago(61).slice(0, 10)}\nbrought back into force, being found: m${stale}\n`);
   assert.equal(state(stale), 'active');
   assert.match(s.sumo(['search', 'legacy', 'certificate']).out, new RegExp(`^m${stale} `));
-  // And sumo confirm brings back any.
-  assert.match(s.sumo(['confirm', `m${ownOld}`]).out, new RegExp(`^brought back m${ownOld} `));
   assert.equal(s.sumo(['confirm', `m${rule}`]).code, 1, 'one in force is not waiting for anything');
 });
 
@@ -357,7 +356,7 @@ test('the journal keeps thirty days: the weekly tidy prunes what is older and sa
     db.prepare(`INSERT INTO meta (key, value) VALUES ('memory.adopt', 'due')`).run();
   });
   const waits = s.sumo(['memory', 'run', '--tidy']);
-  assert.match(waits.out, /memory from before waits to be adopted: until then nothing is archived for its age and the journal is not pruned — sumo memory adopt shows the plan/);
+  assert.match(waits.out, /memory from before waits to be adopted: until then nothing is archived for its age, the journal is not pruned and no topics are filled in — sumo memory adopt shows the plan/);
   assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n), 3);
 
   s.sql((db) => db.prepare(`UPDATE meta SET value = ? WHERE key = 'memory.adopt'`).run(ago(0)));

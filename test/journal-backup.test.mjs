@@ -174,7 +174,7 @@ test('one turn or reply is erased for good by its id — sumo forget --purge t2 
   assert.deepEqual(holding(s.home, 'quokka'), []);
   assert.deepEqual(s.sql((db) => db.prepare('SELECT text FROM user_turns').all().map((r) => r.text)), ['and the bins go out on thursday']);
   assert.deepEqual(s.sql((db) => db.prepare('SELECT text FROM replies ORDER BY id').all().map((r) => r.text)), ['Noted.', 'Thursday for the bins, got it.']);
-  assert.match(s.sumo(['forget', '--purge', 't99', '--yes']).err, /no turn t99 in the conversations/);
+  assert.match(s.sumo(['forget', '--purge', 't99', '--yes']).err, /no turn t99 in the journal/);
   assert.equal(s.sumo(['memory', 'check']).code, 0, 'the indexes still hold what is left');
 });
 
@@ -210,7 +210,7 @@ test('a purge names what it does not search: the plans and exports sumo memory a
   writeFileSync(join(s.home, 'adopt', 'plan-2026-12-01.md'), `keep m1 fact garage-door-code | ${DOOR}\n`);
   const purged = s.sumo(['forget', 'm1', '--purge', '--yes']);
   assert.equal(purged.code, 0, purged.err);
-  assert.ok(purged.out.includes(`\nnot searched: the plans and exports sumo memory adopt wrote — delete them: rm -r ${join(s.home, 'adopt')}\n`), purged.out);
+  assert.ok(purged.out.includes(`\nnot searched: the plans and the readable exports sumo memory adopt wrote (its database copies were cleaned) — delete them: rm -r ${join(s.home, 'adopt')}\n`), purged.out);
   assert.deepEqual(holding(s.home, 'quokka'), ['adopt/plan-2026-12-01.md'], 'and only there are the words left');
   // With no such folder, nothing is said of one.
   rmSync(join(s.home, 'adopt'), { recursive: true });

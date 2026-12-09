@@ -1,5 +1,5 @@
 import { aliasesOf, getProject, isScratch, ordinary, scratchRules } from './projects.mjs';
-import { capOf, retiresAsked, waitsToReplace } from './memory.mjs';
+import { capOf, markHits, retiresAsked, search, UsageError, waitsToReplace } from './memory.mjs';
 import { ago, clip, estimateTokens } from './text.mjs';
 
 const CARD_BUDGET_TOKENS = 200;
@@ -81,6 +81,40 @@ export function ruleLines(db, scope, now) {
   return rows.map((m) => `- m${m.id} ${m.body.replace(/\s+/g, ' ').trim()}`);
 }
 
+/** What a job's brief may spend on the project's facts, in tokens, and how many words of its task a fact must share. */
+const BRIEF_FACTS_BUDGET = 150;
+const BRIEF_FACTS_SHARED = 2;
+
+/**
+ * The project's facts a job is handed with its brief: those its task's own words call up — the one search, unasked —
+ * a line each with its id, the best first, within a small budget; then one line saying how many more the project has
+ * and how the job reaches them. A job has nobody to ask and is not told to search, so a trap an earlier job met would
+ * otherwise wait unseen until it was put away for its age: code looks on its behalf. What is handed over counts as
+ * used. The chat's block carries no fact: there the question that would be asked is what looks one up.
+ */
+export function briefFacts(db, slug, text, now) {
+  const scope = `project:${slug}`;
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE scope = ? AND type = 'fact' AND state = 'active' AND scan_key IS NULL`).get(scope).n;
+  if (total === 0) return [];
+  let found = [];
+  try {
+    found = search(db, text, { project: slug, minShared: BRIEF_FACTS_SHARED, limit: 12, now, record: false }).results.filter((m) => m.scope === scope && m.scan_key === null);
+  } catch (cause) {
+    // A task with no word to search by calls nothing up.
+    if (!(cause instanceof UsageError)) throw cause;
+  }
+  const shown = [];
+  let used = 0;
+  for (const m of found) {
+    const text = `fact m${m.id}: ${m.body.replace(/\s+/g, ' ').trim()}`;
+    if ((used += estimateTokens(text) + 1) > BRIEF_FACTS_BUDGET) break;
+    shown.push({ id: m.id, text });
+  }
+  markHits(db, shown.map((f) => f.id), now);
+  const rest = total - shown.length;
+  return [...shown.map((f) => f.text), ...(rest > 0 ? [`(${rest} ${shown.length > 0 ? 'more ' : ''}fact${rest === 1 ? '' : 's'} about ${slug}: search_memory finds them)`] : [])];
+}
+
 /** Written on a conversation whose block carried a project's rules (`rules:<slug>`): its card does not say them again. */
 export const rulesMark = (slug) => `rules:${slug}`;
 
@@ -92,7 +126,7 @@ const CARD_HELD = 2;
  * is — what was read off its files, where it was left, its workflows — under a hard budget. To fit, whole lines of
  * that second part are left out, and counted, so the card says how much it is not showing; what was read off disk,
  * and where the project was left, is clipped with a visible ellipsis. The project's facts are not here: they are
- * looked up when a question would otherwise be asked. A conversation whose block already carried the rules (it
+ * looked up when a question would otherwise be asked, and a job is handed those its task calls up (`briefFacts`). A conversation whose block already carried the rules (it
  * started in the project) is not told them twice.
  */
 export function card(db, nameOrAlias, { budget = CARD_BUDGET_TOKENS, now = new Date().toISOString(), asks = false, session = null } = {}) {

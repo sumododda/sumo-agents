@@ -53,7 +53,7 @@ test('the junk rate is the share of what this extractor derived that the user th
     event(db, ids[4], 'superseded', { actor: 'model-shell' });
     // None of these is the user throwing out what was filed:
     event(db, ids[5], 'superseded', { actor: 'scribe' }); // the pass filed a newer statement over it
-    event(db, ids[6], 'forgotten', { actor: 'sumo', reason: 'rebuilt' }); // a rebuild let it go
+    event(db, ids[6], 'restated', { actor: 'scribe' }); // held for the user, and said anew before they answered
     event(db, ids[7], 'forgotten', { days: 31 }); // wanted for a month: stale, not junk
     event(db, ids[8], 'confirmed');
     event(db, ids[9], 'expired', { actor: 'sumo', days: 45 });

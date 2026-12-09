@@ -217,7 +217,7 @@ test('a turn or a reply is opened whole by the id a search printed, with what wa
 
     assert.equal(journalEntry(db, ids[5]).entry.text, 'a later answer');
     assert.equal(journalEntry(db, 'm12'), null, 'a memory id is not one of these');
-    assert.throws(() => journalEntry(db, 't999'), /no turn t999 in the conversations/);
+    assert.throws(() => journalEntry(db, 't999'), /no turn t999 in the journal/);
     assert.throws(() => journalEntry(db, 'r999'), /no reply r999/);
   });
 });

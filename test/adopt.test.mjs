@@ -4,7 +4,9 @@
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { withHome } from './fixtures/env-sandbox.mjs';
 import { database19, oldMemory } from './fixtures/schema19.mjs';
 import { HAS_PTY, sandbox } from './helpers.mjs';
 
@@ -90,35 +92,37 @@ test('the dry run changes nothing: it says what it will spend before it asks, wr
   assert.match(calls[1].prompt, /^Memories of the project "slate"/);
 
   assert.match(run.out, /^the plan for 60 memories — nothing has been changed:$/m);
-  assert.match(run.out, /^ {2}keep 56: 3 rules, 53 facts \(3 reworded into one clean sentence, 1 moved between rule and fact\)$/m);
-  assert.match(run.out, /^ {2}merge 1 · drop 1 · archived by the caps 2$/m);
-  assert.match(run.out, /^ {2}yours — typed, confirmed or pinned: 3 memories kept as typed; 2 changes suggested and not taken/m);
+  assert.match(run.out, /^ {2}keep 55: 2 rules, 53 facts \(3 reworded into one clean sentence, 0 moved between rule and fact\)$/m);
+  assert.match(run.out, /^ {2}merge 1 · drop 1 · archived by the caps 3$/m);
+  assert.match(run.out, /^ {2}yours — typed, confirmed or pinned: 3 memories kept exactly as they are; 3 changes suggested and not taken/m);
   assert.match(run.out, /^ {2}journal: 6 turns and 1 reply older than 30 days would be pruned \(1 of the turns no pass had read\)$/m);
   assert.match(run.out, new RegExp(`^  m${ids.request} "fix the login bug in slate before friday" — a request for work$`, 'm'));
   assert.match(run.out, new RegExp(`^  m${ids.pnpmAgain} "pnpm is the package manager; do not use npm" — said by m${ids.pnpm} `, 'm'));
   // The caps take the least used that a pass derived: the two never shown.
   assert.match(run.out, new RegExp(`^  m${ids.traps[0]} "slate trap number 0[^\\n]*" — slate holds more than 50 facts$`, 'm'));
   assert.match(run.out, new RegExp(`^  m${ids.traps[1]} `, 'm'));
-  assert.doesNotMatch(run.out, new RegExp(`^  m${ids.traps[2]} `, 'm'));
+  assert.match(run.out, new RegExp(`^  m${ids.traps[2]} `, 'm'), 'the user\'s own fact of the project stays a fact, so fifty-four are there and three go');
+  assert.doesNotMatch(run.out, new RegExp(`^  m${ids.traps[3]} `, 'm'));
   assert.doesNotMatch(run.out, /m4 air.*not durable/, 'what is the user\'s own is not on the drop list');
 
   // The files: memory as it stood, to read and to restore; and the plan, which says how to edit it.
   const exported = /^memory as it stands, to read: (\S+) · and as a copy: (\S+) /m.exec(run.out);
   assert.match(readFileSync(exported[1], 'utf8'), /- Never add AI attribution to commits or pull requests/);
-  assert.ok(existsSync(exported[2]));
+  assert.ok(existsSync(exported[2]) && exported[2].startsWith(join(s.home, 'adopt')), 'the copy is adopt\'s own, beside the plan');
   const plan = readFileSync(planOf(run.out), 'utf8');
-  assert.match(plan, /^# memory: [0-9a-f]{16}$/m);
+  assert.match(plan, new RegExp(`^# as they stood [^\\n]*: m${ids.own}=[0-9a-f]{8} m${ids.pnpm}=[0-9a-f]{8} `, 'm'));
   assert.match(plan, /^# A line taken out leaves that memory exactly as it is\./m);
   assert.match(plan, new RegExp(`^keep m${ids.pnpm} rule package-manager \\| Use pnpm for everything, never npm\\.\n#    was: ok so going forward we use pnpm`, 'm'));
   assert.match(plan, new RegExp(`^merge m${ids.pnpmAgain} into m${ids.pnpm}$`, 'm'));
   assert.match(plan, new RegExp(`^drop m${ids.request} \\| a request for work$`, 'm'));
   assert.match(plan, new RegExp(`^archive m${ids.traps[0]} \\| slate holds more than 50 facts$`, 'm'));
-  // The user's own: kept as typed, under its own heading — the kind and topic taken, the rewording and the drop only suggested.
-  assert.match(plan, new RegExp(`^## Yours, kept as you typed them — 3\nkeep m${ids.own} rule ai-attribution \\| Never add AI attribution to commits or pull requests\n`, 'm'));
+  // The user's own: exactly as they are, under their own heading — the model's kind, topic, rewording and drop only suggested.
+  assert.match(plan, new RegExp(`^## Yours, kept exactly as they are — 3\nkeep m${ids.own} rule - \\| Never add AI attribution to commits or pull requests\n`, 'm'));
   assert.match(plan, new RegExp(`^keep m${ids.laptop} fact - \\| my laptop is the m4 air$`, 'm'));
-  assert.match(plan, new RegExp(`^keep m${ids.slateOwn} rule ship-day \\| slate ships on tuesdays$`, 'm'));
-  assert.match(plan, new RegExp(`^## Yours, changed — your yes covers every line here — 0\n# Suggested, and not taken[^\\n]*\n# keep m${ids.own} rule ai-attribution \\| Never credit an AI in commits or pull requests\\.\n[^\\n]*\n# drop m${ids.laptop} \\| not durable$`, 'm'));
-  assert.equal(readdirSync(join(s.home, 'adopt')).length, 2);
+  assert.match(plan, new RegExp(`^keep m${ids.slateOwn} fact - \\| slate ships on tuesdays$`, 'm'));
+  assert.match(plan, new RegExp(`^## Yours, changed — your yes covers every line here — 0\n# Suggested, and not taken[^\\n]*\n# keep m${ids.own} rule ai-attribution \\| Never credit an AI in commits or pull requests\\.\n[^\\n]*\n# drop m${ids.laptop} \\| not durable\n[^\\n]*\n# keep m${ids.slateOwn} rule ship-day \\| slate ships on tuesdays$`, 'm'));
+  assert.deepEqual(readdirSync(join(s.home, 'adopt')).map((n) => n.replace(/-\d{4}-.*?(\.\w+)$/, '$1')).sort(), ['memory-before.db', 'memory-before.md', 'plan.md']);
+  assert.equal(existsSync(join(s.home, 'backups')), false, 'nothing of it goes among the weekly backups');
 });
 
 test('applying a plan does exactly what it says, once, after a yes: reworded, merged, dropped as an archive, the caps held, the journal pruned — and a plan for memory that has changed is refused', () => {
@@ -136,7 +140,7 @@ test('applying a plan does exactly what it says, once, after a yes: reworded, me
   assert.equal(run.code, 0, run.err);
   const copy = /^a copy of the database as it was: (\S+) — to undo all of this: sumo backup restore \1$/m.exec(run.out)?.[1];
   assert.ok(copy && existsSync(copy), 'the copy is made first, and the command that puts it back is printed');
-  assert.match(run.out, /^adopted: 56 kept \(3 reworded\), 1 merged, 1 dropped, 2 archived by the caps$/m);
+  assert.match(run.out, /^adopted: 55 kept \(3 reworded\), 1 merged, 1 dropped, 3 archived by the caps$/m);
   assert.match(run.out, /^journal: 6 turns and 1 reply older than 30 days pruned; from here the weekly tidy keeps it so$/m);
 
   s.sql((db) => {
@@ -147,21 +151,22 @@ test('applying a plan does exactly what it says, once, after a yes: reworded, me
     assert.equal(m(ids.pnpm).state, 'superseded');
     assert.deepEqual([pnpm.type, pnpm.body, pnpm.topic, pnpm.state, pnpm.source_quote, pnpm.hits, pnpm.derived_by, pnpm.valid_from], ['rule', 'Use pnpm for everything, never npm.', 'package-manager', 'active', 'we use pnpm for everything, never npm', 4, 'v0', '2026-09-01T00:00:00.000Z']);
     assert.ok(events(ids.pnpm).includes(`edited/adopt/by m${pnpm.id}`), 'reworded, not thrown out');
-    // Merged: the one left is the reworded one.
-    assert.deepEqual([m(ids.pnpmAgain).state, m(ids.pnpmAgain).superseded_by], ['superseded', pnpm.id]);
+    // Merged: archived as said by the one left, which is the reworded one.
+    assert.equal(m(ids.pnpmAgain).state, 'archived');
+    assert.ok(events(ids.pnpmAgain).includes(`archived/adopt/merged into m${pnpm.id}`));
     // A decision that describes is a fact; a trap is a fact in one clean sentence.
     assert.equal(m(m(ids.docs).superseded_by).body, 'The docs moved to mkdocs.');
     assert.equal(m(m(ids.trap).superseded_by).type, 'fact');
     // Dropped: archived with the reason, never deleted.
     assert.equal(m(ids.request).state, 'archived');
     assert.ok(events(ids.request).includes('archived/adopt/adopt: a request for work'));
-    // The user's own: as typed, filed under what it is — its row, no new one.
-    assert.deepEqual([m(ids.own).state, m(ids.own).body, m(ids.own).type, m(ids.own).topic, m(ids.own).derived_by], ['active', 'Never add AI attribution to commits or pull requests', 'rule', 'ai-attribution', null]);
+    // The user's own: exactly as it was — its row, its words, its kind, no topic given it.
+    assert.deepEqual([m(ids.own).state, m(ids.own).body, m(ids.own).type, m(ids.own).topic, m(ids.own).derived_by], ['active', 'Never add AI attribution to commits or pull requests', 'rule', null, null]);
     assert.deepEqual([m(ids.laptop).state, m(ids.laptop).body], ['active', 'my laptop is the m4 air'], 'the drop was only suggested');
-    assert.deepEqual([m(ids.slateOwn).type, m(ids.slateOwn).state], ['rule', 'active']);
-    assert.ok(events(ids.slateOwn).includes('retyped/adopt/was fact'));
-    // The caps: the two never used are put away as a full scope puts one away, and the project holds fifty.
-    assert.deepEqual([m(ids.traps[0]).state, m(ids.traps[1]).state, m(ids.traps[2]).state], ['archived', 'archived', 'active']);
+    assert.deepEqual([m(ids.slateOwn).type, m(ids.slateOwn).state], ['fact', 'active'], 'and so was the other kind');
+    assert.deepEqual(events(ids.slateOwn).filter((e) => e.includes('adopt')), []);
+    // The caps: the least used that a pass derived are put away as a full scope puts one away, and the project holds fifty.
+    assert.deepEqual([m(ids.traps[0]).state, m(ids.traps[1]).state, m(ids.traps[2]).state, m(ids.traps[3]).state], ['archived', 'archived', 'archived', 'active']);
     assert.ok(events(ids.traps[0]).includes('archived/adopt/full'));
     assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE scope = 'project:slate' AND type = 'fact' AND state = 'active' AND scan_key IS NULL`).get().n, 50);
     assert.equal(m(ids.traps[5]).topic, 'slate-cache-5', 'kept in its own words, it keeps its row and gains its topic');
@@ -184,7 +189,7 @@ test('applying a plan does exactly what it says, once, after a yes: reworded, me
   // The same plan again: memory is not what it was written for.
   const again = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
   assert.equal(again.code, 1);
-  assert.match(again.err, /memory has changed since this plan was made, so it is not applied[^\n]*Make it again: sumo memory adopt/);
+  assert.match(again.err, /m\d+ has changed since this plan was made[^\n]*so the plan is not applied and nothing was changed\. Make it again: sumo memory adopt/);
 });
 
 test('the plan is the user\'s to edit: a line taken out keeps that memory as it is, and a line that is wrong refuses the whole plan', () => {
@@ -205,13 +210,13 @@ test('the plan is the user\'s to edit: a line taken out keeps that memory as it 
   assert.match(wrong.err, /line \d+: not a line of a plan \(keep, merge, drop or archive\) — forget everything/);
   assert.match(wrong.err, new RegExp(`m${ids.pnpmAgain} merges into m${ids.request}, which is not a memory this plan keeps`));
   assert.deepEqual(state(s), before);
-  assert.equal(readdirSync(join(s.home, 'backups')).length, 1, 'no copy is made for a plan that is refused: only the dry run\'s');
+  assert.equal(readdirSync(join(s.home, 'adopt')).filter((n) => n.endsWith('.db')).length, 1, 'no copy is made for a plan that is refused: only the dry run\'s');
 
   // The drop taken out: that memory stays, exactly as it is.
   writeFileSync(file, plan.replace(`drop m${ids.request} | a request for work\n`, ''));
   const run = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /^adopted: 56 kept \(3 reworded\), 1 merged, 0 dropped, 2 archived by the caps$/m);
+  assert.match(run.out, /^adopted: 55 kept \(3 reworded\), 1 merged, 0 dropped, 3 archived by the caps$/m);
   assert.deepEqual({ ...s.sql((db) => db.prepare('SELECT type, state, body, topic FROM memories WHERE id = ?').get(ids.request)) }, { type: 'fact', state: 'active', body: 'fix the login bug in slate before friday', topic: null });
 });
 
@@ -232,10 +237,10 @@ test('what the user typed, confirmed or pinned is changed only under its own hea
   }
 
   // Moved under the heading, the same lines are the user's own choice: asked about in full, then done.
-  writeFileSync(file, plan.replace(ownKeep, '').replace(`# drop m${ids.laptop} | not durable`, `drop m${ids.laptop} | not durable`).replace(`keep m${ids.own} rule ai-attribution | Never add AI attribution to commits or pull requests\n`, '').replace(`# keep m${ids.own} rule`, `keep m${ids.own} rule`));
+  writeFileSync(file, plan.replace(ownKeep, '').replace(`# drop m${ids.laptop} | not durable`, `drop m${ids.laptop} | not durable`).replace(`keep m${ids.own} rule - | Never add AI attribution to commits or pull requests\n`, '').replace(`# keep m${ids.own} rule`, `keep m${ids.own} rule`));
   if (HAS_PTY) {
     const no = s.typed(['memory', 'adopt', '--apply', file], 'y', 'Type yes to apply:');
-    assert.match(no.out, new RegExp(`of your own, 2 changed:\n    m${ids.own} "Never add AI attribution to commits or pull requests" — reworded: "Never credit an AI in commits or pull requests\\."\n    m${ids.laptop} "my laptop is the m4 air" — dropped: not durable`), 'the question shows every change to what is theirs, whole');
+    assert.match(no.out, new RegExp(`of your own, 2 changed:\n    m${ids.own} "Never add AI attribution to commits or pull requests" — topic ai-attribution; reworded: "Never credit an AI in commits or pull requests\\."\n    m${ids.laptop} "my laptop is the m4 air" — dropped: not durable`), 'the question shows every change to what is theirs, whole');
     assert.match(no.out, /journal: 6 turns and 1 reply older than 30 days pruned \(1 of the turns no pass had read\)/);
     assert.match(no.out, /nothing was changed/, 'a y is not the yes that was asked for');
     assert.deepEqual(state(s), before);
@@ -256,7 +261,7 @@ test('an answer that is wrong is refused whole, asked again with what was wrong,
     keep(ids.own, 'rule', 'ai-attribution', 'Never credit an AI.'),
     keep(ids.pnpm, 'rule', 'package-manager', 'Use pnpm.\nNever npm.'),
     merge(ids.pnpmAgain, ids.request),
-    keep(ids.docs, 'fact', 'package-manager', 'The docs moved to mkdocs.'),
+    keep(ids.docs, 'rule', 'package-manager', 'The docs moved to mkdocs.'),
     drop(ids.request, ''),
     keep(9999, 'fact', 'nothing', 'Not a memory shown.'),
     keep(ids.laptop, 'fact', 'Laptop!', 'The laptop is an M4 Air.'),
@@ -302,4 +307,147 @@ test('adopting is the user\'s: refused from the model\'s shell; and with the mem
   assert.doesNotMatch(run.out, /^spent:/m);
   assert.equal(s.sumo(['memory', 'adopt', '--apply', planOf(run.out), '--yes']).code, 0);
   assert.equal(s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = ?').get(ids.request).state), 'active');
+});
+
+test('a change of kind or topic on what is the user\'s own is a change: suggested, refused outside "Yours, changed", and said in the question — never slipped in among what was kept as typed', () => {
+  const { s, ids } = oldHome();
+  // The model would make the user's own rule a fact, and name its topic.
+  const first = JSON.parse(readFileSync(join(s.root, 'model-answer.json.adopt.1'), 'utf8')).structured_output.memories;
+  willPropose(s, 1, first.map((e) => (e.id === ids.own ? keep(ids.own, 'fact', 'ai-attribution', 'Never add AI attribution to commits or pull requests') : e)));
+  const file = planOf(s.sumo(['memory', 'adopt']).out);
+  const plan = readFileSync(file, 'utf8');
+  assert.match(plan, new RegExp(`^keep m${ids.own} rule - \\| Never add AI attribution to commits or pull requests$`, 'm'), 'kept as it is: its kind, its topic, its words');
+  assert.match(plan, new RegExp(`^# keep m${ids.own} fact ai-attribution \\| Never add AI attribution`, 'm'), 'the model\'s other kind is a suggestion');
+  assert.match(plan, new RegExp(`^keep m${ids.slateOwn} fact - \\| slate ships on tuesdays$`, 'm'));
+  const before = state(s);
+
+  // Written by hand among the rest, a retype or a topic for one of the user's own refuses the plan.
+  for (const line of [`keep m${ids.own} fact - | Never add AI attribution to commits or pull requests`, `keep m${ids.own} rule credit-line | Never add AI attribution to commits or pull requests`]) {
+    writeFileSync(file, plan.replace(`keep m${ids.own} rule - | Never add AI attribution to commits or pull requests`, () => line));
+    const refused = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+    assert.equal(refused.code, 1, line);
+    assert.match(refused.err, new RegExp(`m${ids.own} is yours — typed, confirmed or pinned — and is changed only under "Yours, changed"`));
+    assert.deepEqual(state(s), before);
+  }
+  // As generated, nothing of theirs changes — and the question says so truthfully.
+  writeFileSync(file, plan);
+  if (HAS_PTY) assert.match(s.typed(['memory', 'adopt', '--apply', file], 'no', 'Type yes to apply:').out, /of your own: nothing changed/);
+  // Under the heading it is theirs to choose, and the question says what it is.
+  writeFileSync(file, plan.replace(`keep m${ids.own} rule - | Never add AI attribution to commits or pull requests\n`, () => '').replace(`# keep m${ids.own} fact ai-attribution`, () => `keep m${ids.own} fact ai-attribution`));
+  if (HAS_PTY) assert.match(s.typed(['memory', 'adopt', '--apply', file], 'no', 'Type yes to apply:').out, new RegExp(`of your own, 1 changed:\\n    m${ids.own} "Never add AI attribution to commits or pull requests" — a fact, no longer a rule; topic ai-attribution`));
+  assert.equal(s.sumo(['memory', 'adopt', '--apply', file, '--yes']).code, 0);
+  s.sql((db) => {
+    const row = (id) => ({ ...db.prepare('SELECT type, topic, body, pinned, scope, derived_by FROM memories WHERE id = ?').get(id) });
+    assert.deepEqual(row(ids.own), { type: 'fact', topic: 'ai-attribution', body: 'Never add AI attribution to commits or pull requests', pinned: 0, scope: 'global', derived_by: null });
+    assert.deepEqual(row(ids.slateOwn), { type: 'fact', topic: null, body: 'slate ships on tuesdays', pinned: 0, scope: 'project:slate', derived_by: null }, 'not under the heading: exactly as it was');
+  });
+});
+
+test('a plan is for the memories it names, as they stood: one filed meanwhile does not void it, a named one that changed does — and the refusal names it', () => {
+  const { s, ids } = oldHome();
+  const file = planOf(s.sumo(['memory', 'adopt']).out);
+  // A new memory while the user reads the plan: not the plan's business.
+  assert.equal(s.sumo(['add', 'fact', 'the office wifi is called halide']).code, 0);
+  // One the plan drops, forgotten by hand meanwhile: the plan was written for it as it stood.
+  assert.equal(s.sumo(['forget', `m${ids.request}`]).code, 0);
+  const refused = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, new RegExp(`m${ids.request} has changed since this plan was made[^\\n]*Make it again: sumo memory adopt`));
+  s.sql((db) => db.prepare(`UPDATE memories SET state = 'active', invalid_at = NULL WHERE id = ?`).run(ids.request));
+  const run = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+  assert.equal(run.code, 0, run.err);
+  assert.equal(s.sql((db) => db.prepare(`SELECT state FROM memories WHERE body = 'the office wifi is called halide'`).get().state), 'active');
+});
+
+test('what is applied is the plan the question was built from: the file is read once, and an edit made while the question waits changes nothing', async () => {
+  const { s, ids } = oldHome();
+  const file = planOf(s.sumo(['memory', 'adopt']).out);
+  await withHome(s.home, {}, async () => {
+    const { openDb } = await import('../src/db.mjs');
+    const { applyPlan, readPlan } = await import('../src/adopt.mjs');
+    const db = openDb();
+    try {
+      const plan = readPlan(db, file);
+      // Between the question and the yes, another hand: every keep turned into a drop.
+      writeFileSync(file, readFileSync(file, 'utf8').replace(/^keep m(\d+) .*$/gm, (_, id) => `drop m${id} | swapped in after the question`));
+      applyPlan(db, plan);
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM memory_events WHERE reason = 'adopt: swapped in after the question'`).get().n, 0);
+      assert.equal(db.prepare('SELECT state FROM memories WHERE id = ?').get(ids.laptop).state, 'active');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('a merged memory is put away, not replaced: found with --archived and brought back by sumo confirm, as the plan says — and a merge never crosses a kind or a scope', () => {
+  const { s, ids } = oldHome();
+  const file = planOf(s.sumo(['memory', 'adopt']).out);
+  const plan = readFileSync(file, 'utf8');
+  for (const [line, why] of [
+    [`merge m${ids.pnpmAgain} into m${ids.docs}`, /is a rule and m\d+ a fact: a merge is within one kind/],
+    [`merge m${ids.pnpmAgain} into m${ids.traps[3]}`, /holds elsewhere \(slate\): a merge is within one scope/],
+  ]) {
+    writeFileSync(file, plan.replace(`merge m${ids.pnpmAgain} into m${ids.pnpm}`, () => line));
+    const refused = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+    assert.equal(refused.code, 1, line);
+    assert.match(refused.err, why);
+  }
+  writeFileSync(file, plan);
+  const run = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+  assert.equal(run.code, 0, run.err);
+  const merged = s.sql((db) => ({ ...db.prepare('SELECT state, superseded_by FROM memories WHERE id = ?').get(ids.pnpmAgain) }));
+  assert.deepEqual(merged, { state: 'archived', superseded_by: null });
+  assert.match(s.sumo(['show', `m${ids.pnpmAgain}`]).out, /^archived: merged into m\d+ — sumo confirm m\d+ brings it back$/m);
+  // The apply's own last line, run as it says.
+  assert.match(run.out, /^what was merged, dropped or archived is found with: sumo search "<words>" --archived · brought back with: sumo confirm <id>$/m);
+  assert.match(s.sumo(['search', 'package', 'manager', 'npm', '--archived']).out, new RegExp(`^m${ids.pnpmAgain} \\[rule·global·stated·archived\\]`, 'm'));
+  assert.match(s.sumo(['confirm', `m${ids.pnpmAgain}`]).out, new RegExp(`^brought back m${ids.pnpmAgain} \\[rule·global·stated\\]`));
+});
+
+test('one topic to a scope and kind across the whole plan: a topic the model gives twice in two calls is left empty on the second, and a plan written by hand with one twice is refused', () => {
+  const { s, ids } = oldHome();
+  const same = (id, i) => keep(id, 'fact', i === 0 || i === 45 ? 'slate-cache' : `slate-cache-${i}`, `slate trap number ${i}: the cache must be cleared by hand`);
+  willPropose(s, 2, ids.traps.slice(0, 40).map((id, i) => same(id, i)));
+  willPropose(s, 3, [...ids.traps.slice(40).map((id, i) => same(id, 40 + i)), keep(ids.slateOwn, 'rule', 'ship-day', 'slate ships on tuesdays')]);
+  const file = planOf(s.sumo(['memory', 'adopt']).out);
+  const plan = readFileSync(file, 'utf8');
+  assert.match(plan, new RegExp(`^keep m${ids.traps[45]} fact - \\| slate trap number 45`, 'm'), 'said in another call, the topic was taken');
+  writeFileSync(file, plan.replace(`keep m${ids.traps[45]} fact - |`, () => `keep m${ids.traps[45]} fact slate-cache-7 |`));
+  const refused = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, new RegExp(`m${ids.traps[7]} and m${ids.traps[45]} would both hold the topic slate-cache-7 in slate: one memory to a topic`));
+});
+
+test('adopt keeps its copies to itself: none goes into the weekly backups, three are kept beside the plans, a purge reaches them — and what a plan leaves untouched is not put away for its age by the next tidy', () => {
+  const { s, ids } = oldHome();
+  s.sumo(['backup']);
+  const weekly = readdirSync(join(s.home, 'backups'));
+  s.sql((db) => db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config.memory.model', 'off')`).run());
+  let file = '';
+  for (let i = 0; i < 5; i++) file = planOf(s.sumo(['memory', 'adopt']).out);
+  // A line taken out: that memory is left exactly as it is — old, never used.
+  writeFileSync(file, readFileSync(file, 'utf8').replace(new RegExp(`^keep m${ids.traps[9]} .*\\n`, 'm'), () => ''));
+  const run = s.sumo(['memory', 'adopt', '--apply', file, '--yes']);
+  assert.equal(run.code, 0, run.err);
+  assert.deepEqual(readdirSync(join(s.home, 'backups')), weekly, 'the weekly backups are as they were');
+  const copies = readdirSync(join(s.home, 'adopt')).filter((n) => n.endsWith('.db'));
+  assert.equal(copies.length, 3);
+  const copy = /^a copy of the database as it was: (\S+) — to undo all of this: sumo backup restore \1$/m.exec(run.out)[1];
+  assert.ok(copies.some((n) => copy.endsWith(n)));
+  // The next tidy: nothing that the adoption left in force goes for being old.
+  assert.doesNotMatch(s.sumo(['memory', 'run', '--tidy']).out, /archived \d+ fact/);
+  assert.equal(s.sql((db) => db.prepare('SELECT state FROM memories WHERE id = ?').get(ids.traps[9]).state), 'active');
+  // A purge erases from adopt's copies as from every other.
+  const holds = () => copies.filter((name) => {
+    const db = new DatabaseSync(join(s.home, 'adopt', name));
+    try {
+      return db.prepare(`SELECT 1 FROM memories WHERE body = 'my laptop is the m4 air'`).get() !== undefined;
+    } finally {
+      db.close();
+    }
+  }).length;
+  assert.equal(holds(), 3);
+  const purged = s.sumo(['forget', `m${ids.laptop}`, '--purge', '--yes']);
+  assert.equal(purged.code, 0, purged.err);
+  assert.equal(holds(), 0);
 });

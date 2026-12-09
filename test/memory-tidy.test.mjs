@@ -151,6 +151,11 @@ test('a tidy whose model gives nothing for some memories asks about each once, a
   assert.equal(s.sumo(['memory', 'run', '--tidy']).code, 0);
   assert.equal(calls('dream-keys'), 3, 'fifty memories, each asked about once: not the same twenty five times');
 
+  // Asked once is asked: given nothing, none of the fifty is put to the model again — next week, or ever.
+  s.sumo(['memory', 'run', '--tidy']);
+  assert.equal(calls('dream-keys'), 3);
+
+  seed(s, Array.from({ length: 50 }, (_, i) => ({ body: `a later statement number ${i} about the gadget called part${i}` })));
   writeFileSync(join(s.root, 'model-answer.json.dream-keys'), JSON.stringify({ is_error: true, result: 'the model is not answering' }));
   const before = calls('dream-keys');
   s.sumo(['memory', 'run', '--tidy']);
