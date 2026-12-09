@@ -25,6 +25,7 @@ const problem =
   : typeof asked.model !== 'string' || !asked.model ? 'model: required'
   : !Number.isInteger(asked.max_tokens) || asked.max_tokens < 1 ? 'max_tokens: a positive integer is required'
   : asked.max_tokens > 8192 ? `max_tokens: ${asked.max_tokens} > 8192, the most this model answers in`
+  : asked.effort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(asked.effort) ? `output_config.effort: ${JSON.stringify(asked.effort)} is not an effort`
   : null;
 if (problem) {
   refuse(problem);

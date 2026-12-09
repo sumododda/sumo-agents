@@ -93,14 +93,14 @@ test('the dry run changes nothing: it says what it will spend before it asks, wr
 
   const run = s.sumo(['memory', 'adopt']);
   assert.equal(run.code, 0, run.err);
-  assert.match(run.out, /^asking \w[\w.-]* to read 60 memories in 4 calls — likely about \$\d+\.\d\d, at most \$\d+\.\d\d \(up to 8 calls, should answers have to be asked again\); nothing is changed by this\n/, 'what it may cost comes first, before any call');
+  assert.match(run.out, /^asking \w[\w.-]* to read 60 memories in 6 calls — likely about \$\d+\.\d\d, at most \$\d+\.\d\d \(up to \d+ calls, were every answer to be asked again, in halves, down to one memory\); nothing is changed by this\n/, 'what it may cost comes first, before any call');
   assert.deepEqual(state(s), before, 'memory is as it was');
   assert.equal(s.sql((db) => db.prepare(`SELECT value FROM meta WHERE key = 'memory.adopt'`).get().value), 'due');
   assert.equal(s.sql((db) => db.prepare('SELECT COUNT(*) AS n FROM user_turns').get().n), 7, 'and so is the journal');
 
   // Three calls, a scope at a time, each memory shown as what it is.
   const calls = asked(s);
-  assert.equal(calls.length, 4, 'everything in one call, the project in three: fifty-three memories do not fit one answer');
+  assert.equal(calls.length, 6, 'everything in one call, the project in five: fifty-three memories do not fit one answer');
   assert.match(calls[0].prompt, /^Memories of the user, holding everywhere — propose one entry for each:\n/);
   assert.match(calls[0].prompt, new RegExp(`^\\[m${ids.own}\\] \\(theirs · rule · said 2026-09-01 · never used\\) Never add AI attribution`, 'm'));
   assert.match(calls[0].prompt, new RegExp(`^\\[m${ids.pnpm}\\] \\(derived · rule · said 2026-09-01 · used 4×\\) ok so going forward`, 'm'));
@@ -270,7 +270,7 @@ test('what the user typed, confirmed or pinned is changed only under its own hea
   });
 });
 
-test('an answer that is wrong is refused whole, asked again with what was wrong, and then its memories are kept as they are', () => {
+test('an answer that is wrong is asked again with what was wrong, and then in halves: a memory whose entry is wrong alone is kept as it is, and the rest are not lost with it', () => {
   const { s, ids } = oldHome();
   // No entry for one memory, a merge into a dropped one, a sentence of two lines, two kept ones on one topic.
   const bad = [
@@ -282,21 +282,28 @@ test('an answer that is wrong is refused whole, asked again with what was wrong,
     keep(9999, 'fact', 'nothing', 'Not a memory shown.'),
     keep(ids.laptop, 'fact', 'Laptop!', 'The laptop is an M4 Air.'),
   ];
-  // Asked again with what was wrong, the stand-in answers the same: wrong twice. The project's calls follow.
+  // Asked again with what was wrong, the stand-in answers the same: wrong twice, and so on down to each memory alone.
   willPropose(s, bad, { omit: [ids.trap], known: (id) => id !== 9999 });
 
   const run = s.sumo(['memory', 'adopt']);
   assert.equal(run.code, 0, run.err);
   const calls = asked(s);
-  assert.equal(calls.length, 5, 'two for everything, three for the project');
-  for (const problem of [`m9999 is not one of the memories shown`, `m${ids.trap} has no entry`, 'the sentence runs over a line break', `m${ids.pnpmAgain} merges into m${ids.request}, which is itself dropped`, `m${ids.docs} and m${ids.pnpm} share the topic package-manager`, `m${ids.request} is dropped without a reason`, '"Laptop!" is no topic']) {
+  const everything = calls.filter((r) => r.prompt.startsWith('Memories of the user'));
+  assert.deepEqual(everything.slice(0, 4).map((r) => r.prompt.match(/^\[m\d+\]/gm).length), [7, 7, 4, 4], 'whole, whole again with what was wrong, then a half — and that again');
+  for (const problem of [`m9999 is not one of the memories shown`, `m${ids.trap} has no entry`, `m${ids.pnpmAgain} merges into m${ids.request}, which is itself dropped`, `m${ids.docs} and m${ids.pnpm} share the topic package-manager`, `m${ids.request} is dropped without a reason`, '"Laptop!" is no topic']) {
     assert.ok(calls[1].prompt.includes(problem), `told what to mend: ${problem}`);
   }
-  assert.match(run.out, /^ {2}not proposed for 7 memories of global \(m1…m7\), kept as they are — the answer was refused: /m);
+  // A sentence of two lines cannot be stored, and the memory reads well as it is: it keeps its own words, and nothing is asked again for it.
+  // Alone, the merge into nothing shown, the drop with no reason, the topic that is none, the
+  // memory left out and the one answered beside a stranger are still wrong. The one that only shared a topic is not.
+  assert.equal(run.out.match(/^ {2}not proposed for 1 memory of global \(m\d+\), kept as it is — alone, the answer was refused: /gm).length, 5);
+  assert.doesNotMatch(run.out, /not proposed for [2-9]/);
   const plan = readFileSync(planOf(run.out), 'utf8');
+  assert.match(plan, new RegExp(`^keep m${ids.docs} rule (?:package-manager|-) \\| The docs moved to mkdocs\\.$`, 'm'), 'right by itself, it has its proposal');
+  assert.equal(plan.match(/^keep m\d+ rule package-manager \|/gm).length, 1, 'and of the two that were given one topic, read apart, one holds it');
   assert.match(plan, new RegExp(`^keep m${ids.request} fact - \\| fix the login bug in slate before friday$`, 'm'), 'as it is: its kind, no topic, its own words');
   assert.doesNotMatch(plan, /^(?:drop|merge) /m);
-  assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM model_runs WHERE kind = 'scribe' AND note LIKE 'adopt:%' AND ok = 0`).get().n), 2, 'each refused answer is a failed call in the ledger');
+  assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM model_runs WHERE kind = 'scribe' AND note LIKE 'adopt: refused%' AND ok = 0`).get().n), everything.length - 2, 'each refused answer is a failed call in the ledger: all but the two that held, each alone');
 });
 
 test('adopting is the user\'s: refused from the model\'s shell; and with the memory pass off no model is asked — the plan keeps every memory, and only the journal is pruned', () => {

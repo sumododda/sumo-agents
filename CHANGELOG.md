@@ -51,11 +51,15 @@ What each release changed for you. The commit of each version has the full detai
   `sumo memory adopt` writes memory as it stands to a file, asks the model that files memory to sort every memory
   — keep as a rule or a fact in one clean sentence with a topic, merge into another, or drop with the reason — and
   writes a plan you can read and edit, printing where. It changes nothing. Before the first call it says what the
-  run is likely to cost and the most it can ("at most $0.07 (up to 14 calls…)"): the most is a bound, counted from
-  every call it may make, each answered to the limit. A call reads about twenty memories, so its answer fits; a
+  run is likely to cost and the most it can: the most is a bound, counted from every call the run can come to —
+  each batch, its halves and theirs down to one memory, each asked twice and answered to its limit — so it is many
+  times the likely price, and never passed. The model is asked at its lowest effort and for no field an entry does
+  not need (its thinking was nine tenths of an answer), a memory too long to keep as it stands is marked so rather
+  than left for the model to measure, and a call reads eleven memories at most, with a limit of its own size. A
   project too large for one call is read in several, those nearest in words together so a duplicate still meets
-  its twin, and the plan says so. An answer that is cut off all the same is asked again in halves, within that
-  bound; what still gets no proposal is said, kept as it is, and never put away by a cap unjudged.
+  its twin, and the plan says so. An answer cut off or wrong is asked again, then in halves, and the halving is
+  never given up: only a memory that fails alone gets no proposal — said, kept as it is, and never put away by a
+  cap unjudged.
   `sumo memory adopt --apply <plan>` does exactly what that file said when the question was put — it is read once
   — after showing the counts and taking a typed yes, a copy of the database made first (beside the plans, never
   among the weekly backups) and the command that restores it printed: a merge or a drop is an archive with its

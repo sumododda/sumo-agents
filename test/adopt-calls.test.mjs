@@ -3,7 +3,7 @@
 // said before the call was below what was spent. The model here is a stand-in that takes a request as the API would
 // (test/fixtures/adopt-model.mjs): it stops at max_tokens, and bills for what it wrote.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { REPO_ROOT } from '../src/paths.mjs';
@@ -11,8 +11,9 @@ import { sandbox } from './helpers.mjs';
 
 const DAY = 86_400_000;
 const ago = (days) => new Date(Date.now() - days * DAY).toISOString();
-/** The most the model answers in, as model.mjs asks for it. */
+/** The most the model answers in, as model.mjs asks for it, and what a call of n memories asks for: room to think and 640 tokens a memory. */
 const CAP = 8192;
+const limitFor = (n) => Math.min(CAP, 1536 + 640 * n);
 /** What the catalog lists the cheapest model at, per million tokens: the stand-in bills by it. */
 const PRICE = { FAKE_PRICE_IN: '0.1', FAKE_PRICE_OUT: '0.5' };
 
@@ -48,11 +49,14 @@ test('no answer is cut off: a call is sized by what its answer costs, a scope to
   assert.doesNotMatch(out, /not proposed for|cut off/, out);
   assert.match(out, /^ {2}keep 73: 0 rules, 73 facts/m);
   assert.match(out, /^ {2}merge 0 · drop 0 · archived by the caps 28$/m, 'seventy-eight facts in one project, all judged: fifty stay');
-  // Each request names the limit its answer must fit, and is small enough to: about 220 tokens a memory, measured.
-  assert.ok(asked.every((r) => r.max_tokens === CAP), 'the limit is in the request, as the API is sent it');
-  assert.ok(shownIn.every((ids) => ids.length * 220 <= CAP * 0.75), `room is left in every answer: ${shownIn.map((ids) => ids.length)}`);
+  // Each request names the limit its answer must fit, and is small enough to: 520 tokens a memory at the worst measured, thinking and all.
+  assert.ok(asked.every((r, i) => r.max_tokens === limitFor(shownIn[i].length)), 'the limit is in the request, as the API is sent it, and is the call\'s own');
+  assert.ok(shownIn.every((ids) => ids.length * 520 <= limitFor(ids.length) * 0.75), `room is left in every answer: ${shownIn.map((ids) => ids.length)}`);
   // A scope is kept in one call where it fits, and split evenly where it does not.
-  assert.equal(shownIn.filter((ids) => ids.some((id) => slate.includes(id))).length, Math.ceil(78 / Math.max(...shownIn.map((ids) => ids.length))));
+  // In as few calls as hold it — one more where a cut was moved a place or two back, not to part two that read alike.
+  const most = Math.max(...shownIn.map((ids) => ids.length));
+  const calls = shownIn.filter((ids) => ids.some((id) => slate.includes(id))).length;
+  assert.ok(calls >= Math.ceil(78 / most) && calls <= Math.ceil(78 / (most - 2)), `${calls} calls of at most ${most}`);
   assert.ok(shownIn.every((ids) => ids.every((id) => slate.includes(id)) || ids.every((id) => !slate.includes(id))), 'a call reads one scope');
   assert.deepEqual(shownIn.flat().sort((a, b) => a - b), Array.from({ length: 101 }, (_, i) => i + 1), 'each memory once');
 });
@@ -74,32 +78,77 @@ test('a scope split across calls keeps what may say one thing in one call: said 
   assert.match(plan, /^# slate was read in \d+ calls, those nearest in words together: two that say one thing in different words may have been read apart — merge them here by hand$/m);
 });
 
-test('an answer that still stops at the limit is asked again in halves, down to one memory, within a bound on the calls; only what still fails is said to have no proposal', () => {
+test('an answer that stops at the limit is asked again in halves, and the halving always finishes: down to one memory if it must, every memory gets its proposal, and only one that fails alone is said to have none', () => {
   const s = home();
   const ids = seed(s, 'project:slate', Array.from({ length: 8 }, (_, i) => fact(i)));
-  // An answer of 3,000 tokens a memory: eight are cut off, and four; two fit.
-  const { out, shownIn, plan } = adopt(s, { FAKE_TOKENS_EACH: '3000' });
-  assert.deepEqual(shownIn.map((shown) => shown.length), [8, 4, 2, 2, 4], 'halved where it was cut off, and no further than the calls it may make');
-  assert.match(out, /^ {2}not proposed for 4 memories of slate \(m\d+…m\d+\), kept as they are — the answer was cut off at 8192 tokens, and the calls this run may make were used up$/m);
-  const proposed = shownIn.filter((shown) => shown.length === 2).flat();
-  for (const id of ids) assert.match(plan, new RegExp(`^keep m${id} fact ${proposed.includes(id) ? `matter-${id}` : '-'} \\|`, 'm'));
-  assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM model_runs WHERE note LIKE 'adopt:%cut off%' AND ok = 0`).get().n), 3, 'each answer cut off is a failed call in the ledger, with what it cost');
+  // An answer of 1,500 tokens a memory: every call of more than one is cut off, and one alone fits.
+  const { out, shownIn, plan } = adopt(s, { FAKE_TOKENS_EACH: '1500' });
+  assert.deepEqual(shownIn.map((shown) => shown.length), [8, 4, 2, 1, 1, 2, 1, 1, 4, 2, 1, 1, 2, 1, 1], 'halved wherever it was cut off, to the end');
+  assert.doesNotMatch(out, /not proposed/);
+  for (const id of ids) assert.match(plan, new RegExp(`^keep m${id} fact matter-${id} \\|`, 'm'));
+  assert.equal(s.sql((db) => db.prepare(`SELECT COUNT(*) AS n FROM model_runs WHERE note LIKE 'adopt:%cut off%' AND ok = 0`).get().n), 7, 'each answer cut off is a failed call in the ledger, with what it cost');
 
-  // One memory whose answer alone is past the limit cannot be halved: it is said, after one call.
+  // A whole home of them, split over many calls: the same, and within what was said before the first call.
+  const many = home();
+  seed(many, 'project:slate', Array.from({ length: 40 }, (_, i) => fact(i)));
+  seed(many, 'global', Array.from({ length: 9 }, (_, i) => `a global fact number ${i} about the laptop and its ${i} monitors`));
+  const whole = adopt(many, { FAKE_TOKENS_EACH: '1500', FAKE_AT_CAP: '1' });
+  assert.doesNotMatch(whole.out, /not proposed/);
+  assert.deepEqual(whole.shownIn.filter((shown) => shown.length === 1).flat().sort((a, b) => a - b), Array.from({ length: 49 }, (_, i) => i + 1), 'each memory proposed for, alone');
+  const said = /at most \$(\d+\.\d\d) \(up to (\d+) calls/.exec(whole.out);
+  assert.ok(whole.asked.length <= Number(said[2]), `${whole.asked.length} calls, said up to ${said[2]}`);
+  assert.ok(Number(/^spent: .* \$(\d+\.\d+)$/m.exec(whole.out)[1]) <= Number(said[1]));
+
+  // One memory whose answer alone is past the limit cannot be halved: it is said, after one call — and several such in one line.
   const one = home();
-  seed(one, 'global', [fact(1)]);
+  seed(one, 'global', [fact(1), fact(2), fact(3)]);
   const alone = adopt(one, { FAKE_TOKENS_EACH: '9000' });
-  assert.equal(alone.asked.length, 1);
-  assert.match(alone.out, /^ {2}not proposed for 1 memory of global \(m1\), kept as it is — the answer was cut off at 8192 tokens$/m);
+  assert.deepEqual(alone.shownIn.map((shown) => shown.length), [3, 2, 1, 1, 1]);
+  assert.deepEqual(alone.out.match(/^ {2}not proposed for .*$/gm), ['  not proposed for 3 memories of global (m1…m3), kept as they are — alone, the answer was cut off at 2176 tokens']);
+});
+
+test('what the model is asked is terse: thinking turned down, a limit to the size of the call, and no field an entry does not need — a memory kept without a sentence keeps its words, unless they are no sentence to keep', () => {
+  const s = home();
+  const long = `slate has a deploy script that ${'must be run from the repository root and '.repeat(5)}never from a subfolder`;
+  const ids = seed(s, 'project:slate', ['the staging database listens on port 5433', long, fact(3)]);
+  const table = join(s.root, 'answers.json');
+  // Three entries as a model in a hurry writes them: no sentence; none where one was needed; one too long to store.
+  const wordy = `The ${'very '.repeat(45)}slow cache of service 3 needs a restart after its config changes.`;
+  writeFileSync(table, JSON.stringify({ byId: { [ids[0]]: { id: ids[0], action: 'fact', topic: 'staging-port' }, [ids[1]]: { id: ids[1], action: 'rule', topic: 'deploy-script' }, [ids[2]]: { id: ids[2], action: 'fact', topic: 'cache-restart', sentence: wordy } }, extra: [] }));
+  const { out, asked, shownIn, plan } = adopt(s, { FAKE_ANSWERS: table });
+  assert.ok(asked.every((r) => r.effort === 'low'), 'sorting is asked at the lowest effort: the thinking was nine tenths of an answer');
+  assert.ok(asked.every((r, i) => r.max_tokens === limitFor(shownIn[i].length)));
+  const entry = asked[0].schema.properties.memories.items;
+  assert.deepEqual(entry.required, ['id', 'action'], 'nothing else must be written');
+  assert.match(asked[0].system, /Leave out every field its action does not call for/);
+  // A model does not count characters: it is asked for well under what may be stored, and told by how much it was over.
+  assert.match(asked[0].system, /twenty-five words at most \(under 160 characters\)/);
+  assert.match(entry.properties.sentence.description, /under 160 characters/);
+  // Kept with no sentence: its words stay, letter for letter, and it is not counted as reworded.
+  assert.match(plan, new RegExp(`^keep m${ids[0]} fact staging-port \\| the staging database listens on port 5433$`, 'm'));
+  assert.match(out, /\(0 reworded into one clean sentence/);
+  // A sentence too long to store, for a memory that reads well as it is: its own words stay, and nothing is asked again for it.
+  assert.match(plan, new RegExp(`^keep m${ids[2]} fact cache-restart \\| slate trap number 3: `, 'm'));
+  // What is no sentence as it stands is marked so in what the model is shown — it is not left to count characters —
+  assert.match(asked[0].prompt, new RegExp(`^\\[m${ids[1]}\\] \\(derived · fact · said \\S+ · never used · needs a sentence\\) slate has a deploy script`, 'm'));
+  assert.match(asked[0].prompt, new RegExp(`^\\[m${ids[0]}\\] \\(derived · fact · said \\S+ · never used\\) the staging`, 'm'));
+  // — and without one it is asked for again, and alone; still without one, it is said and kept as it is.
+  const tooLong = home();
+  const [needy] = seed(tooLong, 'project:slate', [long]);
+  writeFileSync(table, JSON.stringify({ byId: { [needy]: { id: needy, action: 'rule', topic: 'deploy-script', sentence: wordy } }, extra: [] }));
+  assert.match(adopt(tooLong, { FAKE_ANSWERS: table }).asked[1].prompt, new RegExp(`- m${needy}: the sentence is over 200 characters — a memory is one sentence \\(it was ${wordy.length}: say it in twenty-five words\\)`));
+  assert.match(asked.find((r) => r.prompt.includes('Your last answer was refused')).prompt, new RegExp(`- m${ids[1]} is kept without a sentence, and as it stands the sentence is over 200 characters`));
+  assert.match(out, new RegExp(`^ {2}not proposed for 1 memory of slate \\(m${ids[1]}\\), kept as it is — alone, the answer was refused: m${ids[1]} is kept without a sentence`, 'm'));
+  assert.match(plan, new RegExp(`^keep m${ids[0]} fact staging-port \\|`, 'm'), 'the rest of its call is not lost with it');
 });
 
 test('the price said before the first call is the most the run can spend — "at most $X", counted from the calls planned and the halvings allowed, each answer at the limit — and a model that bills every answer at the limit spends no more', () => {
-  for (const env of [{ FAKE_AT_CAP: '1' }, { FAKE_AT_CAP: '1', FAKE_TOKENS_EACH: '3000' }, {}]) {
+  for (const env of [{ FAKE_AT_CAP: '1' }, { FAKE_AT_CAP: '1', FAKE_TOKENS_EACH: '1500' }, { FAKE_AT_CAP: '1', FAKE_TOKENS_EACH: '9000' }, {}]) {
     const s = home();
     seed(s, 'project:slate', Array.from({ length: 78 }, (_, i) => fact(i)));
     seed(s, 'global', Array.from({ length: 49 }, (_, i) => `a global fact number ${i} about the laptop and its ${i} monitors`));
     const { out, asked } = adopt(s, env);
-    const said = /^asking \S+ to read 127 memories in (\d+) calls — likely about \$(\d+\.\d\d), at most \$(\d+\.\d\d) \(up to (\d+) calls, should answers have to be asked again\); nothing is changed by this$/m.exec(out);
+    const said = /^asking \S+ to read 127 memories in (\d+) calls — likely about \$(\d+\.\d\d), at most \$(\d+\.\d\d) \(up to (\d+) calls, were every answer to be asked again, in halves, down to one memory\); nothing is changed by this$/m.exec(out);
     assert.ok(said, out.split('\n')[0]);
     const spent = Number(/^spent: [\d,]+ tokens in, [\d,]+ out, \$(\d+\.\d+)$/m.exec(out)[1]);
     assert.ok(spent > 0 && spent <= Number(said[3]), `spent $${spent}, said at most $${said[3]} (${JSON.stringify(env)})`);
@@ -122,7 +171,7 @@ test('the caps are held after the sorting, by kind, and only on what was judged:
 
   // The model answers nothing it is asked: nobody judged these, and none is put away for being the least used.
   const unjudged = adopt(s, { FAKE_TOKENS_EACH: '9000' });
-  assert.match(unjudged.out, /not proposed for/);
+  assert.match(unjudged.out, /^ {2}not proposed for 52 memories of slate \(m1…m52\), kept as they are — alone, the answer was cut off at 2176 tokens$/m);
   assert.equal(unjudged.plan.match(/^archive m\d+ /gm), null);
   assert.match(unjudged.out, /^ {2}archived by the caps 0$|merge 0 · drop 0 · archived by the caps 0$/m);
   assert.match(unjudged.out, /^ {2}over a cap: slate keeps 52 facts, over the 50 a scope holds: 52 of them were given no proposal, and nothing is put away unjudged — sumo memory adopt again, or archive lines by hand$/m);
