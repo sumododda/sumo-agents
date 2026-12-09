@@ -73,10 +73,15 @@ test('a scout\'s job is put to the router as reading, a worker\'s and a reviewer
       assert.match(scout.system, /routine \(finding, tracing, listing, describing or summarizing code/);
       assert.match(scout.system, /hard \(it must judge: an audit/);
       assert.doesNotMatch(scout.system, /deep security review/);
+      // With no scorecard the router chooses, and is the one that adds what risky and the record ask for; a scout's work is never made hard.
+      assert.match(scout.system, /risky: true only when a mistake would be costly and hard to notice or undo, because what it must judge is /);
+      assert.match(scout.system, /judged together\. risky raises the effort one step \(low, medium, high, xhigh, max\)\. History lists only .* go above them\.$/);
       assert.match(scout.prompt, /^role: scout\nproject: simba/);
       for (const agent of ['worker', 'reviewer']) {
         const other = await saw(agent);
         assert.match(other.system, /^You assign a coding job/, agent);
+        assert.match(other.system, /risky raises the effort one step \(low, medium, high, xhigh, max\) and makes a routine job hard\. History lists only .* go above them\.$/, agent);
+        assert.doesNotMatch(other.system, /You only sort/, agent);
         assert.equal(other.schema === undefined || JSON.stringify(other.schema) === JSON.stringify(scout.schema), true, 'the grammar is the same for every role');
       }
     } finally {

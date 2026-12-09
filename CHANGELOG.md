@@ -278,6 +278,15 @@ What each release changed for you. The commit of each version has the full detai
   everything under `jobs` is read-only to the shell and asked about by the editor, there or not — all but the
   worktree a job was given, and only to that job — and so is every copy of the database beside it and the folder
   Cursor's agents run in.
+- **Routing no longer calls most work hard and risky.** With a scorecard, the model that sorts a job was told that risky
+  work is harder and to go above what had failed, and code then raised the route for the same reasons again; "risky"
+  meant anything near security, money or concurrency. On the owner's last 40 jobs 28 went to opus at high effort. Now
+  the sorter is told what each word tests — hard is the reasoning the work asks for, not how much the product matters;
+  risky is a mistake that is costly and hard to notice or undo; a surface is what the job itself changes — and that
+  most jobs are routine, and code alone adds what risky calls for. The same 40 give 17–18 to opus at high: the auth
+  audits, the credential and migration work and their reviews stay there, while screens, read-only views, fixes for
+  listed review findings and their reviews go to sonnet. Fewer jobs are called risky, so fewer are reviewed unasked
+  (`jobs.review`). Turns on auto are sorted as before.
 
 ## 0.9.0 — 2026-11-30
 
