@@ -41,6 +41,9 @@ The workflows are checked with [zizmor](https://docs.zizmor.sh) at its strictest
 ## Known limits
 
 - **macOS only, for the sandbox.** Elsewhere the shell writes wherever you can, and the first command says so.
+- **A picture is not redacted.** Redaction reads text. A picture the model views in a file — or one you paste — goes
+  to the model as it is: a screenshot that shows a key shows it to the model. The paths the guard keeps from being
+  viewed are kept all the same, whatever is in them.
 - **Nothing is captured from another harness, and the guarantees are for sumo's own chat and jobs.** Sumo hears
   only what you say in its chat: there is no `sumo hook`, and nothing said in Claude Code or any other tool reaches
   the journal. A `sumo` command such a tool's model runs is still taken for the model's: every save is held for

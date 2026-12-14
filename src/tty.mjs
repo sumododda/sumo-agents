@@ -1023,7 +1023,8 @@ export function toolView(call, result = null, { full = false, cwd = null } = {})
   // What `/diff` counted and did not draw (`said`): the counts beside the name, the reason under it.
   if (result.said) return { title, detail, stat: result.stat, lines: [{ text: result.said, tone: 'dim' }] };
   const added = (text) => toned(text, 'add').map((l) => ({ ...l, text: `+ ${l.text}` }));
-  if (input.command === 'view') return { title, detail, lines: full ? toned(result.content, 'plain') : count(result.content) };
+  // A picture is said as what it is: it has no lines to count.
+  if (input.command === 'view') return { title, detail, lines: full ? toned(result.content, 'plain') : result.picture ? [{ text: result.content, tone: 'dim' }] : count(result.content) };
   // A new file is shown by its top, as what came: what was written is what is checked first.
   if (input.command === 'create') {
     const text = String(input.file_text ?? '').replace(/\n$/, '');

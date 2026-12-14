@@ -2,6 +2,18 @@
 
 What each release changed for you. The commit of each version has the full detail.
 
+## 0.10.1 — 2026-12-14
+
+- **Sumo can look at a picture in a file.** Viewing a PNG, JPEG, GIF or WebP — a screenshot it took, a page it
+  rendered, a chart it drew — now shows the model the picture; before, every picture was "a binary file, not shown",
+  and it could only see the ones you pasted. Told by the file's first bytes, not its name. The screen says what it
+  was (`PNG picture, 1645×2400 px, 245 KB`). In the chat and in jobs, on Claude and on Cursor. A picture the API
+  would refuse is not sent, and the model is told what to do instead: a side over 3000 px or more than 10 MB encoded
+  (make a smaller copy with `sips`, or cut it in parts), a file cut short, or a conversation that already holds 80.
+  One the API refuses all the same is taken out of the request and said in words, so the conversation goes on. As
+  with pictures you paste, they are not kept when a session is saved — and a picture's pixels are not read for
+  secrets: what is redacted is text.
+
 ## 0.10.0 — 2026-12-09
 
 - **The suite runs once.** A pull request runs it; a merge to main and a release no longer run the same suite again on

@@ -19,12 +19,13 @@ const READ_MAX_BYTES = 1024 * 1024;
 /**
  * A plain file's text, judged and read through one descriptor, so what is read is what was judged — or null when it
  * is not a plain file (a FIFO is opened without waiting on a writer) or is over `maxBytes`. Throws when it cannot be opened.
+ * With `encoding` null, its bytes.
  */
-export function readPlainFile(path, maxBytes = Infinity) {
+export function readPlainFile(path, maxBytes = Infinity, encoding = 'utf8') {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
-    return stat.isFile() && stat.size <= maxBytes ? readFileSync(fd, 'utf8') : null;
+    return stat.isFile() && stat.size <= maxBytes ? readFileSync(fd, encoding) : null;
   } finally {
     closeSync(fd);
   }

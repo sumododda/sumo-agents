@@ -271,7 +271,7 @@ export function jobPrinter(write, s, { width = 98, clean = (text) => text, cwd =
     onRevive: () => write(`  ${s.dim('showing life again')}\n`),
     onResult: (call, result) => {
       // The line that says how it went, as the chat's screen would show it: what a command printed first, a read's size, an edit's first change.
-      const first = toolView(call, { content: String(result.content ?? ''), isError: Boolean(result.isError), edit: result.edit }, { cwd: at() }).lines[0]?.text ?? '';
+      const first = toolView(call, { content: String(result.content ?? ''), isError: Boolean(result.isError), edit: result.edit, picture: result.picture }, { cwd: at() }).lines[0]?.text ?? '';
       // A failure has its mark: the record is written without colour, so the colour alone would say nothing.
       write(`    ⎿  ${result.isError ? `${s.red('✗')} ` : ''}${s.dim(clean(first).slice(0, 160))}\n`);
     },

@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, extname, join, relative, resolve, sep } f
 import { CREDENTIAL_NAMES } from './auth.mjs';
 import { COMMAND_MAX, guardAsk, guardCommand, guardPath, judgedText } from './guard.mjs';
 import { paths, SELF } from './paths.mjs';
+import { MAX_IMAGE_BYTES, MAX_PICTURE_SIDE, pictureOf } from './images.mjs';
 import { readPlainFile } from './scan.mjs';
 import { redact, redactLong } from './redact.mjs';
 import { blockedWrite, closedPlaces, gitMistrust, guardedPlaces, guardedWhy, HOME_KEPT, openedPatterns, openedWhy, ownGit, pinOpened, readOnlyPatterns, readOnlyPlaces, sandboxWrap, unsandboxable, writablePlaces } from './sandbox.mjs';
@@ -1325,9 +1326,34 @@ const BINARY_PROBE_BYTES = 8192;
 /** The most a view reads: it shows a few hundred lines, and a file past this is looked at in parts, in the shell. */
 const VIEW_MAX_BYTES = 64 * 1024 * 1024;
 
+/** The long side a picture is made smaller to: what the newest models read whole; more is scaled down by the API anyway. */
+const PICTURE_LONG_SIDE = 2576;
+
+/** A file's size as a person reads it. */
+const sized = (bytes) => (bytes < 1024 ? `${bytes} bytes` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+/**
+ * A picture viewed: said in words and marked one (`picture`), with its bytes beside them (`images`) for the loop to hand the model as a picture. One the
+ * API would refuse is said instead, with what makes it one it takes — a refused picture would be refused again with every
+ * later request, since it stays in the conversation.
+ */
+function viewPicture(path, bytes, { mediaType, width, height, encoded }) {
+  const kind = `${mediaType.slice('image/'.length).toUpperCase()} picture`;
+  const smaller = `make a smaller copy in the shell and view that — sips -Z ${PICTURE_LONG_SIDE} <the file> --out <a new file> — or cut it in parts`;
+  if (width === 0 || height === 0) return result(`${path} is a ${kind} whose size cannot be read — not shown: it is cut short or damaged; \`file\` says more`, true);
+  if (width > MAX_PICTURE_SIDE || height > MAX_PICTURE_SIDE) return result(`${path} is a ${kind} of ${width}×${height} px — not shown: a side over ${MAX_PICTURE_SIDE} px is refused once a conversation holds many pictures; ${smaller}`, true);
+  if (encoded > MAX_IMAGE_BYTES) return result(`${path} is a ${kind} of ${(encoded / 1e6).toFixed(1)} MB once encoded — not shown: the API takes ${MAX_IMAGE_BYTES / 1e6} MB; ${smaller}`, true);
+  const what = `${kind}, ${width}×${height} px`;
+  // To the model its size to the byte: a picture made again and viewed again is then another answer, not the same call going round.
+  return { ...result(`${path} is a ${what}, ${bytes.length.toLocaleString('en-US')} bytes — shown with this answer`), shown: `${what}, ${sized(bytes.length)}`, picture: true, images: [{ mediaType, data: bytes.toString('base64') }] };
+}
+
 function view(path, range) {
   // Judged and read through one descriptor that never waits: a FIFO or a device is said to be one, never read.
-  const text = readPlainFile(path, VIEW_MAX_BYTES);
+  const bytes = readPlainFile(path, VIEW_MAX_BYTES, null);
+  const picture = bytes && pictureOf(bytes);
+  if (picture) return viewPicture(path, bytes, picture);
+  const text = bytes?.toString('utf8') ?? null;
   if (text === null) {
     const stat = statSync(path);
     if (stat.isDirectory()) return result(cap(readdirSync(path).join('\n')));

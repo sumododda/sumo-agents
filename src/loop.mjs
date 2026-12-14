@@ -459,6 +459,51 @@ const pause = (ms, signal) =>
     signal?.addEventListener('abort', stop, { once: true });
   });
 
+/**
+ * The most pictures the answers to a conversation's calls come to hold: a request takes a hundred in all, and the ones the
+ * user pastes are theirs to send. A picture stays in the conversation, so one too many would be refused with every request after it.
+ */
+export const PICTURES_MAX = 80;
+const isPicture = (block) => block?.type === 'image';
+const picturesIn = (messages) =>
+  messages.reduce((sum, m) => sum + (Array.isArray(m.content) ? m.content.reduce((n, b) => n + (isPicture(b) ? 1 : b.type === 'tool_result' && Array.isArray(b.content) ? b.content.filter(isPicture).length : 0), 0) : 0), 0);
+const tooManyPictures = (held) => `\n(not shown after all: this conversation already holds ${held} pictures, and a request takes few more — say what you need from this one in words, or read it another way in the shell)`;
+/** Said in place of a picture the API refused, in the answer it came with: never sent, so nothing of the conversation is changed by it. */
+const pictureRefused = (why) => `(the API refused this picture, so it is not shown: ${why} — do not view it again as it is)`;
+
+/**
+ * Answers as they join the conversation: one whose tool had a picture to show (`pictures`, by call) carries it after its
+ * words, as the API takes one inside an answer. Done last, so everything that reads or adds to an answer before reads words.
+ */
+export function withPictures(results, pictures, messages) {
+  if (pictures.size === 0) return results;
+  let held = picturesIn(messages);
+  return results.map((r) => {
+    const images = pictures.get(r.tool_use_id);
+    pictures.delete(r.tool_use_id);
+    if (!images || r.is_error || typeof r.content !== 'string') return r;
+    if (held + images.length > PICTURES_MAX) return { ...r, content: `${r.content}${tooManyPictures(held)}` };
+    held += images.length;
+    return { ...r, content: [{ type: 'text', text: r.content }, ...images.map(({ mediaType, data }) => ({ type: 'image', source: { type: 'base64', media_type: mediaType, data } }))] };
+  });
+}
+
+/**
+ * The pictures of the last message's answers put into words, when a request was refused over one: true when there were any.
+ * That message has never been accepted, so this edits nothing the model was told; without it the picture would fail every request to come.
+ */
+function withoutPictures(messages, why) {
+  const last = messages.at(-1);
+  if (last?.role !== 'user' || !Array.isArray(last.content)) return false;
+  let taken = false;
+  last.content = last.content.map((b) => {
+    if (b.type !== 'tool_result' || !Array.isArray(b.content) || !b.content.some(isPicture)) return b;
+    taken = true;
+    return { ...b, content: b.content.map((c) => (isPicture(c) ? { type: 'text', text: pictureRefused(why) } : c)) };
+  });
+  return taken;
+}
+
 /** One tool call and its answer as one string, so a call made again with the same answer is seen to be the same. */
 const sameAs = (call, result) => `${call.name}\n${JSON.stringify(call.input ?? {})}\n${result.content}`;
 /**
@@ -653,6 +698,8 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
   let stop = 'max_turns';
   /** Whether a reply was already cut off inside a tool call and the conversation went on: once a run. */
   let cutShort = false;
+  // The pictures a round's calls viewed, by call, until their answers join the conversation.
+  const pictures = new Map();
   /** What the API said with a refusal: the category, when it gave one. */
   let stopDetail = null;
   let text = '';
@@ -762,6 +809,13 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
           if (await pause(delayMs, signal)) return interrupted();
           continue;
         }
+        // Refused over a picture a call just viewed (cut short, or of a kind it will not read): sent again with that said in its place.
+        // Once at most for a round: the pictures are gone from it after this.
+        if (cause?.status === 400 && /image/i.test(why) && withoutPictures(params.messages, why)) {
+          log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: ${why} — sent again without the picture`);
+          markTail(params.messages);
+          continue;
+        }
         // A conversation the model no longer takes whole is summarized, once, and sent again from the summary; refused again, the run ends as any error ends it.
         if (compact && overflowed(cause) && !shedForLength) {
           shedForLength = true;
@@ -847,7 +901,10 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
         // A call that is not answered makes the next request invalid; a failure is an answer.
         out = { content: `the tool failed: ${cause.message}`, isError: true };
       }
-      onResult?.(call, out);
+      // A picture's bytes are the conversation's alone: whoever draws or keeps the answer is handed its words.
+      const { images = null, ...told } = out;
+      onResult?.(call, images ? told : out);
+      if (images?.length > 0) pictures.set(call.id, images);
       return { type: 'tool_result', tool_use_id: call.id, content: out.content, is_error: Boolean(out.isError) };
     };
     // Calls that may overlap (delegated jobs) all start now; the rest run one at a time, in order, beside them.
@@ -855,22 +912,24 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     const pending = [];
     for (const call of calls) pending.push(started.get(call.id) ?? (await answer(call)));
     const results = await Promise.all(pending);
+    // A picture a call viewed joins its answer where the answer joins the conversation.
+    const joined = () => withPictures(results, pictures, params.messages);
     if (signal?.aborted) {
-      params.messages.push({ role: 'user', content: results });
+      params.messages.push({ role: 'user', content: joined() });
       stop = 'interrupted';
       break;
     }
     // What the conversation was for is over — a job closed itself with `finish`, or stopped on a question with `ask`: nothing more is
     // sent. A request more would only buy the model's goodbye, and after `ask` it went on working while the user was still being asked.
     if (closed?.()) {
-      params.messages.push({ role: 'user', content: results });
+      params.messages.push({ role: 'user', content: joined() });
       stop = 'closed';
       break;
     }
     // The advisor asked again and again is the same, and its tool cannot be taken away: the model is told so once, and then stopped.
     const marked = watch.mark(calls, results);
     if (marked.looping || advisor.asked >= ADVISOR_STOP_AT || marked.declined) {
-      params.messages.push({ role: 'user', content: results });
+      params.messages.push({ role: 'user', content: joined() });
       stop = marked.looping ? 'loop' : marked.declined ? 'declined' : 'advisor';
       if (marked.looping && marked.waiting) stopDetail = 'waiting';
       break;
@@ -880,7 +939,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     if (enough.length > 0) advisor.told = true;
     const notes = watch.notes(turns, costSoFar);
     if (watch.toldLast) toldLast = true;
-    params.messages.push({ role: 'user', content: [...results, ...heard(), ...enough, ...notes] });
+    params.messages.push({ role: 'user', content: [...joined(), ...heard(), ...enough, ...notes] });
 
     // What the caller keeps in the model's view — a job's plan, from runJob — goes last with these results, when it has something to say.
     const reminder = watch.reminder(turns);
