@@ -581,6 +581,40 @@ const EMPTY_FS = { tree: 'empty' };
  * Cursor as the SDK keeps it: an agent is stored under the folder it was made in, and a resume from another folder finds none
  * (`sdk-state-root.ts`: the store is named by a hash of `local.cwd`). Every create, resume and send is recorded in `seen`.
  */
+test('a picture in a file, viewed on Cursor, goes back to Cursor as a picture and joins the conversation inside the answer to its call', async () => {
+  await withHome(freshHome(), KEY, async () => {
+    const db = openDb();
+    try {
+      const root = mkdtempSync(join(tmpdir(), 'sumo-agents-cursor-picture-'));
+      const bytes = Buffer.alloc(33);
+      Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+      bytes.writeUInt32BE(800, 16);
+      bytes.writeUInt32BE(600, 20);
+      writeFileSync(join(root, 'page.png'), bytes);
+      let back = null;
+      const { sdk } = fakeCursor([
+        async function* ({ tools }) {
+          back = await tools.str_replace_based_edit_tool.execute({ command: 'view', path: 'page.png' }, { toolCallId: 'c1' });
+          yield said('seen');
+        },
+      ]);
+      const drawn = [];
+      const params = { model: 'composer-2.5', system: [], messages: [{ role: 'user', content: 'go' }], tools: [EDITOR_TOOL] };
+      await converseCursor(db, params, { ctx: { cwd: root, roots: [root], env: { PATH: process.env.PATH } }, ledger: { kind: 'worker' }, onResult: (_call, result) => drawn.push(result), now: () => NOW, sdk });
+      assert.equal(back.content[0].type, 'text');
+      assert.match(back.content[0].text, /page\.png is a PNG picture, 800×600 px/);
+      assert.deepEqual(back.content[1], { type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' });
+      const answer = params.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).find((b) => b.type === 'tool_result');
+      assert.deepEqual(answer.content.map((b) => b.type), ['text', 'image']);
+      assert.equal(answer.content[1].source.data, bytes.toString('base64'));
+      assert.equal(drawn[0].picture, true);
+      assert.equal(drawn[0].images, undefined);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 function cursorStore(script) {
   const seen = { created: [], resumed: [], sent: [], cancelled: 0 };
   const stores = new Map();

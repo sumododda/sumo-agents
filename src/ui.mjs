@@ -1414,7 +1414,7 @@ function App({ session, events, messages, cwd, block, opening, logo, clipboard, 
    * anything that goes on the screen first puts them there, as the row they make. The log keeps every one of them.
    */
   state.reads ??= [];
-  const isRead = (entry) => entry.kind === 'tool' && entry.call.name === EDITOR_TOOL.name && entry.call.input?.command === 'view' && !entry.result.isError && !entry.started?.length;
+  const isRead = (entry) => entry.kind === 'tool' && entry.call.name === EDITOR_TOOL.name && entry.call.input?.command === 'view' && !entry.result.isError && !entry.result.picture && !entry.started?.length;
   const readsDrawn = (reads) => {
     if (reads.length === 1) return drawn(reads[0]);
     // By the files' names: the row is a glance, and the paths, whole, are in Ctrl-O. Two of one name are told apart by their paths.

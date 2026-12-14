@@ -251,7 +251,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   const runSignal = signal ? AbortSignal.any([signal, own.signal]) : own.signal;
   // The loop's own watch, loaded when a run begins: loop.mjs imports this module, and an import back from here at load time
   // was a cycle the standalone binary's bundle spun on for ever, before any job could start.
-  const { heardFrom, roundWatch } = await import('./loop.mjs');
+  const { heardFrom, roundWatch, withPictures } = await import('./loop.mjs');
   const heard = () => heardFrom(inbox);
   const watch = roundWatch({ ctx, budget, clock, circling, remind, meter, now });
   const spent = () => (budget?.spent ?? 0) + totals.costUsd;
@@ -316,7 +316,8 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     } catch (cause) {
       out = { content: `the tool failed: ${cause.message}`, isError: true };
     }
-    onResult?.(call, out);
+    const { images = null, ...told } = out;
+    onResult?.(call, images ? told : out);
     const results = [{ type: 'tool_result', tool_use_id: call.id, content: out.content, is_error: Boolean(out.isError) }];
     const marked = watch.mark([call], results);
     let after = [];
@@ -336,11 +337,13 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     }
     // The call and what came back join the conversation as a call on Claude does, so a turn on Claude after this one
     // knows what was done and read — told only the reply, Claude once denied having made the file Composer made.
+    // A picture the call viewed rides in its answer, to Cursor as into the conversation.
+    const [joined] = withPictures(results, new Map(images?.length > 0 ? [[call.id, images]] : []), params.messages);
     params.messages.push(
       { role: 'assistant', content: [{ type: 'tool_use', id: call.id, name: call.name, input: call.input }] },
-      { role: 'user', content: [...results, ...after] },
+      { role: 'user', content: [joined, ...after] },
     );
-    return { content: [...forCursor(results[0].content), ...after], isError: results[0].is_error };
+    return { content: [...forCursor(joined.content), ...after], isError: joined.is_error };
   };
 
   // Sumo's tools, one at a time as on Claude: Cursor may send several at once, and two edits racing over one file is no answer.
