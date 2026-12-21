@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cursorKeyIn, cursorSelection, modelId } from './catalog.mjs';
+import { registerDbCredentials } from './db.mjs';
 import { isMcpTool, runMcpTool } from './mcp.mjs';
 import { costOf, logRun, usageOf } from './model.mjs';
 import { paths } from './paths.mjs';
-import { BASH_TOOL, EDITOR_TOOL, runTool } from './tools.mjs';
+import { functionToolSchemas, runTool } from './tools.mjs';
 import { WEB_FETCH_TOOL, WEB_SEARCH_TOOL } from './web.mjs';
 
 /**
@@ -42,43 +43,6 @@ const cursorTools = (params) => [
   ...((params.tools ?? []).some((t) => t.name === WEB_FETCH_TOOL.name) ? ['webFetch'] : []),
   'mcp',
 ];
-
-/** What Sumo's two Anthropic-defined tools take, written out for a model that was never told: the bash and editor schemas. */
-const BASH_SCHEMA = {
-  description:
-    'Run a shell command in the project folder and get what it printed. The shell keeps its state between calls; restart: true starts a fresh one. ' +
-    'A command gets 9 minutes, 2 of them silent: `timeout N` in front (seconds, 1800 at most) gives one command longer to run and to be silent; a trailing `&` runs it in the background, with a log.',
-  inputSchema: { type: 'object', properties: { command: { type: 'string' }, restart: { type: 'boolean' } } },
-};
-const EDITOR_SCHEMA = {
-  description:
-    'View or change a file. view: a file with its line numbers (view_range [first, last] for part of it) or a folder\'s files. create: a new file ' +
-    'of file_text. str_replace: replace old_str, which must occur exactly once, with new_str. insert: new_str after line insert_line (0 for the top).',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      command: { type: 'string', enum: ['view', 'create', 'str_replace', 'insert'] },
-      path: { type: 'string' },
-      file_text: { type: 'string' },
-      old_str: { type: 'string' },
-      new_str: { type: 'string' },
-      insert_line: { type: 'integer' },
-      view_range: { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 },
-    },
-    required: ['command', 'path'],
-  },
-};
-
-/** The request's tools as Cursor takes them, by name: Sumo's own with their schemas; the API's server tools (search, the tool finder, the advisor) are left out. */
-function toolsOf(params) {
-  const wanted = {};
-  for (const tool of params.tools ?? []) {
-    if (tool.name === BASH_TOOL.name) wanted[tool.name] = BASH_SCHEMA;
-    else if (tool.name === EDITOR_TOOL.name) wanted[tool.name] = EDITOR_SCHEMA;
-    else if (tool.input_schema) wanted[tool.name] = { description: tool.description ?? '', inputSchema: tool.input_schema };
-  }
-  return wanted;
-}
 
 /**
  * The model as Cursor takes it: its id, the standard variant, and the effort where the model takes one — the nearest it has at
@@ -312,6 +276,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
     onTool?.(call);
     let out;
     try {
+      registerDbCredentials(db);
       out = (await beforeTool?.(call, { signal: runSignal })) ?? (isMcpTool(call.name) ? await runMcpTool(call, { signal: runSignal, spill: ctx?.spill }) : await runTool(call, ctx, { signal: runSignal, onOutput: onOutput && ((chunk) => onOutput(call, chunk)) }));
     } catch (cause) {
       out = { content: `the tool failed: ${cause.message}`, isError: true };
@@ -351,7 +316,7 @@ export async function converseCursor(db, params, { ctx, ledger, beforeTool = nul
   let queue = Promise.resolve();
   const working = new Set();
   const customTools = Object.fromEntries(
-    Object.entries(toolsOf(params)).map(([name, { description, inputSchema }]) => [
+    Object.entries(functionToolSchemas(params)).map(([name, { description, inputSchema }]) => [
       name,
       {
         description,

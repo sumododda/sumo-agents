@@ -551,18 +551,22 @@ let current = null;
 
 export async function mcpReady() {
   const home = paths().home;
-  if (current?.home === home) return current.promise;
-  const entry = { home, promise: null, registry: null };
+  if (current?.home === home && current.credentialCount === CREDENTIAL_NAMES.length) return current.promise;
+  const previous = current;
+  const entry = { home, credentialCount: CREDENTIAL_NAMES.length, promise: null, registry: null };
   current = entry;
-  entry.promise = buildRegistry().then((registry) => {
+  entry.promise = (async () => {
+    // A server created before an endpoint's key was named could have inherited that key. Reconnect with the filtered environment.
+    if (previous) await (await previous.promise.catch(() => null))?.close();
+    const registry = await buildRegistry();
     entry.registry = registry;
     return registry;
-  });
+  })();
   return entry.promise;
 }
 
 /** The registry, once it is connected; null before that, and in a process that never asked for it. */
-const mcpNow = () => (current?.home === paths().home ? current.registry : null);
+const mcpNow = () => (current?.home === paths().home && current.credentialCount === CREDENTIAL_NAMES.length ? current.registry : null);
 
 export async function closeMcp() {
   const entry = current;
@@ -634,11 +638,11 @@ async function buildRegistry() {
     targetOf: (apiName) => targets.get(apiName) ?? null,
     missing,
     /** One line for the system prompt: which servers there are, how to find their tools, and that a call may be refused. */
-    describe() {
+    describe({ deferred = true } = {}) {
       if (tools.length === 0) return '';
       const count = (name) => sessions.get(name)?.tools.length ?? 0;
       const listed = names.filter((n) => count(n) > 0).map((n) => `${n} (${count(n)} tool${count(n) === 1 ? '' : 's'})`);
-      return `Tools from MCP servers, found with ${TOOL_SEARCH.name} (their names start with ${PREFIX}<server>${SEP}): ${listed.join(', ')}. A call may need the user's approval first; one they decline is final — do not call it again.`;
+      return `Tools from MCP servers${deferred ? `, found with ${TOOL_SEARCH.name}` : ''} (their names start with ${PREFIX}<server>${SEP}): ${listed.join(', ')}. A call may need the user's approval first; one they decline is final — do not call it again.`;
     },
     allowed: (apiName) => {
       const target = targets.get(apiName);

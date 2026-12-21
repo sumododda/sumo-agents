@@ -3,7 +3,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { createInterface } from 'node:readline';
 import { applyOps, legacyPick, turnOf } from './apply.mjs';
 import { card } from './card.mjs';
-import { allModels, cursorKeyIn, knownModel, laneOf, modelId, modelLines, usableJobModels } from './catalog.mjs';
+import { allModels, cursorKeyIn, endpointSpec, knownModel, laneOf, modelCredentialAvailable, modelId, modelLines, onModels, usableJobModels } from './catalog.mjs';
 import { getMeta, openDb } from './db.mjs';
 import { backup, damaged, exportJson, exportMarkdown, liveDatabase, purgeFromBackups, purgeRowFromBackups, restoreCandidate, restoreHint, restoreLines, restoreQuestion } from './export.mjs';
 import { resolveAnthropicCredential } from './auth.mjs';
@@ -18,11 +18,11 @@ import { adoptDue } from './dream.mjs';
 import { passLines as memoryPassLines, runMemoryPass } from './keeper.mjs';
 import { buildBundle, outcomeLines } from './scribe.mjs';
 import { searchAll } from './search.mjs';
-import { findSaved, journalEntry, taskEndedNudge } from './sessions.mjs';
+import { findSaved, journalEntry, loadState, taskEndedNudge } from './sessions.mjs';
 import { asks, clip, closest, LINE_ENDS, localDay, saysAs } from './text.mjs';
 import { heldBy } from './lock.mjs';
 import { paths, VERSION } from './paths.mjs';
-import { CHAT_EFFORTS, config, doctor, leftSpool, makePrivate, positiveInteger, reportOf, setup, uninstall, uninstallPlan, uninstallQuestion } from './setup.mjs';
+import { CHAT_EFFORTS, config, doctor, leftSpool, makePrivate, positiveInteger, reportOf, settingOf, setup, uninstall, uninstallPlan, uninstallQuestion } from './setup.mjs';
 import { colourEnabled, safeForTerminal, styles } from './tty.mjs';
 import { verdictLines } from './verify.mjs';
 
@@ -1177,8 +1177,13 @@ async function runJob(db, { args, flags }) {
       const open = jobs.getJob(db, id).queued ? jobs.afterOf(jobs.getJob(db, id)).map((dep) => jobs.standingOf(db, dep)).filter((s) => s.state === 'open') : [];
       if (open.length > 0) throw new Refusal(`j${id} is queued: ${open.map((s) => `j${s.id} is ${s.status}`).join(', ')} — it starts once ${open.length === 1 ? 'that has' : 'those have'} closed DONE: sumo job run j${open[0].by}`);
       // A job on a Cursor model is run with Cursor's key, and needs no other; one on Claude, with an Anthropic credential.
-      if (laneOf(jobs.getJob(db, id).model ?? '') === 'cursor') {
+      const jobModel = jobs.getJob(db, id).model ?? '';
+      if (laneOf(jobModel) === 'cursor') {
         if (!cursorKeyIn()) throw new NeedsCredential(`j${id} not started — it is routed to a Cursor model and this shell has no CURSOR_API_KEY: export it first`);
+      } else if (laneOf(jobModel) === 'openai') {
+        const spec = endpointSpec(jobModel, db);
+        if (!spec) throw new Refusal(`j${id} not started — ${jobModel} is no longer configured in sumo config`);
+        if (!modelCredentialAvailable(jobModel)) throw new NeedsCredential(`j${id} not started — export ${spec.keyEnv} in the shell that runs sumo`);
       } else if (!resolveAnthropicCredential()) {
         throw new NeedsCredential(`j${id} not started — this shell has no Anthropic credential. Inside the chat, the delegate tool runs it; in a terminal, export CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY first`);
       }
@@ -1598,11 +1603,22 @@ export async function main(argv) {
         if (!known.map(modelId).includes(flags.model)) knownModel(flags.model, ['auto'], known);
       }
       if (flags.effort !== undefined && !CHAT_EFFORTS.includes(flags.effort)) throw new UsageError(`no such effort "${flags.effort}" — one of: ${CHAT_EFFORTS.join(', ')}`);
-      if (!resolveAnthropicCredential()) throw new NeedsCredential('the chat needs an Anthropic credential — export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in this shell, then: sumo chat');
       const db = openDb();
       try {
         // A session that is not there to resume is said here too, before the screen.
-        if (resume !== null) findSaved(db, resume, { now: new Date().toISOString() });
+        const saved = resume === null ? null : loadState(findSaved(db, resume, { now: new Date().toISOString() }).id);
+        const available = onModels(db);
+        let selected = flags.model ?? saved?.model ?? settingOf(db, 'chat.model');
+        if (flags.model === undefined && saved === null && getMeta(db, 'config.chat.model') === null && !available.includes(selected)) {
+          selected = available.find((name) => laneOf(name) === 'openai') ?? selected;
+        }
+        if (laneOf(selected) === 'openai') {
+          const spec = endpointSpec(selected, db);
+          if (!spec) throw new UsageError(`${selected} is no longer configured in sumo config`);
+          if (!modelCredentialAvailable(selected)) throw new NeedsCredential(`the chat needs ${spec.keyEnv} — export it in the shell that runs sumo`);
+        } else if (!(selected === 'auto' && available.some((name) => laneOf(name) === 'openai')) && !resolveAnthropicCredential()) {
+          throw new NeedsCredential('the chat needs an Anthropic credential — export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in this shell, or choose a configured API endpoint in sumo config');
+        }
         const { chat } = await import('./chat.mjs');
         return await chat(db, { model: flags.model, effort: flags.effort, resume });
       } finally {

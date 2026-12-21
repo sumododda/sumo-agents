@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { anthropicClient, loadedSdk, loadSdk, resolveAnthropicCredential } from './auth.mjs';
-import { getMeta, setMeta } from './db.mjs';
+import { getMeta, setMeta, tx } from './db.mjs';
+import { endpointModelName, listEndpoints, mergeEndpointModels, OPENAI_PREFIX } from './endpoints.mjs';
 import { UsageError } from './memory.mjs';
 
 /**
@@ -39,8 +40,11 @@ const CURSOR_PREFIX = 'cursor/';
 export const modelId = (model) => MODEL_IDS[model] ?? CURSOR_MODELS[model]?.id ?? model;
 /** A model by the name Sumo calls it, from its name or its API id; any other is its own name. */
 export const modelName = (model) => NAMED.find((name) => name === model || modelId(name) === model) ?? model;
-/** Which way a model is run, by its name or its id: through the Anthropic API, or the Cursor SDK. */
-export const laneOf = (model) => (Object.hasOwn(CURSOR_MODELS, modelName(model)) || String(model).startsWith(CURSOR_PREFIX) ? 'cursor' : 'claude');
+/** Which way a model is run, by its name or id: a custom endpoint, the Cursor SDK or the Anthropic API. */
+export function laneOf(model) {
+  if (String(model).startsWith(OPENAI_PREFIX)) return 'openai';
+  return Object.hasOwn(CURSOR_MODELS, modelName(model)) || String(model).startsWith(CURSOR_PREFIX) ? 'cursor' : 'claude';
+}
 
 /**
  * US dollars per million tokens: input, output, and what a cache read costs relative to input — Sumo's own list, checked by
@@ -74,7 +78,7 @@ const LISTED_PRICES_KEY = 'models.prices';
  * effort, a ledger row's price, the job ladder's order. Every function here that takes the database reads them again first,
  * and a model is never run before one has (its switch is read): so they are never older than the database they came from.
  */
-const seen = { listed: { claude: [], cursor: [] }, prices: {}, ladder: null };
+const seen = { listed: { claude: [], cursor: [] }, endpoints: [], prices: {}, ladder: null };
 
 const readJson = (db, key, empty) => {
   try {
@@ -88,6 +92,7 @@ const readJson = (db, key, empty) => {
 export function readListing(db) {
   const listed = readJson(db, LISTED_KEY, {});
   seen.listed = { claude: Array.isArray(listed.claude) ? listed.claude : [], cursor: Array.isArray(listed.cursor) ? listed.cursor : [] };
+  seen.endpoints = listEndpoints(db);
   seen.prices = readJson(db, LISTED_PRICES_KEY, {});
   seen.ladder = null;
   return seen;
@@ -96,8 +101,28 @@ export function readListing(db) {
 const NAMED_IDS = new Set(MODELS.map((name) => MODEL_IDS[name]));
 const NAMED_CURSOR_IDS = new Set(Object.values(CURSOR_MODELS).map((m) => m.id));
 
+function endpointEntry(name) {
+  const rest = String(name).slice(OPENAI_PREFIX.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return null;
+  const endpoint = seen.endpoints.find((candidate) => candidate.slug === rest.slice(0, slash));
+  const model = endpoint?.models.find((candidate) => candidate.id === rest.slice(slash + 1));
+  return model ? { endpoint, model } : null;
+}
+
+/** The endpoint and raw model id to send to, kept apart from Sumo's identity for saved sessions and prices. */
+export function endpointSpec(name, db) {
+  if (db) readListing(db);
+  if (laneOf(name) !== 'openai') return null;
+  const entry = endpointEntry(name);
+  if (!entry) return null;
+  const { endpoint: { slug, baseUrl, keyEnv }, model: { id, capabilities, price = null, ok = true } } = entry;
+  return { slug, baseUrl, keyEnv, modelId: id, name, capabilities, price, ok };
+}
+
 /** The listing's entry for a model by its name, with its lane: what Discover heard of it. Null for one it never listed. */
 function entryOf(name) {
+  if (laneOf(name) === 'openai') return endpointEntry(name)?.model ?? null;
   if (laneOf(name) === 'cursor') {
     const id = Object.hasOwn(CURSOR_MODELS, name) ? CURSOR_MODELS[name].id : String(name).slice(CURSOR_PREFIX.length);
     return seen.listed.cursor.find((e) => e.id === id) ?? null;
@@ -127,7 +152,7 @@ export function pricesFrom(rows, models) {
     const p = r.pricing ?? {};
     if (!(p.input > 0 && p.output > 0)) continue;
     const price = { input: p.input, output: p.output, cacheRead: p.cache_read > 0 ? Math.min(1, p.cache_read / p.input) : 1 };
-    for (const model of models.filter((m) => plain(modelId(m)) === plain(r.id))) prices[model] ??= price;
+    for (const model of models.filter((m) => laneOf(m) !== 'openai' && plain(modelId(m)) === plain(r.id))) prices[model] ??= price;
   }
   return prices;
 }
@@ -162,18 +187,21 @@ export const pricesSummary = (result) => (result.ok ? `list prices for ${result.
 
 /** A model's price per million tokens: Sumo's own list first, then the scorecard's list price; null when neither has it. */
 export function listedPrice(model) {
+  if (laneOf(model) === 'openai') return endpointSpec(model)?.price ?? null;
   return PRICES[modelId(model)] ?? seen.prices[modelName(model)] ?? null;
 }
 
 /** Names sorted cheapest first by their output price, then input; the ones with no price after, Claude's then Cursor's, by name. */
 function sorted(names) {
   const key = (name) => listedPrice(name);
+  const laneOrder = { claude: 0, cursor: 1, openai: 2 };
   return [...names].sort((a, b) => {
     const [pa, pb] = [key(a), key(b)];
+    const tie = laneOrder[laneOf(a)] - laneOrder[laneOf(b)] || a.localeCompare(b);
     // On equal prices Claude's own before the same through Cursor, so a tie never goes to the twin.
-    if (pa && pb) return pa.output - pb.output || pa.input - pb.input || (laneOf(a) === laneOf(b) ? 0 : laneOf(a) === 'claude' ? -1 : 1) || a.localeCompare(b);
+    if (pa && pb) return pa.output - pb.output || pa.input - pb.input || tie;
     if (pa || pb) return pa ? -1 : 1;
-    return (laneOf(a) === laneOf(b) ? 0 : laneOf(a) === 'claude' ? -1 : 1) || a.localeCompare(b);
+    return tie;
   });
 }
 
@@ -182,7 +210,17 @@ export function allModels(db) {
   if (db) readListing(db);
   const claude = seen.listed.claude.filter((e) => !NAMED_IDS.has(e.id)).map((e) => e.id);
   const cursor = seen.listed.cursor.filter((e) => !NAMED_CURSOR_IDS.has(e.id)).map((e) => `${CURSOR_PREFIX}${e.id}`);
-  return sorted([...NAMED, ...claude, ...cursor]);
+  const endpoints = seen.endpoints.flatMap((endpoint) => endpoint.models.map((model) => endpointModelName(endpoint.slug, model.id)));
+  return sorted([...NAMED, ...claude, ...cursor, ...endpoints]);
+}
+
+/** A text-only endpoint can chat, while a coding job requires function calling. */
+export const supportsTools = (model) => laneOf(model) !== 'openai' || endpointSpec(model)?.capabilities.tools === true;
+
+/** A positive-priced endpoint needs usage counts for cost limits and for comparing actual costs. Explicitly free models do not. */
+export function priceKnown(model) {
+  const price = listedPrice(model);
+  return Boolean(price && (laneOf(model) !== 'openai' || (price.input === 0 && price.output === 0) || endpointSpec(model)?.capabilities.usage));
 }
 
 /**
@@ -190,7 +228,7 @@ export function allModels(db) {
  * weighs. A model with no price is run only when asked for by name: routing could not weigh it against the others, nor a
  * budget hold it.
  */
-export const modelLadder = (db) => allModels(db).filter((name) => listedPrice(name));
+export const modelLadder = (db) => allModels(db).filter((name) => priceKnown(name) && supportsTools(name));
 
 /** Where a model stands on the job ladder as last read, 0 the cheapest; -1 for one not on it. */
 export function ladderRank(model) {
@@ -212,7 +250,8 @@ export function effortsOf(model) {
   if (Object.hasOwn(CURSOR_MODELS, name)) return CURSOR_MODELS[name].efforts ?? null;
   const entry = entryOf(name);
   if (!entry) return laneOf(name) === 'claude' ? EFFORTS : null;
-  return entry.efforts?.length > 0 ? entry.efforts : null;
+  const efforts = laneOf(name) === 'openai' ? entry.capabilities.efforts : entry.efforts;
+  return efforts?.length > 0 ? efforts : null;
 }
 
 /**
@@ -229,6 +268,7 @@ export function effortOn(model, effort) {
 
 /** Whether two names are one model: the same API id, or one run through Cursor under the other's id (`cursor/claude-opus-5-5` is opus). */
 export function sameModel(a, b) {
+  if (laneOf(a) === 'openai' || laneOf(b) === 'openai') return a === b;
   const plain = (m) => modelId(m).replace(CURSOR_PREFIX, '');
   return plain(a) === plain(b);
 }
@@ -260,7 +300,17 @@ export function modelStates(db) {
   }
   // Claude's four are on until something is recorded; any other model is off until a Discover finds it answering.
   const fresh = (name) => (MODELS.includes(name) ? { on: true, note: 'not checked' } : { on: false, note: 'not discovered yet' });
-  return Object.fromEntries(allModels(db).map((name) => [name, stored[name] ? { on: stored[name].on !== false, note: stored[name].note ?? fresh(name).note } : fresh(name)]));
+  return Object.fromEntries(allModels(db).map((name) => {
+    const saved = stored[name];
+    if (laneOf(name) === 'openai') {
+      const model = entryOf(name);
+      // A failed check disables the model until it passes again. Its manual switch is still remembered for rediscovery.
+      const checked = { on: Boolean(model && model.ok !== false), note: model?.note ?? (model && model.ok !== false ? 'added' : 'check failed') };
+      const manual = saved && /^turned (on|off) /.test(saved.note ?? '') ? saved : null;
+      return [name, manual && (checked.on || !manual.on) ? manual : checked];
+    }
+    return [name, saved ? { on: saved.on !== false, note: saved.note ?? fresh(name).note } : fresh(name)];
+  }));
 }
 
 /**
@@ -268,22 +318,36 @@ export function modelStates(db) {
  * left it — off by hand stays off.
  */
 function writeStates(db, states) {
-  setMeta(db, STATE_KEY, JSON.stringify({ ...readJson(db, STATE_KEY, {}), ...states }));
+  tx(db, () => setMeta(db, STATE_KEY, JSON.stringify({ ...readJson(db, STATE_KEY, {}), ...states })));
 }
 
 /** The models the chat, the router and the passes may use, cheapest first: Claude's. */
 export function usableModels(db) {
   const states = modelStates(db);
+  if (seen.endpoints.length && !modelCredentialAvailable('haiku')) return [];
   return MODELS.filter((name) => states[name].on);
 }
 
 /** Whether this shell can run Cursor's models: they need CURSOR_API_KEY, and a switch left on by an earlier Discover does not. */
 export const cursorKeyIn = (env = process.env) => Boolean(env.CURSOR_API_KEY?.trim());
 
-/** The models that are on and can run in this shell — Cursor's only while it has CURSOR_API_KEY — cheapest first: what `/model` offers. */
+/** A key's name is kept in the endpoint registry; whether the key is present is checked in the running shell. */
+export function modelCredentialAvailable(name, env = process.env) {
+  if (laneOf(name) === 'cursor') return cursorKeyIn(env);
+  if (laneOf(name) === 'claude') return Boolean(resolveAnthropicCredential(env) || env.SUMO_AGENTS_MODEL_CMD);
+  const spec = endpointSpec(name);
+  return Boolean(spec && (!spec.keyEnv || env[spec.keyEnv]?.trim()));
+}
+
+/** Preserve the legacy Claude catalog when there are no custom endpoints; a home with endpoints can run without its key. */
+function availableHere(name, env) {
+  return (laneOf(name) === 'claude' && seen.endpoints.length === 0) || modelCredentialAvailable(name, env);
+}
+
+/** The models that are on and can run in this shell, cheapest first: what `/model` offers. */
 export function onModels(db, env = process.env) {
   const states = modelStates(db);
-  return allModels(db).filter((name) => states[name].on && (laneOf(name) === 'claude' || cursorKeyIn(env)));
+  return allModels(db).filter((name) => states[name].on && availableHere(name, env));
 }
 
 /**
@@ -293,6 +357,7 @@ export function onModels(db, env = process.env) {
  * switched on by hand, one listed before Discover kept this — is not asked a question it may answer with a 400.
  */
 function holdsSchema(name) {
+  if (laneOf(name) === 'openai') return endpointSpec(name)?.capabilities.schema === true;
   return MODELS.includes(name) || entryOf(name)?.schema === true;
 }
 
@@ -300,9 +365,8 @@ function holdsSchema(name) {
  * The models that can take a question with a schema'd answer outside any conversation (`callModel`), cheapest first: Claude's
  * that are on and known to hold an answer to a schema. One of Cursor's cannot: its SDK runs an agent, and holds an answer to none.
  */
-export function askableModels(db) {
-  const states = modelStates(db);
-  return allModels(db).filter((name) => states[name].on && laneOf(name) === 'claude' && holdsSchema(name));
+export function askableModels(db, env = process.env) {
+  return onModels(db, env).filter((name) => laneOf(name) !== 'cursor' && holdsSchema(name));
 }
 
 /**
@@ -313,6 +377,7 @@ export function unaskable(db, name) {
   if (laneOf(name) === 'cursor') return 'Cursor';
   const state = modelStates(db)[name];
   if (state && !holdsSchema(name)) return 'no schema';
+  if (state?.on && !availableHere(name, process.env)) return 'no key';
   return state?.on ? null : 'off';
 }
 
@@ -327,14 +392,14 @@ export const CHEAPEST = 'cheapest';
 export function pickedModel(db, key) {
   const can = askableModels(db);
   const stored = getMeta(db, `config.${key}`);
-  return can.includes(stored) ? stored : (can[0] ?? null);
+  return can.includes(stored) ? stored : (can.find((name) => laneOf(name) !== 'openai' || priceKnown(name)) ?? null);
 }
 
 /** What to do when no model can take such a question. */
 export const NONE_ASKABLE = 'no Claude model is on — turn one on under API models, on the settings page (sumo config)';
 
 /** The models a job or a chat turn may be routed to, weakest first: the ones on the job ladder (`modelLadder`) that are on and can run here. */
-export const usableJobModels = (db, env = process.env) => onModels(db, env).filter((name) => listedPrice(name));
+export const usableJobModels = (db, env = process.env) => onModels(db, env).filter((name) => priceKnown(name) && supportsTools(name));
 
 /** When the API was last asked which models it has, or null while it never was. */
 export const modelsChecked = (db) => getMeta(db, CHECKED_KEY);
@@ -348,7 +413,7 @@ export function knownModel(name, also = [], models = MODELS) {
  * Whether Sumo knows `name` now, or knew it once — a model a later Discover no longer lists keeps its switch — so its switch is
  * read before it runs. A model never listed (an API id a chat was started on) is passed on as it is.
  */
-export const switched = (db, name) => allModels(db).includes(name) || Object.hasOwn(readJson(db, STATE_KEY, {}), name);
+export const switched = (db, name) => laneOf(name) === 'openai' || allModels(db).includes(name) || Object.hasOwn(readJson(db, STATE_KEY, {}), name);
 
 /** Why `name` cannot be used right now, with the way out (`orElse` is another one), or null while it can. */
 export function offLine(db, name, orElse, env = process.env) {
@@ -357,6 +422,8 @@ export function offLine(db, name, orElse, env = process.env) {
   if (!state) return `${name} is not among the models Sumo knows now — API models › Discover, on the settings page (sumo config), lists them again${or}`;
   if (!state.on) return `${name} is off — turn it on under API models, on the settings page (sumo config)${or}`;
   if (laneOf(name) === 'cursor' && !cursorKeyIn(env)) return `${name} runs through Cursor, and this shell has no CURSOR_API_KEY — export it in the shell sumo starts from${or}`;
+  if (laneOf(name) === 'openai' && !modelCredentialAvailable(name, env)) return `${name} runs through endpoint ${endpointSpec(name)?.slug}, and this shell has no ${endpointSpec(name)?.keyEnv} — export it in the shell sumo starts from${or}`;
+  if (laneOf(name) === 'claude' && !availableHere(name, env)) return `${name} needs an Anthropic credential — export it in the shell sumo starts from${or}`;
   return null;
 }
 
@@ -369,10 +436,10 @@ export function assertOn(db, name, orElse) {
 /** Turns one model on or off by hand. */
 export function setModel(db, name, on, now = new Date().toISOString()) {
   knownModel(name, [], allModels(db));
-  const states = modelStates(db);
-  states[name] = { on, note: `turned ${on ? 'on' : 'off'} ${day(now)}` };
-  writeStates(db, states);
-  return states[name];
+  if (on && laneOf(name) === 'openai' && entryOf(name).ok === false) throw new UsageError(`${name} failed its model check — check it again before turning it on`);
+  const state = { on, note: `turned ${on ? 'on' : 'off'} ${day(now)}` };
+  writeStates(db, { [name]: state });
+  return state;
 }
 
 /**
@@ -386,7 +453,14 @@ export function modelLines(db, names = allModels(db), env = process.env) {
   // One of Cursor's left on by an earlier Discover does not run without the key: said, or it reads as a model routing may pick.
   const keyless = (name) => laneOf(name) === 'cursor' && states[name].on && !cursorKeyIn(env);
   const after = (name) => `${laneOf(name) === 'cursor' ? ' · through Cursor' : ''}${listedPrice(name) ? '' : ' · no price known'}${keyless(name) ? ' · no CURSOR_API_KEY in this shell: not run' : ''}`;
-  return names.map((name) => `${name.padEnd(width)} ${states[name].on ? 'on ' : 'off'}  ${what(name).padEnd(26)} ${states[name].note}${after(name)}`);
+  const endpointAfter = (name) => {
+    if (laneOf(name) !== 'openai') return '';
+    const spec = endpointSpec(name);
+    const lacks = [!spec.capabilities.tools && 'no tool calls', !spec.capabilities.schema && 'no schema', !spec.capabilities.usage && 'no usage counts'].filter(Boolean);
+    const missing = states[name].on && !modelCredentialAvailable(name, env) ? ` · no ${spec.keyEnv} in this shell: not run` : '';
+    return ` · through ${spec.slug}${lacks.length ? ` · ${lacks.join(', ')}` : ''}${missing}`;
+  };
+  return names.map((name) => `${name.padEnd(width)} ${states[name].on ? 'on ' : 'off'}  ${what(name).padEnd(26)} ${states[name].note}${after(name)}${endpointAfter(name)}`);
 }
 
 /** What went wrong with an API call, in one line a person can act on. */
@@ -470,6 +544,14 @@ function saveListed(db, lane, entries) {
 /** A model the user turned off stays off: Discover says what this login can use, not what the user wants used. */
 const offByHand = (state) => Boolean(state) && !state.on && /^turned off /.test(state.note ?? '');
 
+/** Discovery updates only this endpoint's capabilities; manual switches stay independent of a probe result. */
+export function recordEndpointDiscovery(db, slug, models, { expected = null, now = new Date().toISOString() } = {}) {
+  const entries = models.map((model) => ({ ...model, note: model.note ?? (model.ok === false ? `check failed ${day(now)}` : `found ${day(now)}`) }));
+  const endpoint = mergeEndpointModels(db, slug, entries, { expected });
+  readListing(db);
+  return endpoint;
+}
+
 /**
  * Asks the API which models this credential can use — every one it lists — and sets the switches from the answer. A listed
  * model is not one this login may run (a Claude Code login is refused a model that needs a newer Claude Code), so each one
@@ -529,7 +611,7 @@ export async function discoverModels(db, { now = new Date().toISOString(), tryMo
       result.errors[name] = answer.error;
     }
   }
-  writeStates(db, states);
+  writeStates(db, Object.fromEntries(Object.entries(states).filter(([name]) => laneOf(name) === 'claude')));
   setMeta(db, CHECKED_KEY, now);
   return result;
 }
@@ -608,6 +690,7 @@ const cursorName = (id) => Object.keys(CURSOR_MODELS).find((name) => CURSOR_MODE
 
 /** The selection Cursor is sent for a model, by Sumo's name or id, at an effort: `{ id, params }`, or null for one never listed. */
 export function cursorSelection(model, effort) {
+  if (laneOf(model) !== 'cursor') return null;
   const name = modelName(model);
   // Only an effort Sumo has a word for is passed on: an old job's `none` leaves the model at its own default.
   const on = EFFORTS.includes(effort) ? effortOn(name, effort) : null;
@@ -693,7 +776,7 @@ export async function discoverCursor(db, { now = new Date().toISOString(), list 
     states[name] = { on: false, note: `not found ${day(now)}` };
     result.missing.push(name);
   }
-  writeStates(db, states);
+  writeStates(db, Object.fromEntries(Object.entries(states).filter(([name]) => laneOf(name) === 'cursor')));
   return result;
 }
 

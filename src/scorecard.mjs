@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { allModels, EFFORTS, effortsOf, labelOf, laneOf, modelId, modelStates, NAMED, nameWidth, usableModels } from './catalog.mjs';
+import { allModels, EFFORTS, effortsOf, endpointSpec, labelOf, laneOf, modelId, modelStates, NAMED, nameWidth, usableModels } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { alive } from './lock.mjs';
 import { paths, REPO_ROOT } from './paths.mjs';
@@ -105,7 +105,11 @@ function scoredModels(db) {
  */
 function brief(models, today) {
   const task = readFileSync(join(REPO_ROOT, 'prompts', 'scorecard.md'), 'utf8').trim();
-  const id = (m) => (laneOf(m) === 'cursor' ? `${modelId(m).replace(/^cursor\//, '')}, through Cursor` : modelId(m));
+  const id = (m) => {
+    const endpoint = endpointSpec(m);
+    if (endpoint) return `${endpoint.modelId}, through ${endpoint.slug}`;
+    return laneOf(m) === 'cursor' ? `${modelId(m).replace(/^cursor\//, '')}, through Cursor` : modelId(m);
+  };
   const rows = models.map((m) => `| ${m} | ${id(m)} | ${labelOf(m) ?? ''} | ${effortsOf(m)?.join(', ') ?? `none: write it at ${ANY}`} |`);
   return [task, '', `Today is ${today.slice(0, 10)}. Sumo's models:`, '', "| Sumo's name | the maker's id | its name | efforts Sumo runs it at |", '|---|---|---|---|', ...rows].join('\n');
 }

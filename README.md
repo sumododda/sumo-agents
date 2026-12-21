@@ -11,16 +11,17 @@ you tell it, and hands big work to background jobs that are checked before they 
   cheap model sorts each one and code picks the cheapest model and effort that published benchmarks score high
   enough for it, so the dearest model is never the default.
 - **Checked results.** A worker cannot report done until the project's own tests and linters agree.
-- **Its own loop.** Sumo talks to the Anthropic API directly and owns its prompt, tools, context and cost. With a
-  Cursor key, Cursor's models run chats and jobs too, on Sumo's tools.
+- **Its own loop.** Sumo talks to the Anthropic API and OpenAI-compatible APIs directly and owns its prompt,
+  tools, context and cost. With a Cursor key, Cursor's models run chats and jobs too, on Sumo's tools.
 
 Everything it learns lives in `~/.sumo-agents/` on each machine, never in a repository, so a work laptop
 and a personal one learn separately.
 
 ## Install
 
-You need Node 24.6+ and `ANTHROPIC_API_KEY` or a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in
-your environment. `CURSOR_API_KEY` is optional: it adds Cursor's models.
+You need Node 24.6+ and a model provider. Anthropic uses `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`
+(from `claude setup-token`) in your environment. `CURSOR_API_KEY` adds Cursor's models, and OpenAI-compatible
+endpoints can be configured from `sumo config` after setup.
 
 ```sh
 npm install -g sumo-agents
@@ -111,7 +112,7 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   one, nor create one that is not there yet.
 - Any of these questions can be refused with your reason: `r`, type why, Enter. The model reads it as what to
   do instead. Questions from several jobs queue, and the one shown says how many wait behind it.
-- The agent's shell gets your whole environment except Sumo's own credentials, Anthropic's and `CURSOR_API_KEY`,
+- The agent's shell gets your whole environment except Sumo's own credentials, Anthropic's, `CURSOR_API_KEY` and configured endpoint key variables,
   which are also redacted by their value wherever they would be written. It never waits on a prompt,
   stops a command after 9 minutes or 2 of silence — `timeout 1200 <cmd>` asks for longer, up to 30 minutes of
   either, and the line that says a command was stopped names the one to run again — and runs a command ending
@@ -145,10 +146,10 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 - `!command` in the chat runs a command yourself; one that fails is shown red with its exit code, and the model reads it.
 - Nothing becomes memory without your own words behind it: the quote kept with each memory is yours, exact; the
   sentence over it is a model's, held to that quote. Web pages, files and tool output are never filed as yours.
-- Sumo has no local model any more. Two small jobs it did are now calls to a model of yours, each picked on the settings
+- Sumo no longer downloads and hosts its own local model. Two small jobs it did are now calls to a model of yours, each picked on the settings
   page from the models that are on, and each the cheapest that is on until you pick: **Routing › Sorted by** sorts a job or a
   turn on auto (its kind, its size, whether it is risky), and **Memory › Filed by** files what you say and tidies memory.
-  Both are paid, a fraction of a cent a call, and `sumo cost` shows them as `router` and `memory pass`. If an earlier Sumo
+  `sumo cost` shows their usage and known costs as `router` and `memory pass`. If an earlier Sumo
   left `~/.sumo-agents/models` behind (2.5 GB), `sumo doctor` says so and prints the `rm -r` that frees it; Sumo deletes nothing there.
 - Routing reads a scorecard of published benchmarks, written by a model: `sumo scorecard write`, or `/scorecard` in the chat, has
   the strongest Claude model you have on, at its highest effort, search the web — [CursorBench](https://cursor.com/cursorbench) as [Epoch AI](https://epoch.ai/benchmarks)
@@ -156,7 +157,7 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   Intelligence Index first — and write each source's numbers for your models to `~/.sumo-agents/scorecard.json`. Which of a
   vendor's names is which of your models is the model's to judge; Sumo checks every entry and refuses what it cannot use.
   A model switched off is left off the scorecard and out of the router's rule.
-  The sorting model sorts the work; code picks the cheapest model and effort, Claude's or Cursor's, that scores high enough, at the
+  The sorting model sorts the work; code picks the cheapest eligible model and effort that scores high enough, at the
   effort the work's size asks for. Harder, larger or risky work never gets a lower-scoring route than easier work of its kind, and a
   retry climbs above the route that failed, by a margin. A route is priced by what the benchmarks say a task on it costs, scaled
   to what your own finished jobs cost; an effort they do not price is held between the efforts of its model they do, so more thought
@@ -164,7 +165,8 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   few files, and says so; a job routed that way is reviewed. A route your project's last five jobs of that kind went badly on is passed over
   while another clears the bar. `sumo models` shows the scores and every route says why; `sumo route explain <kind> <surface> [--risky]`
   prints the route code would pick for work sorted so, with no router asked and no job made; `/scorecard` shows each search, page and write as it
-  happens, then the table. Without a scorecard the router picks Claude's models by its old rule, and the route's reason and `sumo models` say so —
+  happens, then the table. Without a scorecard the router picks Claude's models by its old rule, or eligible endpoint models when
+  Claude is unavailable. The route's reason and `sumo models` say so —
   so a chat that starts with none has one written in the background, by a sumo of its own, and says when it started, how it ended and what
   it cost (Routing › Scorecard turns that off; a failed writing waits six hours; one over 30 days old is said, not rewritten). `sumo scorecard`
   shows it outside a chat.
@@ -180,6 +182,13 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
   a conversation or scout on Cursor counts as having read the web. Its agents live in a folder of Sumo's own, so nothing of the
   SDK runs git or a program from your PATH in your project. `/model` and auto move a chat between Claude and Cursor at any turn, each told what the other did. Each request
   is priced at list rates: Sumo's own for Composer and Grok, modelgrep's for the others. Without the key they are not offered, and asking for one says why.
+- OpenAI-compatible endpoints use the Chat Completions API, with their own address and optional key from your shell.
+  A discovered model is named `openai/<endpoint name>/<model id>`. Models with function calling can run jobs using
+  Sumo's own tools, and models with structured JSON output can file memory or sort work for routing. The settings
+  page tests capabilities, including streaming and token usage, for each model. Chats, jobs, memory and routing can
+  run on endpoint models without an Anthropic credential. Models with a known price and usage reporting (or an explicit
+  zero price) join automatic routing when they support tools. Endpoint models use Sumo's local function tools and MCP.
+  Claude's hosted web search, web fetch and advisor require its native API.
 - A crash is written, redacted, to `~/.sumo-agents/logs/crash-*.log`. `sumo doctor --report` prints everything a
   bug report needs, redacted, and sends nothing; the logs that hold what you said are counted there, not quoted.
   `sumo doctor --fix` makes the home's files private again.
@@ -202,7 +211,7 @@ are covered in [Install](https://github.com/sumododda/sumo-agents/wiki/Install).
 
 Every setting is on one page: `/config` in a chat, or `sumo config` at a terminal. The arrows change a setting and
 it is saved as it changes; Esc closes the page and says what changed. There is no config file to edit: the settings,
-the API models' switches and the MCP servers with their allow lists all live in Sumo's database (an `mcp.json` from an
+the API models' switches, OpenAI-compatible endpoints and the MCP servers with their allow lists all live in Sumo's database (an `mcp.json` from an
 earlier Sumo is moved in once and renamed `mcp.json.imported`). Turning the sandbox off, and removing a server, ask
 first. Piped, with a key (`sumo config jobs.review`) or `--json`, `sumo config` prints the settings and changes nothing.
 
@@ -210,17 +219,17 @@ first. Piped, with a key (`sumo config jobs.review`) or `--json`, `sumo config` 
 |---|---|---|
 | Chat › Spend notice (`chat.budget`) | `5` | Dollars a chat session costs before the screen says so; `0` never. |
 | Chat › Effort (`chat.effort`) | `medium` | Effort when the chat model is fixed. |
-| Chat › Model (`chat.model`) | `opus` | What the chat runs on: any model that is on. `auto` picks per turn, over Claude's and Cursor's models. Cursor's (`composer`, `grok`, `cursor/…`) need `CURSOR_API_KEY`. |
+| Chat › Model (`chat.model`) | `opus` | What the chat runs on: any available model that is on. `auto` picks per turn among eligible models. Cursor's (`composer`, `grok`, `cursor/…`) need `CURSOR_API_KEY`. |
 | Chat › Notify (`chat.notify`) | `on` | `off` stops the bell and the notification when a long turn ends behind another window. |
 | Chat › Screen (`chat.screen`) | `full` | `still` keeps the working line's spinner still. `plain` draws the chat for a screen reader: words, not pictures (no logo), ASCII marks (`x` a failure, `*` at work, `>` your prompt), no rule over the box or bar beside a question, and nothing that moves or ticks. |
 | Jobs › Advisor (`jobs.advisor`) | `off` | `on` lets a job ask the next model up for advice. |
 | Jobs › Budget (`jobs.budget`) | `10` | Dollars one job may spend before it is stopped; `0` for no cap. |
-| Jobs › Smallest model (`jobs.floor`) | `haiku` | The smallest model a job may run on, up the ladder: every model that has a price, cheapest first, as `sumo models` lists them. `sonnet` keeps every job off the models cheaper than Sonnet, `opus` off all but Opus and dearer. |
+| Jobs › Smallest model (`jobs.floor`) | cheapest on the ladder | The smallest model a job may run on, up the ladder: every eligible priced model, cheapest first, as `sumo models` lists them. `sonnet` keeps every job off the models cheaper than Sonnet, `opus` off all but Opus and dearer. |
 | Jobs › Time limit (`jobs.minutes`) | `60` | Minutes one job may run before it is stopped; `0` for no limit. |
 | Jobs › Review (`jobs.review`) | `risky` | Which verified work gets a reviewer without asking: `risky`, `all` or `off`. |
-| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: one of Claude's models that is on, `cheapest` (the cheapest of them, whichever that is), or `off` (the chat then saves what you plainly state to last itself). Every pass is a paid call. |
+| Memory › Filed by (`memory.model`) | `cheapest` | What the memory pass runs on: an enabled model that supports structured output, `cheapest` (the cheapest eligible model), or `off` (the chat then saves what you plainly state to last itself). |
 | Projects › New ones go in (`projects.home`) | `~` | Where new projects are created. |
-| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: one of Claude's models that is on, or `cheapest`. Cursor's are shown and cannot be picked: they hold an answer to no schema — nor can a Claude model the API does not list as holding one. |
+| Routing › Sorted by (`route.model`) | `cheapest` | The model that sorts a job or a turn on auto before a route is picked: an enabled model that supports structured output, or `cheapest`. |
 | Routing › Scorecard (`route.scorecard`) | `on` | With no scorecard to read, a chat has one written in the background and says what it cost. `off`: only when you ask. |
 | Shell › Network (`shell.network`) | `on` | `off` keeps the sandboxed shell to this machine. |
 | Shell › Sandbox (`shell.sandbox`) | `on` | The agent's shell in the macOS sandbox. Read when a chat or job starts. |
@@ -232,6 +241,17 @@ off with the reason (a Claude Code login is refused models that need a newer Cla
 drive (Claude's before Opus 4.6 lack adaptive thinking). Claude's four keep their short names, `haiku`, `sonnet`,
 `opus` and `fable`; any other model is its id (`claude-opus-4-8`). A model with no price known is run only when you
 pick it by name: routing cannot weigh it, nor a budget hold it. Trying them all costs a few cents.
+
+Under **OpenAI-compatible endpoints**, choose **+ add endpoint** and enter a unique name, a base URL
+(for example, `http://localhost:11434/v1`) and the name of your API key's environment variable, if one is needed.
+Save, then choose **Discover models** to list and test the endpoint's models. If the endpoint does not offer a
+model list, use **+ add model** and enter the API's exact model id. Tests make requests to the endpoint and may cost
+money. The key's value remains in your shell. Choose a model's row to set its input and output prices in US dollars
+per million tokens, optionally with a discounted cached-input price. Leave them empty for an unknown price, or
+enter zero for free usage. A model with unknown pricing is available by explicit selection. You can configure
+multiple endpoints and select their models under **Chat › Model** or with `/model openai/<endpoint>/<model>`.
+To start a chat on a particular endpoint from the terminal, run `sumo chat --model openai/<endpoint>/<model>`.
+
 **MCP servers** lists each server: Enter shows its tools, each switched to run without asking or to ask first;
 **+ add a server** takes a pasted command or address, or brings servers in from Claude Code. A token is never typed
 into the page: a header or variable names it as `${NAME}`, filled from your shell. The environment variables are in

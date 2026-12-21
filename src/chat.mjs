@@ -4,15 +4,15 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { isAdvisorTool } from './advisor.mjs';
-import { getMeta } from './db.mjs';
+import { getMeta, registerDbCredentials } from './db.mjs';
 import { closeTab, openWatchTab, runHerdr } from './herdr.mjs';
 import { abandon as abandonJob, acceptInconclusive, afterOf, answer as answerJob, answeredBefore, appendLive, attemptsSettled, atWork, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, retry as retryJob, runFollowed, seeHead, seeOutside, settle as settleJob, shellOpen, stallLine, standingOf, startLive, startQueued, stateOf, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
 import { runJobTool } from './jobtools.mjs';
 import { handleEvent } from './hooks.mjs';
-import { COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
+import { boundEndpoint, COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
 import { logRun, usageOf } from './model.mjs';
 import { closeMcp, compactInput, gateMcp, isMcpTool, mcpLines, mcpReady, splitMcpName } from './mcp.mjs';
-import { EFFORT_MESSAGE_BETA, effortOnly } from './auth.mjs';
+import { CREDENTIAL_NAMES, EFFORT_MESSAGE_BETA, effortOnly } from './auth.mjs';
 import { allModels, assertOn, effortOn, labelOf, laneOf, listedPrice, MODEL_IDS, modelId, modelName, onModels, switched, usableModels } from './catalog.mjs';
 import { converseCursor } from './cursor.mjs';
 import { takeLock } from './lock.mjs';
@@ -77,7 +77,7 @@ const MODEL_HINTS = {
 function modelHint(name) {
   if (MODEL_HINTS[name]) return MODEL_HINTS[name];
   const price = listedPrice(name);
-  return [labelOf(name) ?? name, laneOf(name) === 'cursor' ? 'through Cursor' : null, price ? `$${price.input}/$${price.output} per million tokens` : 'no price known: never routed to'].filter(Boolean).join(' · ');
+  return [labelOf(name) ?? name, laneOf(name) === 'cursor' ? 'through Cursor' : laneOf(name) === 'openai' ? 'through a configured endpoint' : null, price ? `$${price.input}/$${price.output} per million tokens` : 'no price known: never routed to'].filter(Boolean).join(' · ');
 }
 /** And each effort: how much the model thinks before it acts. */
 const EFFORT_HINTS = { low: 'quickest: one spot', medium: 'a few files', high: 'many parts that work together', xhigh: 'more thought still, slower', max: 'the most thought, the slowest' };
@@ -233,12 +233,14 @@ export const routeOf = ({ model, effort }) => (effort && effort !== 'none' ? `${
  * the effort in hand. Anything else is said back, and nothing changes.
  */
 function parseRoute(args, current, db) {
-  const [model, effort, ...rest] = args.split(/\s+/).filter(Boolean);
+  const known = allModels(db);
+  const matched = known.filter((name) => args === name || (args.startsWith(name) && /^\s/.test(args.slice(name.length)))).sort((a, b) => b.length - a.length)[0];
+  const [model, effort, ...rest] = matched ? [matched, ...args.slice(matched.length).trim().split(/\s+/).filter(Boolean)] : args.split(/\s+/).filter(Boolean);
   if (model === 'auto') {
     if (effort) throw new UsageError('auto takes no effort — the router picks it each turn');
     return { model: 'auto', effort: null };
   }
-  if (!allModels(db).includes(model)) throw new UsageError(`no such model "${model}" — one of: auto, ${onModels(db).join(', ')}`);
+  if (!known.includes(model)) throw new UsageError(`no such model "${model}" — one of: auto, ${onModels(db).join(', ')}`);
   assertOn(db, model);
   if (rest.length > 0) throw new UsageError(`/model takes a model and an effort, not "${args}"`);
   if (effort !== undefined && !EFFORTS.includes(effort)) throw new UsageError(`no such effort "${effort}" — one of: ${EFFORTS.join(', ')}`);
@@ -361,10 +363,15 @@ export const chatSystem = (weight = 'full') => weighed(readFileSync(join(REPO_RO
  * if it is at work, else in a turn of its own (`wake`), which whoever watches
  * starts when told `job-report`.
  */
-export function createChat(db, { model, effort, cwd = process.cwd(), send = sendToApi, cursorSdk = null, out = () => {}, activity = () => {}, watch = () => {}, herdr = runHerdr, env = process.env, route = chooseChatRoute, approve = null, ask = null, background = false, now = () => new Date().toISOString() } = {}) {
+export function createChat(db, { model, effort, resume: resumeRef = null, cwd = process.cwd(), send = sendToApi, cursorSdk = null, out = () => {}, activity = () => {}, watch = () => {}, herdr = runHerdr, env = process.env, route = chooseChatRoute, approve = null, ask = null, background = false, now = () => new Date().toISOString() } = {}) {
   // A route the chat was started with holds through a resumed session; one it was not, the saved session brings back.
   const given = { model: model !== undefined, effort: effort !== undefined };
-  model ??= configured(db, 'chat.model');
+  const initial = resumeRef === null || given.model ? null : loadState(findSaved(db, resumeRef, { now: now() }).id);
+  model ??= initial?.model ?? configured(db, 'chat.model');
+  // A first chat on an endpoint-only setup has no Anthropic model to start on.
+  if (!given.model && initial === null && getMeta(db, 'config.chat.model') === null && !onModels(db).includes(model)) {
+    model = onModels(db).find((name) => laneOf(name) === 'openai') ?? model;
+  }
   // A model the user turned off is not chatted on, however the chat came to be on it; auto reads the switches each turn.
   // A full API id is that model too (claude-opus-5-5 is opus), switched off or on with it.
   const named = modelName(model);
@@ -381,12 +388,13 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   let joined = false;
   /** The look, every few seconds, for the end of a scorecard being written in the background (`scorecardUnasked`). */
   let cardWatch = null;
-  const connecting = mcpReady().then((r) => {
+  let mcpCredentialCount = CREDENTIAL_NAMES.length;
+  let connecting = mcpReady().then((r) => {
     registry = r;
   });
   const toolsNow = () => withMcp(own, registry?.tools() ?? []);
   // By the model in force (src/weight.mjs): the same text for a model every time, so a chat that comes back to one finds its cache.
-  const systemNow = (by = params.model) => withServers(chatSystem(weightOf(db, by)), registry);
+  const systemNow = (by = params.model) => withServers(chatSystem(weightOf(db, by)), registry, by);
   let sessionId;
   let params;
   let transcript;
@@ -559,11 +567,11 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
   function apply({ model: m, effort: e }) {
     const id = modelId(m);
     // A Claude model that does not take this effort is asked at the nearest it takes below it; Cursor's runner does its own.
-    const wanted = e && e !== 'none' ? (laneOf(m) === 'claude' ? effortOn(m, e) : e) : null;
+    const wanted = e && e !== 'none' ? (laneOf(m) === 'cursor' ? e : effortOn(m, e)) : null;
     const switched = params.model !== id;
     const spoken = params.messages.some(effortOnly);
     // Cursor is never sent the conversation's effort messages: on its models the effort in force is the request's own.
-    const inForce = (laneOf(params.model) === 'cursor' ? null : params.messages.findLast(effortOnly)?.output_config.effort) ?? params.output_config?.effort ?? null;
+    const inForce = (laneOf(params.model) !== 'claude' ? null : params.messages.findLast(effortOnly)?.output_config.effort) ?? params.output_config?.effort ?? null;
     if (switched) {
       params.model = id;
       // The standing instructions at the weight this model is given: a switch writes the cache again whichever way.
@@ -1496,6 +1504,15 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
 
   async function turn(text, said, images, automated = false, guide = null) {
     stopper = new AbortController();
+    registerDbCredentials(db);
+    if (mcpCredentialCount !== CREDENTIAL_NAMES.length) {
+      mcpCredentialCount = CREDENTIAL_NAMES.length;
+      connecting = mcpReady().then((r) => { registry = r; });
+      joined = false;
+    }
+    if (model !== 'auto' && laneOf(model) === 'openai') {
+      try { assertOn(db, model); } catch (cause) { return { stop: 'error', error: cause.message, text: '' }; }
+    }
     const unchecked = new Set();
     let beforeShell;
     let shellRoot;
@@ -1717,11 +1734,12 @@ export function createChat(db, { model, effort, cwd = process.cwd(), send = send
     // A hand-off is a request to the API, which has no Cursor model: a conversation on Cursor is handed off by Sonnet, or the
     // strongest Claude model on. Cursor's calls are in the conversation as calls (src/cursor.mjs), so it reads what was done.
     const claude = usableModels(db);
-    const writer = claude.includes('sonnet') ? 'sonnet' : claude.at(-1);
-    const by = laneOf(params.model) === 'cursor' ? withFallback({ ...params, model: MODEL_IDS[writer] }, writer) : params;
+    const writer = claude.includes('sonnet') ? 'sonnet' : claude.at(-1) ?? onModels(db).find((name) => laneOf(name) === 'openai');
+    if (laneOf(params.model) === 'cursor' && !writer) throw new UsageError('no API model is on to write the hand-off — turn one on in sumo config');
+    const by = laneOf(params.model) === 'cursor' ? withFallback({ ...params, model: modelId(writer) }, writer) : params;
     let summary;
     try {
-      summary = await sendAs(compactionParams(by, COMPACT_INSTRUCTIONS), { signal: stopper.signal, retries: QUIET_RETRIES });
+      summary = await sendAs(compactionParams(by, COMPACT_INSTRUCTIONS), { signal: stopper.signal, retries: QUIET_RETRIES, endpoint: boundEndpoint(db, by) });
     } catch (cause) {
       const why = describeFailure(cause).slice(0, 200);
       row(by.model, { ok: false, usage: usageOf(by.model, null) }, `hand-off: ${why}`);
@@ -2002,6 +2020,7 @@ async function screen(db, { model, effort, resume }) {
   const session = createChat(db, {
     model,
     effort,
+    resume,
     // On the screen a delegated job does not hold the turn: the user goes on working, and the report is read when it comes.
     background: true,
     out: (t) => events.emit('text', t),
@@ -2075,6 +2094,7 @@ export async function chat(db, { model, effort, resume = null, send, input = pro
   const session = createChat(db, {
     model,
     effort,
+    resume,
     send,
     out: (t) => reply.write(t),
     activity: (line) => {

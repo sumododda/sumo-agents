@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { paths, SELF } from './paths.mjs';
-import { capKept, checksWrap, runCommand } from './tools.mjs';
+import { capKept, checksWrap, childEnv, runCommand } from './tools.mjs';
 
 /**
  * What a sub-agent notes, asks, reads memory and closes its job with: tools of
@@ -65,15 +66,16 @@ export async function runJobTool(call, { job, ctx, signal = null }) {
   const command = commandFor(call, job);
   if (!command) return { content: `${call.name} is missing what it needs: ${JSON.stringify(jobTools(job.agent).find((t) => t.name === call.name)?.input_schema.required ?? [])}`, isError: true };
   // Text goes in by file: the command's stdin is closed, and nothing the model wrote is ever read by a shell.
-  const file = command.stdin === undefined ? null : join(paths().jobs, String(job.id), `.${call.id}.txt`);
-  if (file) writeFileSync(file, command.stdin, { mode: 0o600 });
+  const file = command.stdin === undefined ? null : join(paths().jobs, String(job.id), `.${randomUUID()}.txt`);
+  if (file) writeFileSync(file, command.stdin, { mode: 0o600, flag: 'wx' });
   try {
     const args = file ? [...command.args, '--from-file', file] : command.args;
     // The checks give each command its own limit; anything else is quick. They run the project's code — tests the model may have
     // written among it — so each check runs in the sandbox the job's shell is in, handed down to sumo, which itself runs outside
     // it: sumo's memory is read-only to the sandbox, and the verdict is recorded there. A check that fails only for the sandbox
     // fails so at the baseline and at the end alike.
-    const env = command.checks ? { ...ctx.env, SUMO_CHECKS_WRAP: JSON.stringify(checksWrap(ctx)) } : ctx.env;
+    const base = childEnv(ctx.env);
+    const env = command.checks ? { ...base, SUMO_CHECKS_WRAP: JSON.stringify(checksWrap(ctx)) } : base;
     const run = await runCommand(sumo(args), { cwd: ctx.cwd, env, signal, timeoutMs: command.checks ? null : 60_000 });
     if (run.error) return { content: run.error, isError: true };
     const output = capKept(run.output.trim(), { dir: ctx.spill, omitted: run.omitted, whole: run.whole });

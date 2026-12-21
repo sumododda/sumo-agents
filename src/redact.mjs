@@ -6,7 +6,7 @@
  * plus a digit: without that it eats long file paths and 40-char git SHAs,
  * which memories legitimately contain.
  */
-import { CREDENTIAL_NAMES } from './auth.mjs';
+import { CREDENTIAL_NAMES, isEndpointCredentialName } from './auth.mjs';
 
 const PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{20,}/g,
@@ -338,7 +338,7 @@ function redactReadable(text) {
   let out = text;
   for (const name of CREDENTIAL_NAMES) {
     const value = process.env[name]?.trim();
-    if (!value || value.length < 16 || !out.includes(value)) continue;
+    if (!value || (value.length < 16 && !isEndpointCredentialName(name)) || !out.includes(value)) continue;
     const parts = out.split(value);
     count += parts.length - 1;
     out = parts.join(MARK);

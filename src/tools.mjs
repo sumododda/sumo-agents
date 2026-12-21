@@ -21,6 +21,44 @@ import { blockedWrite, closedPlaces, gitMistrust, guardedPlaces, guardedWhy, HOM
 export const BASH_TOOL = { type: 'bash_20250124', name: 'bash' };
 export const EDITOR_TOOL = { type: 'text_editor_20250728', name: 'str_replace_based_edit_tool' };
 
+/** What Sumo's two Anthropic-defined tools take, written out for a model that was never told: the bash and editor schemas. */
+const BASH_SCHEMA = {
+  description:
+    'Run a shell command in the project folder and get what it printed. Every command runs in a fresh shell. ' +
+    'A command gets 9 minutes, 2 of them silent: `timeout N` in front (seconds, 1800 at most) gives one command longer to run and to be silent; a trailing `&` runs it in the background, with a log.',
+  inputSchema: { type: 'object', properties: { command: { type: 'string' }, restart: { type: 'boolean' } } },
+};
+const EDITOR_SCHEMA = {
+  description:
+    'View or change a file. view: a file with its line numbers (view_range [first, last] for part of it) or a folder\'s files. create: a new file ' +
+    'of file_text. str_replace: replace old_str, which must occur exactly once, with new_str. insert: new_str after line insert_line (0 for the top).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', enum: ['view', 'create', 'str_replace', 'insert'] },
+      path: { type: 'string' },
+      file_text: { type: 'string' },
+      old_str: { type: 'string' },
+      new_str: { type: 'string' },
+      insert_line: { type: 'integer' },
+      view_range: { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 },
+    },
+    required: ['command', 'path'],
+  },
+};
+
+/** The request's tools as function-calling providers take them, by name: Sumo's own with their schemas; the API's server tools (search, the tool finder, the advisor) are left out. */
+export function functionToolSchemas(params) {
+  const wanted = {};
+  for (const tool of params.tools ?? []) {
+    if (tool.name === BASH_TOOL.name) wanted[tool.name] = BASH_SCHEMA;
+    else if (tool.name === EDITOR_TOOL.name) wanted[tool.name] = EDITOR_SCHEMA;
+    else if (tool.input_schema) wanted[tool.name] = { description: tool.description ?? '', inputSchema: tool.input_schema };
+  }
+  return wanted;
+}
+
+
 /** The chat's own: hands a piece of work to a sub-agent with a fresh context. Its report is the call's answer, or — in the background — comes later. Several in one reply run at once. */
 export const DELEGATE_TOOL = {
   name: 'delegate',
@@ -905,7 +943,7 @@ export async function runBash({ command, restart }, ctx, { signal = null, timeou
   if (typeof command !== 'string' || !command.trim()) return result('bash needs a command', true);
   const refused = ctx.allowed === command ? null : guardCommand(command, { cwd: ctx.cwd });
   if (refused) return guarded(command, refused, ctx, { signal, timeoutMs, idleMs, onOutput });
-  const env = unprompted(ctx.env ?? childEnv(), ctx.cwd);
+  const env = unprompted(childEnv(ctx.env), ctx.cwd);
   let jail = jailOf(ctx);
   // sumo's own files are read-only to the sandbox: a plain sumo command runs as sumo itself, outside it, where the CLI's own
   // rules decide what the model may change — never the settings, the MCP servers or the models.
@@ -1479,7 +1517,7 @@ const PY_PARSE = 'import ast,sys,traceback\ntry: ast.parse(open(sys.argv[1], "rb
  * their own tools when they are on the PATH.
  */
 function parseError(path, ctx, text) {
-  const env = ctx.env ?? childEnv();
+  const env = childEnv(ctx.env);
   const ext = extname(path);
   let run;
   // JSON is parsed here, from the text the editor read or wrote: a name looked up again could be anything by now.
