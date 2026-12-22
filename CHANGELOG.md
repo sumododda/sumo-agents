@@ -2,6 +2,23 @@
 
 What each release changed for you. The commit of each version has the full detail.
 
+## 0.11.0 — 2026-12-22
+
+- **Use your own OpenAI-compatible endpoints.** In `sumo config` or `/config`, add an endpoint with its base URL and
+  optional API key environment variable. Discover models, or enter an exact model ID when the server has no listing.
+  Each model appears as `openai/<endpoint>/<model>` and can be selected with `/model` or `sumo chat --model`.
+  You can configure multiple local inference servers, hosted APIs and gateways, and use Sumo without an Anthropic key.
+- **Models are checked for what they can do.** Discovery tests text, streaming, function calls and results, structured
+  JSON, image input, reasoning effort and usage reporting. Models with tools can run chats and jobs through Sumo's
+  own loop, sandbox and approvals. Models with structured JSON can sort routing and file memory. Endpoint-specific
+  token prices and usage determine eligibility for automatic routing; an explicitly free model can join the ladder.
+- **Endpoint configuration protects credentials and conversation history.** The key stays in its environment variable,
+  is removed from tool and MCP processes, and is redacted by value. A saved conversation or job binds its endpoint
+  address and credential reference. Changing either requires a new conversation or job before sending saved work there.
+  Concurrent settings edits are checked, and reported usage from failed requests and cancelled discovery is accounted for.
+- Tested live with Ollama and `qwen3:4b`, including streaming, a Bash tool round trip, structured JSON, token usage and
+  resuming a session. The existing routing fallback handles a local sorting request that reaches its deadline.
+
 ## 0.10.1 — 2026-12-14
 
 - **Sumo can look at a picture in a file.** Viewing a PNG, JPEG, GIF or WebP — a screenshot it took, a page it
