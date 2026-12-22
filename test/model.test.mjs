@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openDb } from '../src/db.mjs';
-import { callModel, requestFor } from '../src/model.mjs';
-import { REPO_ROOT } from '../src/paths.mjs';
+import { saveEndpoint } from '../src/endpoints.mjs';
+import { callModel, logRun, requestFor } from '../src/model.mjs';
+import { paths, REPO_ROOT } from '../src/paths.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
 
 test('a cheap-model call through the stand-in returns its JSON, and the stand-in is shown the request with who is asking', async () => {
@@ -55,6 +56,37 @@ test('a cheap-model call leaves room for the thinking every model but haiku now 
   assert.ok(request.max_tokens >= 8192, `thinking counts toward the limit: ${request.max_tokens} leaves too little for it and the answer`);
   // The SDK refuses a request that does not stream once its limit implies more than ten minutes at its own pace: 128,000 tokens an hour.
   assert.ok(request.max_tokens <= Math.floor(128_000 / 6), `${request.max_tokens} would have to stream`);
+});
+
+test('an endpoint structured-call failure records local diagnostics and any reported usage', async () => {
+  let status = 429;
+  let answer = { error: { message: 'remote payload disguised as a log entry' } };
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(answer)));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await withHome(freshHome(), { SUMO_AGENTS_MODEL_CMD: '' }, async () => {
+      const db = openDb();
+      try {
+        saveEndpoint(db, { slug: 'local', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, models: [{ id: 'model', price: { input: 2, output: 4 }, capabilities: { schema: true, usage: true } }] });
+        const args = { system: 's', prompt: 'p', schema: { type: 'object' }, model: 'openai/local/model', kind: 'route', retries: 0 };
+        const throttled = await callModel(db, args);
+        assert.equal(throttled.error, 'the endpoint is rate-limiting the request');
+        logRun(db, { ...args, result: throttled, note: throttled.error, now: new Date().toISOString() });
+        assert.doesNotMatch(readFileSync(join(paths().logs, 'scribe.log'), 'utf8'), /remote payload/);
+        status = 200;
+        answer = { choices: [{ message: { content: '{}' }, finish_reason: 'invalid' }], usage: { prompt_tokens: 100, completion_tokens: 20 } };
+        const malformed = await callModel(db, args);
+        assert.equal(malformed.ok, false);
+        assert.deepEqual([malformed.usage.inputTokens, malformed.usage.outputTokens, malformed.usage.costUsd], [100, 20, 0.00028]);
+      } finally { db.close(); }
+    });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('a cheap-model answer cut off or refused is said as such, and what it spent still comes back', async () => {

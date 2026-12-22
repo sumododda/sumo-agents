@@ -3,9 +3,12 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Box, render, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { createElement as h, useReducer } from 'react';
-import { allModels, askableModels, CHEAPEST, cursorSummary, discoverCursor, discoverModels, discoverySummary, fetchListedPrices, labelOf, laneOf, listedPrice, modelId, modelLadder, MODELS, modelStates, pricesSummary, setModel, unaskable } from './catalog.mjs';
-import { openDb } from './db.mjs';
+import { allModels, askableModels, CHEAPEST, cursorSummary, discoverCursor, discoverModels, discoverySummary, endpointSpec, fetchListedPrices, labelOf, laneOf, listedPrice, modelId, modelLadder, MODELS, modelStates, onModels, priceKnown, pricesSummary, recordEndpointDiscovery, setModel, unaskable } from './catalog.mjs';
+import { getMeta, openDb, tx } from './db.mjs';
+import { checkedEndpointModelId, endpointModelName, listEndpoints, removeEndpoint, removeEndpointModel, saveEndpoint, setEndpointModel } from './endpoints.mjs';
 import { addServer, allowedBy, CLAUDE_CODE_TOKEN, connect, readConfig, removeServer, setAllow } from './mcp.mjs';
+import { logRun, usageOf } from './model.mjs';
+import { listOpenAIModels, probeOpenAIModel } from './openai.mjs';
 import { redact } from './redact.mjs';
 import { CHAT_EFFORTS, CONFIG_DEFAULTS, config, settingOf } from './setup.mjs';
 
@@ -159,24 +162,35 @@ export function keyName(input, key) {
  */
 /** What a model's row says it is for: one of Claude's four, Composer and Grok by their lane; any other by its maker's name and price. */
 function modelRowHint(m) {
+  if (laneOf(m) === 'openai') {
+    const spec = endpointSpec(m);
+    const uses = ['chat', ...(spec?.capabilities.tools ? ['jobs'] : []), ...(spec?.capabilities.schema ? ['memory and routing'] : [])];
+    const price = listedPrice(m);
+    return `${m} · ${uses.join(', ')} · ${price ? `$${price.input}/$${price.output} per million tokens${priceKnown(m) ? '' : ' · no usage reporting: manual selection only'}` : 'no price known: run only when picked by name'}`;
+  }
   const use = laneOf(m) === 'cursor' ? 'on: offered for chats and jobs, run through Cursor with CURSOR_API_KEY · off: never used' : 'on: offered for chats, jobs and memory · off: never used';
   if (MODELS.includes(m) || !m.includes('-')) return use;
   const price = listedPrice(m);
   return `${labelOf(m) ?? m}${price ? ` · $${price.input}/$${price.output} per million tokens` : ' · no price known: run only when picked by name'} — ${use}`;
 }
 
-export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNames, discover = discoverModels, cursor = discoverCursor, prices = fetchListedPrices, claude = () => claudeCodeServers(cwd), onChange = () => {} } = {}) {
+export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNames, discover = discoverModels, cursor = discoverCursor, prices = fetchListedPrices, listEndpoint = listOpenAIModels, probeEndpoint = probeOpenAIModel, claude = () => claudeCodeServers(cwd), onChange = () => {} } = {}) {
   const db = openDb();
   const values = () => Object.fromEntries(Object.keys(CONFIG_DEFAULTS).map((k) => [k, settingOf(db, k)]));
   const switches = () => Object.fromEntries(Object.entries(modelStates(db)).map(([m, state]) => [m, state.on]));
   const serversNow = () => Object.entries(readConfig().mcpServers).map(([name, spec]) => ({ name, spec }));
-  const S = { v: values(), on: switches(), servers: [], view: 'page', f: 0, tf: 0, sv: 0, edit: null, msg: null, ask: null, add: null, tools: null, busy: 0, scroll: {}, log: [], closed: false };
+  const S = { v: values(), on: switches(), servers: [], view: 'page', f: 0, tf: 0, sv: 0, edit: null, msg: null, ask: null, add: null, tools: null, endpoint: null, endpointModel: null, endpointAbort: null, busy: 0, scroll: {}, log: [], closed: false };
   try {
     S.servers = serversNow();
   } catch (cause) {
     S.msg = { err: cause.message };
   }
   const snap = { v: { ...S.v }, on: { ...S.on } };
+  const refreshModels = () => {
+    S.on = switches();
+    S.v['jobs.floor'] = settingOf(db, 'jobs.floor');
+  };
+  const defaultFor = (id) => id === 'jobs.floor' ? modelLadder(db)[0] ?? CONFIG_DEFAULTS[id] : CONFIG_DEFAULTS[id];
   const err = (text) => {
     S.msg = { err: String(text).split('\n')[0] };
   };
@@ -208,19 +222,19 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     disabled: (o) => (o === CHEAPEST || also.includes(o) ? null : unaskable(db, o)),
     // Read when it is shown: which model is the cheapest is asked of the database, and the page's summary is made after it has closed.
     get hint() {
-      return `${does} — cheapest: the cheapest that is on, ${askableModels(db)[0] ?? 'none'} now${allModels(db).some((m) => S.on[m] && laneOf(m) === 'cursor') ? " · Cursor's cannot be picked: they hold an answer to no schema" : ''}`;
+      return `${does} — cheapest: the cheapest that is on, ${askableModels(db).find((m) => laneOf(m) !== 'openai' || priceKnown(m)) ?? 'none'} now${allModels(db).some((m) => S.on[m] && laneOf(m) === 'cursor') ? " · Cursor's cannot be picked: they hold an answer to no schema" : ''}`;
     },
   });
   const sections = () => [
     ['Chat', [
-      { id: 'chat.model', label: 'Model', type: 'choice', opts: () => ['auto', ...allModels(db).filter((m) => S.on[m] || m === S.v['chat.model'])], disabled: (o) => o !== 'auto' && !S.on[o], when: live.route ? 'this chat too' : 'from the next chat', hint: 'the model chats run on — auto: the router picks one each turn' },
+      { id: 'chat.model', label: 'Model', type: 'choice', opts: () => ['auto', ...allModels(db).filter((m) => S.on[m] || m === S.v['chat.model'])], disabled: (o) => o !== 'auto' && (!S.on[o] || (listEndpoints(db).length > 0 && !onModels(db).includes(o) ? 'no key' : false)), when: live.route ? 'this chat too' : 'from the next chat', hint: 'the model chats run on — auto: the router picks one each turn' },
       { id: 'chat.effort', label: 'Effort', type: 'choice', opts: () => CHAT_EFFORTS, when: live.route ? 'this chat too' : 'from the next chat', hint: 'how much the model thinks before it acts' },
       { id: 'chat.budget', label: 'Spend notice', type: 'money', step: 1, unit: 'a session', zero: 'never', when: live.route ? 'this chat too' : '', hint: 'what a chat may cost before the screen says so, once — ←→ by $1 or type it, 0 for never' },
       { id: 'chat.notify', label: 'Notify', type: 'toggle', when: 'from the next chat', hint: 'the bell and a notification when a long turn ends behind another window' },
       { id: 'chat.screen', label: 'Screen', type: 'choice', opts: () => ['full', 'still', 'plain'], when: 'from the next chat', hint: 'full: colours flow through the working line · still: nothing moves · plain: for a screen reader' },
     ]],
     ['Jobs', [
-      { id: 'jobs.floor', label: 'Smallest model', type: 'choice', opts: () => modelLadder(db).filter((m) => S.on[m] || m === S.v['jobs.floor']), disabled: (o) => !S.on[o], when: 'jobs from now on', hint: 'the smallest model a job may run on — haiku holds nothing back' },
+      { id: 'jobs.floor', label: 'Smallest model', type: 'choice', opts: () => modelLadder(db).filter((m) => S.on[m] || m === S.v['jobs.floor']), disabled: (o) => !S.on[o], when: 'jobs from now on', hint: 'the smallest model a job may run on — the default is the bottom of the ladder' },
       { id: 'jobs.budget', label: 'Budget', type: 'money', step: 1, unit: 'a job', zero: 'no cap', when: 'jobs from now on', hint: 'what one job may spend before it is stopped — 0 for no cap' },
       { id: 'jobs.minutes', label: 'Time limit', type: 'minutes', step: 15, zero: 'no limit', when: 'jobs from now on', hint: 'how long one job may run before it is stopped — ←→ by 15 or type it, 0 for no limit' },
       { id: 'jobs.review', label: 'Review', type: 'choice', opts: () => ['risky', 'all', 'off'], when: 'jobs from now on', hint: 'which workers that finish DONE are reviewed unasked: the risky ones, every one, or none' },
@@ -239,6 +253,10 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     ['API models', [
       ...allModels(db).map((m) => ({ id: `model:${m}`, label: MODELS.includes(m) || !m.includes('-') ? cap(m) : (labelOf(m) ?? m), type: 'model', m, hint: modelRowHint(m) })),
       { id: 'discover', label: 'Discover', type: 'action', text: 'ask Anthropic and Cursor which this login can use', action: 'enter', hint: 'sets the switches from the answer — one you turned off stays off — and fetches list prices; /scorecard, in a chat, writes the scorecard' },
+    ]],
+    ['OpenAI-compatible endpoints', [
+      ...listEndpoints(db).map((e) => ({ id: `endpoint:${e.slug}`, label: e.slug, type: 'endpoint', e, action: 'enter: manage', hint: `${e.slug} · ${e.baseUrl} · ${e.keyEnv ? `key from ${e.keyEnv}${process.env[e.keyEnv]?.trim() ? '' : ' (not exported)'}` : 'no key'}` })),
+      { id: 'addEndpoint', label: '+ add endpoint', type: 'action', action: 'enter', hint: 'add an OpenAI-compatible API with its own address and optional key from your shell' },
     ]],
     ['MCP servers', [
       ...S.servers.map((s, i) => ({ id: `server:${s.name}`, label: s.name, type: 'server', s, i, action: 'enter: tools', hint: `${s.spec.url ?? [s.spec.command, ...(s.spec.args ?? [])].join(' ')} — enter: its tools, and which run without asking` })),
@@ -279,10 +297,59 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     }
     return it;
   };
+  const endpointNow = () => listEndpoints(db).find((e) => e.slug === S.endpoint?.original);
+  const modelNow = () => endpointNow()?.models.find((m) => m.id === S.endpointModel?.original);
+  const endpointItems = () => {
+    const e = endpointNow();
+    const it = [
+      { head: 'OpenAI-compatible API' },
+      ...(!e ? [{ id: 'slug', label: 'Name', type: 'endpointText', ph: 'e.g. local', hint: 'a short unique name for this endpoint; it becomes part of every model name' }] : [{ note: e.slug }]),
+      { id: 'baseUrl', label: 'Base URL', type: 'endpointText', ph: 'http://localhost:11434/v1', hint: 'the API base URL, including its version path if it has one' },
+      { id: 'keyEnv', label: 'API key env', type: 'endpointText', ph: 'empty for no key', hint: 'the name of a variable from your shell (e.g. OPENAI_API_KEY); never enter the key itself' },
+      { id: 'saveEndpoint', label: 'Save endpoint', type: 'action', action: 'enter', hint: 'saves the address and key variable name' },
+    ];
+    if (e) {
+      it.push({ id: 'discoverEndpoint', label: 'Discover models', type: 'action', action: 'enter', hint: 'lists models from this endpoint and tests what each can do; testing makes model requests that may cost money' });
+      it.push({ head: 'Models' });
+      for (const model of e.models) {
+        const price = model.price;
+        const name = endpointModelName(e.slug, model.id);
+        it.push({ id: `endpointModel:${model.id}`, label: model.id, type: 'endpointModel', model, text: price ? `$${price.input}/$${price.output} per million tokens` : 'price unknown', action: 'enter: manage', hint: `${name} · ${model.note ?? (model.ok === false ? 'not checked' : 'available')}` });
+      }
+      it.push({ id: 'addEndpointModel', label: '+ add model', type: 'action', action: 'enter', hint: 'enter a model id manually and test it, even if this endpoint does not list its models' });
+      it.push({ id: 'removeEndpoint', label: 'Remove endpoint', type: 'danger', hint: 'removes this endpoint and its models after asking' });
+    }
+    return it;
+  };
+  const endpointModelItems = () => {
+    const model = modelNow();
+    const caps = model?.capabilities;
+    const it = [
+      { head: 'Endpoint model' },
+      ...(model ? [
+        { note: model.id },
+        { note: model.note ?? (model.ok ? 'available' : 'unavailable'), cls: model.ok ? 'g' : 'r' },
+        { note: `Tools: ${caps.tools ? 'yes' : 'no'} · JSON schema: ${caps.schema ? 'yes' : 'no'} · Streaming: ${caps.stream ? 'yes' : 'no'}` },
+        { note: `Token usage: ${caps.usage ? 'yes' : 'no'} · Images: ${caps.vision ? 'yes' : 'no'} · Efforts: ${caps.efforts.join(', ') || 'none'}` },
+      ] : [{ id: 'id', label: 'Model id', type: 'endpointText', ph: 'exact id used by the API', hint: 'use the model id exactly as the endpoint accepts it' }]),
+      { id: 'input', label: 'Input $/million', type: 'endpointText', ph: 'unknown', hint: 'price in US dollars per million input tokens; 0 for free' },
+      { id: 'output', label: 'Output $/million', type: 'endpointText', ph: 'unknown', hint: 'price in US dollars per million output tokens; leave both empty if unknown' },
+      { id: 'cached', label: 'Cached $/million', type: 'endpointText', ph: 'same as input', hint: 'price per million cached input tokens; optional, defaults to the input price' },
+      { id: 'saveEndpointModel', label: model ? 'Save price' : 'Add and test model', type: 'action', action: 'enter', hint: model ? 'stores or clears the price; does not make a model request' : 'checks what the model supports and saves it with the price, if known' },
+    ];
+    if (model) {
+      it.push({ id: 'checkEndpointModel', label: 'Test model', type: 'action', action: 'enter', hint: 'tests model capabilities again; uses the saved price' });
+      it.push({ id: 'removeEndpointModel', label: 'Remove model', type: 'danger', hint: 'removes this model after asking; Discover can find it again' });
+    }
+    return it;
+  };
+  const endpointForm = () => S.view === 'endpoint' ? S.endpoint : S.endpointModel;
+  const endpointFormItems = () => S.view === 'endpoint' ? endpointItems() : endpointModelItems();
   const focused = () => {
     if (S.closed || S.view === 'ask') return null;
     if (S.view === 'tools') return focusables(toolItems())[S.tf];
     if (S.view === 'add') return focusables(addItems())[S.add.f];
+    if (S.view === 'endpoint' || S.view === 'endpointModel') return focusables(endpointFormItems())[endpointForm().f];
     return focusables(pageItems())[S.f];
   };
 
@@ -330,6 +397,14 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         return r.text ? [[r.text, 'd']] : [];
       case 'server':
         return allowSummary(r.s);
+      case 'endpoint':
+        return [[`${r.e.models.length} model${r.e.models.length === 1 ? '' : 's'} · ${r.e.baseUrl}`, 'd']];
+      case 'endpointModel': {
+        const mark = tog(S.on[endpointModelName(S.endpoint.original, r.model.id)]);
+        return [...mark, [` · ${r.text}`, 'd']];
+      }
+      case 'endpointText':
+        return field(endpointForm()[r.id], r.ph, foc, room);
       case 'tool': {
         const on = allowedBy(S.servers[S.sv].spec, r.t);
         return [[plain ? (on ? 'runs unasked' : 'asks first') : on ? '● runs unasked' : '○ asks first', on ? 'g' : 'd']];
@@ -366,7 +441,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     if (item.head) return [[plain ? `${item.head}:` : item.head, 'b']];
     if (item.note) return fit([[`  ${item.note}`, item.cls ?? 'd']], inner);
     const mark = foc ? [plain ? '> ' : '› ', 'acc'] : ['  ', ''];
-    const labCls = item.type === 'danger' ? 'r' : ['add', 'go', 'bring'].includes(item.id) ? 'acc' : foc ? 'b' : '';
+    const labCls = item.type === 'danger' ? 'r' : ['add', 'go', 'bring', 'addEndpoint', 'addEndpointModel'].includes(item.id) ? 'acc' : foc ? 'b' : '';
     let l = [mark, [pad(item.label, lw), labCls], ...valueOf(item, foc, inner - 2 - lw - 1)];
     const act = foc && item.action && !(S.edit && S.edit.id === item.id) ? item.action : '';
     const opts = optionsOf(item);
@@ -414,6 +489,8 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     const spec =
       S.view === 'tools' ? { items: toolItems(), f: S.tf, title: `settings › ${S.servers[S.sv].name}`, lw: 26 }
       : S.view === 'add' ? { items: addItems(), f: S.add.f, title: 'settings › add a server', lw: 21 }
+      : S.view === 'endpoint' ? { items: endpointItems(), f: S.endpoint.f, title: `settings › ${S.endpoint.original ?? 'add endpoint'}`, lw: 23 }
+      : S.view === 'endpointModel' ? { items: endpointModelItems(), f: S.endpointModel.f, title: `settings › ${S.endpoint.original} › model`, lw: 23 }
       : { items: pageItems(), f: S.f, title: 'settings', lw: 18 };
     const inner = plain ? columns : columns - 4;
     const lines = [];
@@ -448,7 +525,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     let hint = r.hint ?? '';
     if (S.view === 'page' && S.edit) hint = r.type === 'path' ? 'a folder that is there, absolute or under ~' : `${r.type === 'money' ? 'dollars, like 5 or 2.50' : 'whole minutes'} — 0 for ${r.zero}`;
     // The default goes first: a long hint is cut at the window's edge, and this is what ⌫ would do.
-    else if (r.id in CONFIG_DEFAULTS && S.v[r.id] !== CONFIG_DEFAULTS[r.id]) hint = `default ${show(r, CONFIG_DEFAULTS[r.id])} (⌫) · ${hint}`;
+    else if (r.id in CONFIG_DEFAULTS && S.v[r.id] !== defaultFor(r.id)) hint = `default ${show(r, defaultFor(r.id))} (⌫) · ${hint}`;
     // The row is what is saved; a chat that /model moved is on something else, and changing the row here moves it too.
     if (!S.edit && live.current && (r.id === 'chat.model' || r.id === 'chat.effort')) {
       const now = live.current();
@@ -462,6 +539,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     if (S.view === 'page' && S.edit) return focused()?.type === 'path' ? 'enter keeps it · tab completes · esc puts it back' : 'enter keeps it · esc puts it back';
     if (S.view === 'tools') return '↑↓ move · ←→ switch · a all · esc back';
     if (S.view === 'add') return '↑↓ move · type or paste · ←→ login · space picks · esc back';
+    if (S.view === 'endpoint' || S.view === 'endpointModel') return '↑↓ move · type or paste · enter · esc back';
     return '↑↓ move · ←→ change · enter edit · ⌫ default · esc close';
   };
 
@@ -503,7 +581,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     if (r.type === 'toggle') return flip(r);
     if (r.type === 'money' || r.type === 'minutes') return set(r, String(Math.max(0, Math.round((Number(S.v[r.id]) + d * r.step) * 100) / 100)));
     if (r.type === 'model') return flipModel(r.m);
-    S.msg = { info: r.type === 'server' || r.type === 'action' ? 'enter opens it' : 'enter changes it' };
+    S.msg = { info: ['server', 'endpoint', 'action'].includes(r.type) ? 'enter opens it' : 'enter changes it' };
   }
   function flip(r) {
     if (r.id === 'shell.sandbox' && S.v[r.id] === 'on') {
@@ -513,19 +591,30 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     }
     set(r, S.v[r.id] === 'on' ? 'off' : 'on');
   }
+  const modelUser = (m) => [['chat.model', "the chat's model"], ['jobs.floor', "the jobs' smallest model"], ['route.model', 'the model that sorts work for routing'], ['memory.model', 'the model that files memory']].find(([k]) => (getMeta(db, `config.${k}`) ?? (k === 'jobs.floor' ? null : CONFIG_DEFAULTS[k])) === m)?.[1] ?? (live.current?.()?.model === m ? 'the current chat model' : null);
   function flipModel(m) {
     if (S.on[m]) {
-      const users = [['chat.model', "the chat's model"], ['jobs.floor', "the jobs' smallest model"], ['route.model', 'the model that sorts work for routing'], ['memory.model', 'the model that files memory']].filter(([k]) => S.v[k] === m);
-      if (users.length > 0) return err(`${m} is ${users[0][1]} — pick another there first`);
-      // A Claude model stays on: the chat and the memory pass run on nothing else. Cursor's are for jobs, and may all be off.
-      if (MODELS.includes(m) && MODELS.filter((x) => S.on[x]).length === 1) return err('one model stays on: chats and jobs need one');
+      const user = modelUser(m);
+      if (user) return err(`${m} is ${user} — pick another there first`);
+      const offered = onModels(db);
+      if ((MODELS.includes(m) && MODELS.filter((x) => S.on[x]).length === 1 && !offered.some((x) => laneOf(x) === 'openai')) || (offered.includes(m) && offered.length === 1)) return err('one model stays on: chats and jobs need one');
     }
-    setModel(db, m, !S.on[m]);
-    S.on = switches();
+    try {
+      setModel(db, m, !S.on[m]);
+    } catch (cause) {
+      return err(cause.message);
+    }
+    refreshModels();
     S.msg = { ok: S.on[m] ? `saved · ${m} on` : `saved · ${m} off · no longer offered anywhere` };
   }
   function reset(r) {
     if (!(r.id in CONFIG_DEFAULTS)) return void (S.msg = { info: r.type === 'model' ? 'a model has no default — Discover sets the switches from what this login can use' : 'nothing to put back here' });
+    if (r.id === 'jobs.floor') {
+      db.prepare('DELETE FROM meta WHERE key = ?').run('config.jobs.floor');
+      S.v[r.id] = settingOf(db, r.id);
+      S.msg = { ok: `saved · the jobs' smallest model follows the bottom of the ladder (${S.v[r.id]})` };
+      return;
+    }
     if (S.v[r.id] === CONFIG_DEFAULTS[r.id]) return void (S.msg = { info: `already the default (${show(r, CONFIG_DEFAULTS[r.id])})` });
     if (r.disabled?.(CONFIG_DEFAULTS[r.id])) return err(`the default, ${CONFIG_DEFAULTS[r.id]}, is off — turn it on under API models first`);
     set(r, CONFIG_DEFAULTS[r.id]);
@@ -556,6 +645,8 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         return;
       case 'server':
         return openTools(r);
+      case 'endpoint':
+        return openEndpoint(r.e);
     }
     if (r.id === 'discover') {
       S.msg = { info: 'asking Anthropic and Cursor which models this login can use, and fetching list prices…' };
@@ -564,7 +655,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       // The prices are read for the models just listed, so they are fetched once both have answered.
       const asked = Promise.all([discover(db), settled(() => cursor(db))]);
       later(asked.then(async (both) => [...both, await settled(() => prices(db))]), (all, cause) => {
-        S.on = switches();
+        refreshModels();
         if (cause) {
           S.msg = { err: cause.message };
           return;
@@ -585,6 +676,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       S.view = 'add';
       S.scroll.add = 0;
     }
+    if (r.id === 'addEndpoint') openEndpoint();
   }
   /** What was typed into a row, saved — or refused with why, the row still open to put it right. */
   function commit(r, raw) {
@@ -694,6 +786,211 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     S.add = null;
     S.f = focusables(pageItems()).findIndex((x) => x.id === `server:${brought[0]}`);
     S.msg = { ok: `brought in from Claude Code: ${brought.join(', ')} · each tool asks first` };
+  }
+  function openEndpoint(endpoint = null) {
+    S.endpoint = { original: endpoint?.slug ?? null, address: endpoint ? { baseUrl: endpoint.baseUrl, keyEnv: endpoint.keyEnv } : null, slug: endpoint?.slug ?? '', baseUrl: endpoint?.baseUrl ?? '', keyEnv: endpoint?.keyEnv ?? '', f: 0 };
+    S.view = 'endpoint';
+    S.scroll.endpoint = 0;
+  }
+  function openEndpointModel(model = null) {
+    S.endpointModel = {
+      original: model?.id ?? null, id: model?.id ?? '', input: model?.price ? String(model.price.input) : '', output: model?.price ? String(model.price.output) : '',
+      cached: model?.price ? String(model.price.input * model.price.cacheRead) : '', f: 0,
+    };
+    S.view = 'endpointModel';
+    S.scroll.endpointModel = 0;
+  }
+  const endpointMessage = (cause) => redact(String(cause?.message ?? cause)).text.split('\n')[0];
+  function saveOpenedEndpoint() {
+    const e = S.endpoint;
+    const slug = e.slug.trim();
+    try {
+      const saved = saveEndpoint(db, { slug, baseUrl: e.baseUrl.trim(), keyEnv: e.keyEnv.trim() || null }, { expected: e.address });
+      refreshModels();
+      S.log.push(`${saved.slug} endpoint ${e.original ? 'saved' : 'added'}`);
+      const wasNew = !e.original;
+      openEndpoint(saved);
+      S.endpoint.f = focusables(endpointItems()).findIndex((r) => r.id === (wasNew ? 'discoverEndpoint' : 'saveEndpoint'));
+      S.f = focusables(pageItems()).findIndex((r) => r.id === `endpoint:${saved.slug}`);
+      S.msg = { ok: `${saved.slug} saved${wasNew ? ' · discover or add a model' : ''}` };
+    } catch (cause) {
+      err(endpointMessage(cause));
+    }
+  }
+  function readyEndpoint() {
+    const current = endpointNow();
+    if (!current) return err('the endpoint is no longer saved');
+    if (current.baseUrl !== S.endpoint.baseUrl.trim() || (current.keyEnv ?? '') !== S.endpoint.keyEnv.trim()) return err('save your endpoint changes first');
+    if (current.keyEnv && !process.env[current.keyEnv]?.trim()) return err(`${current.keyEnv} is missing from your shell`);
+    return current;
+  }
+  let endpointJobs = 0;
+  function endpointWork(work, done) {
+    const controller = new AbortController();
+    S.endpointAbort = controller;
+    endpointJobs++;
+    later(Promise.resolve().then(() => work(controller.signal)).finally(() => {
+      endpointJobs--;
+      // Cancelling stops changes to the settings page, but usage returned by the probe still belongs in the ledger.
+      if (S.closed && endpointJobs === 0) db.close();
+    }), (value, cause) => {
+      S.endpointAbort = null;
+      if (cause) return err(endpointMessage(cause));
+      try {
+        done(value);
+      } catch (failure) {
+        err(endpointMessage(failure));
+      }
+    });
+  }
+  async function checkedModel(endpoint, id, signal) {
+    let probe;
+    try {
+      probe = await probeEndpoint(endpoint, id, { signal });
+    } catch (cause) {
+      probe = { ok: false, error: endpointMessage(cause) };
+    }
+    const note = probe.ok ? 'checked: available' : endpointMessage(probe.error ?? probe.refused ?? 'probe failed');
+    return { model: { id, ok: probe.ok, capabilities: probe.capabilities ?? {}, note }, usage: probe.usage };
+  }
+  function recordEndpointUsage(endpoint, result) {
+    if (!result.usage) return;
+    const name = endpointModelName(endpoint.slug, result.model.id);
+    logRun(db, { kind: 'discover', model: name, result: { ok: result.model.ok, usage: usageOf(name, result.usage) }, note: 'endpoint capability probe', now: new Date().toISOString() });
+  }
+  function discoverOpenedEndpoint() {
+    const current = readyEndpoint();
+    if (!current) return;
+    S.msg = { info: `listing and testing models on ${current.slug}…` };
+    endpointWork(async (signal) => {
+      let ids;
+      try {
+        ids = await listEndpoint(current, { signal });
+      } catch (cause) {
+        throw new Error(`${endpointMessage(cause)} — add a model by id if listing is unavailable`);
+      }
+      const results = [];
+      const unique = [...new Set(ids.flatMap((id) => {
+        try { return [checkedEndpointModelId(current, id)]; } catch { return []; }
+      }))];
+      for (const id of unique) {
+        if (signal.aborted) break;
+        S.msg = { info: `testing models on ${current.slug} · ${results.length + 1}/${unique.length}…` };
+        onChange();
+        const result = await checkedModel(current, id, signal);
+        recordEndpointUsage(current, result);
+        results.push(result);
+      }
+      return results;
+    }, (results) => {
+      recordEndpointDiscovery(db, current.slug, results.map((r) => r.model), { expected: current });
+      refreshModels();
+      const available = results.filter((r) => r.model.ok).length;
+      const failed = results.length - available;
+      S.log.push(`${current.slug}: ${available} models available`);
+      S.msg = results.length === 0 ? { warn: 'this endpoint listed no models — add a model by id' } : { [failed ? 'warn' : 'ok']: `${available} available · ${failed} failed; enter a model for its result and price` };
+    });
+  }
+  function endpointPrice(form) {
+    const [input, output, cached] = [form.input, form.output, form.cached].map((v) => v.trim());
+    if (!input && !output && !cached) return null;
+    if (![input, output, ...(cached ? [cached] : [])].every((v) => /^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v) && Number.isFinite(Number(v)))) throw new Error('enter both input and output prices as dollars per million tokens, or leave them empty');
+    if (cached && Number(cached) > Number(input)) throw new Error('cached input price cannot exceed input price');
+    return { input: Number(input), output: Number(output), cacheRead: cached && Number(input) > 0 ? Number(cached) / Number(input) : 1 };
+  }
+  function backToEndpoint(id = null) {
+    S.view = 'endpoint';
+    S.endpointModel = null;
+    const items = focusables(endpointItems());
+    if (id !== null) S.endpoint.f = items.findIndex((r) => r.id === `endpointModel:${id}`);
+    S.endpoint.f = Math.max(0, Math.min(S.endpoint.f, items.length - 1));
+  }
+  function saveOpenedEndpointModel() {
+    const form = S.endpointModel;
+    const current = endpointNow();
+    if (!current) return err('this endpoint was removed');
+    let price, id;
+    try {
+      price = endpointPrice(form);
+      if (form.original) {
+        const model = modelNow();
+        if (!model) return err('this model was removed');
+        setEndpointModel(db, current.slug, { id: model.id, price }, { expected: S.endpoint.address });
+        refreshModels();
+        S.log.push(`${model.id} price saved`);
+        backToEndpoint(model.id);
+        S.msg = { ok: price ? 'price saved' : 'price cleared · run only when picked by name' };
+        return;
+      }
+      if (!form.id.trim()) return err('enter a model id');
+      id = checkedEndpointModelId(current, form.id);
+      if (current.models.some((m) => m.id === id)) return err('this model is already listed; choose its row to change its price');
+    } catch (cause) {
+      return err(endpointMessage(cause));
+    }
+    if (!readyEndpoint()) return;
+    checkOpenedEndpointModel(id, price, current);
+  }
+  function checkOpenedEndpointModel(id, price, current) {
+    S.msg = { info: `testing ${id} on ${current.slug}…` };
+    endpointWork(async (signal) => {
+      const result = await checkedModel(current, id, signal);
+      if (signal.aborted) recordEndpointUsage(current, result);
+      return result;
+    }, (result) => {
+      try {
+        setEndpointModel(db, current.slug, { ...result.model, ...(price === undefined ? {} : { price }) }, { expected: current });
+        refreshModels();
+      } finally {
+        recordEndpointUsage(current, result);
+      }
+      S.log.push(`${id} ${result.model.ok ? 'checked' : 'unavailable'}`);
+      backToEndpoint(id);
+      S.msg = result.model.ok ? { ok: `${id} is available` } : { warn: `${id} saved, but unavailable: ${result.model.note}` };
+    });
+  }
+  function confirmEndpointRemoval(model = null) {
+    const endpoint = endpointNow();
+    if (!endpoint) return err('the endpoint is no longer saved');
+    for (const m of model ? [model] : endpoint.models) {
+      const name = endpointModelName(endpoint.slug, m.id);
+      const user = modelUser(name);
+      if (user) return err(`${name} is ${user} — pick another there first`);
+    }
+    const name = model?.id ?? endpoint.slug;
+    S.ask = {
+      title: `Remove ${name}?`, why: model ? 'it can be discovered or added again' : 'all of its configured models will be removed',
+      what: model ? endpointModelName(endpoint.slug, model.id) : endpoint.baseUrl,
+      keys: 'y remove it · n keep it', back: S.view,
+      yes: () => {
+        try {
+          tx(db, () => {
+            const current = listEndpoints(db).find((e) => e.slug === endpoint.slug);
+            if (!current || current.baseUrl !== endpoint.baseUrl || current.keyEnv !== endpoint.keyEnv) throw new Error('the endpoint changed while removal was being confirmed — review it again');
+            for (const m of current.models.filter((entry) => !model || entry.id === model.id)) {
+              const name = endpointModelName(current.slug, m.id);
+              const user = modelUser(name);
+              if (user) throw new Error(`${name} is ${user} — pick another there first`);
+            }
+            if (model) removeEndpointModel(db, endpoint.slug, model.id);
+            else removeEndpoint(db, endpoint.slug);
+          });
+        } catch (cause) {
+          return err(endpointMessage(cause));
+        }
+        refreshModels();
+        if (model) backToEndpoint();
+        else {
+          S.view = 'page';
+          S.endpoint = null;
+          S.f = Math.min(S.f, focusables(pageItems()).length - 1);
+        }
+        S.log.push(`${name} removed`);
+        S.msg = { ok: `${name} removed` };
+      },
+      no: () => (S.msg = { info: `${name} stays` }),
+    };
+    S.view = 'ask';
   }
   function toggleTool(s, t) {
     const on = allowedBy(s.spec, t);
@@ -831,6 +1128,53 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     if (r.id === 'bring' && (k === 'enter' || k === 'space')) return bring();
     if (len(k) === 1) S.msg = { info: `the keys: ${keysFor()}` };
   }
+  function onEndpointForm(k) {
+    if (k === 'escape') {
+      S.endpointAbort?.abort();
+      S.endpointAbort = null;
+      generation++;
+      if (S.view === 'endpointModel') backToEndpoint();
+      else {
+        S.view = 'page';
+        S.endpoint = null;
+      }
+      return;
+    }
+    const form = endpointForm();
+    const items = focusables(endpointFormItems());
+    const r = items[form.f];
+    if (k === 'up') return void (form.f = Math.max(0, form.f - 1));
+    if (k === 'down' || k === 'tab') return void (form.f = Math.min(items.length - 1, form.f + 1));
+    if (!r) return;
+    if (r.type === 'endpointText') {
+      if (k === 'enter') form.f = Math.min(items.length - 1, form.f + 1);
+      else if (k === 'backspace') form[r.id] = form[r.id].slice(0, -1);
+      else if (k === 'space') form[r.id] += ' ';
+      else if (len(k) === 1) form[r.id] += k;
+      return;
+    }
+    if (!['enter', 'space'].includes(k)) return;
+    switch (r.id) {
+      case 'saveEndpoint': return saveOpenedEndpoint();
+      case 'discoverEndpoint': return discoverOpenedEndpoint();
+      case 'addEndpointModel': return openEndpointModel();
+      case 'saveEndpointModel': return saveOpenedEndpointModel();
+      case 'checkEndpointModel': {
+        const current = readyEndpoint();
+        const model = modelNow();
+        if (current && model) checkOpenedEndpointModel(model.id, undefined, current);
+        return;
+      }
+      case 'removeEndpoint': return confirmEndpointRemoval();
+      case 'removeEndpointModel': {
+        const model = modelNow();
+        if (!model) return err('this model was removed');
+        return confirmEndpointRemoval(model);
+      }
+      default:
+        if (r.type === 'endpointModel') return openEndpointModel(r.model);
+    }
+  }
   function onAsk(k) {
     const a = S.ask;
     if (k === 'y' || k === 'Y' || k === 'n' || k === 'N' || k === 'escape') {
@@ -842,10 +1186,21 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     }
     S.msg = { info: `y or n — ${a.keys}` };
   }
+  let closedSummary = null;
+  function summaryNow() {
+    const out = [];
+    for (const [, rows] of sections()) {
+      for (const r of rows) if (r.id in snap.v && snap.v[r.id] !== S.v[r.id]) out.push(`${r.label.toLowerCase()} ${show(r, snap.v[r.id])} → ${show(r, S.v[r.id])}`);
+    }
+    for (const m of Object.keys(S.on)) if (snap.on[m] !== S.on[m]) out.push(`${m} ${S.on[m] ? 'on' : 'off'}`);
+    return [...out, ...S.log];
+  }
   function close() {
+    closedSummary = summaryNow();
     S.closed = true;
     generation++;
-    db.close();
+    S.endpointAbort?.abort();
+    if (endpointJobs === 0) db.close();
   }
 
   return {
@@ -859,6 +1214,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       if (S.view === 'ask') onAsk(k);
       else if (S.view === 'tools') onTools(k);
       else if (S.view === 'add') onAdd(k);
+      else if (S.view === 'endpoint' || S.view === 'endpointModel') onEndpointForm(k);
       else if (S.edit) onEdit(k);
       else onPage(k);
       return S.closed;
@@ -871,6 +1227,11 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       S.msg = note ? { info: note } : S.msg;
       if (S.view === 'page' && S.edit) {
         S.edit.text += t;
+        return;
+      }
+      if (S.view === 'endpoint' || S.view === 'endpointModel') {
+        const r = focused();
+        if (r?.type === 'endpointText') endpointForm()[r.id] = t;
         return;
       }
       if (S.view === 'page') {
@@ -894,12 +1255,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     },
     /** What changed while the page was open, in a line for the chat's scrollback or `sumo config`'s output. */
     summary() {
-      const out = [];
-      for (const [, rows] of sections()) {
-        for (const r of rows) if (r.id in snap.v && snap.v[r.id] !== S.v[r.id]) out.push(`${r.label.toLowerCase()} ${show(r, snap.v[r.id])} → ${show(r, S.v[r.id])}`);
-      }
-      for (const m of Object.keys(S.on)) if (snap.on[m] !== S.on[m]) out.push(`${m} ${S.on[m] ? 'on' : 'off'}`);
-      return [...out, ...S.log];
+      return closedSummary ?? summaryNow();
     },
     get closed() {
       return S.closed;

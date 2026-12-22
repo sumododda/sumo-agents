@@ -3,17 +3,19 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ADVISOR_BETA, ADVISOR_SPENT, ADVISOR_SPENT_AT, ADVISOR_STOP_AT, advisorIn, advisorLine, advisorOf, advisorResult, advisorRuns, advisorTool, isAdvisorCall, isAdvisorResult } from './advisor.mjs';
 import { anthropicClient, authenticatedRequest, FALLBACK_BETA, loadSdk, resolveAnthropicCredential } from './auth.mjs';
-import { describeApiError, effortOn, laneOf, MODEL_IDS, modelId, modelName, offLine, pickedModel, switched, usableModels } from './catalog.mjs';
+import { describeApiError, effortOn, endpointSpec, laneOf, MODEL_IDS, modelId, modelName, offLine, pickedModel, supportsTools, switched, usableModels } from './catalog.mjs';
 import { converseCursor } from './cursor.mjs';
-import { getMeta, tx } from './db.mjs';
+import { getMeta, registerDbCredentials, tx } from './db.mjs';
+import { endpointIdentity } from './endpoints.mjs';
 import { handleEvent } from './hooks.mjs';
-import { ASK_TO_ACCEPT, beat, brief, getJob, goesOn, hasBrief, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, stallLine, takeInbox, toldToClose, treeOf } from './jobs.mjs';
+import { ASK_TO_ACCEPT, beat, brief, getJob, goesOn, hasBrief, jobEndpointBindings, noteOutsideRead, planOf, readState, runLockFile, seeHead, settle, stallLine, takeInbox, toldToClose, treeOf } from './jobs.mjs';
 import { isJobTool, jobTools, runJobTool } from './jobtools.mjs';
 import { takeLock } from './lock.mjs';
 import { DECLINED, gateMcp, isMcpTool, mcpReady, runMcpTool, TOOL_SEARCH } from './mcp.mjs';
 import { UsageError } from './memory.mjs';
 import { noteRewrite, prefixOf } from './cost.mjs';
 import { callModel, costOf, logRun, usageOf } from './model.mjs';
+import { isRetryableOpenAIError, sendOpenAI } from './openai.mjs';
 import { paths, REPO_ROOT } from './paths.mjs';
 import { getProject } from './projects.mjs';
 import { noteSessionOutside } from './sessions.mjs';
@@ -230,7 +232,10 @@ export function paramsFor({ model, effort, tools, text, system }) {
     context_management: { edits: CONTEXT_EDITS },
   };
   // A Claude model that does not take this effort is asked at the nearest it takes below it (`effortOn`); Cursor's runner does its own.
-  if (effort && effort !== 'none') params.output_config = { effort: laneOf(model) === 'claude' ? effortOn(model, effort) : effort };
+  if (effort && effort !== 'none') {
+    const wanted = laneOf(model) === 'cursor' ? effort : effortOn(model, effort);
+    if (wanted !== null) params.output_config = { effort: wanted };
+  }
   const thinking = thinkingFor(model);
   if (thinking) params.thinking = thinking;
   return withFallback(params, model);
@@ -268,7 +273,7 @@ export function jobParams({ job, text, system = systemPrompt(), mcp = [], adviso
 /** A conversation's own tools with the MCP ones after them, behind the search tool that finds them; just its own when there are none. */
 export const withMcp = (own, mcp) => (mcp.length > 0 ? [...own, TOOL_SEARCH, ...mcp] : own);
 /** A system prompt with the line that names the MCP servers, when there are any to name. */
-export const withServers = (system, registry) => (registry?.hasTools ? `${system}\n\n${registry.describe()}` : system);
+export const withServers = (system, registry, model) => (registry?.hasTools ? `${system}\n\n${registry.describe({ deferred: laneOf(model) !== 'openai' })}` : system);
 
 /**
  * The first of two guards on a job taking its own work unverified: the command as written — `--accept` on a finish,
@@ -375,6 +380,37 @@ async function heardFetch(url, init) {
 /** A reply that began and then sent nothing for `ms`: a failure of the connection, so the loop sends the request again (`retryable`). */
 export const wentSilent = (ms) => new Anthropic.APIConnectionTimeoutError({ message: `the reply stopped arriving: nothing came for ${Math.round(ms / 1000)} s, not even the API's keep-alive` });
 
+/** A conversation remembers each endpoint's address and credential reference, including after switching models. */
+const endpointBindings = new WeakMap();
+
+export function endpointBindingsOf(params) {
+  return { ...endpointBindings.get(params) };
+}
+
+export function restoreEndpointBindings(params, bindings) {
+  endpointBindings.set(params, Object.fromEntries(Object.entries(bindings ?? {}).map(([slug, identity]) => [slug, typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity) ? identity : null])));
+}
+
+export function assertEndpointBinding(db, model, bindings) {
+  if (laneOf(model) !== 'openai') return;
+  const spec = endpointSpec(model, db);
+  if (!spec || !Object.hasOwn(bindings, spec.slug)) return;
+  if (bindings[spec.slug] === null) throw new UsageError(`the saved conversation did not record the address or key of endpoint ${spec.slug} — start a new conversation or switch to a different endpoint or provider`);
+  if (bindings[spec.slug] !== endpointIdentity(spec)) throw new UsageError(`the address or key of ${spec.name} changed during this conversation — start a new conversation or switch to a different endpoint or provider`);
+}
+
+export function boundEndpoint(db, params, owner = params) {
+  if (laneOf(params.model) !== 'openai') return null;
+  const off = offLine(db, params.model);
+  if (off) throw new UsageError(off);
+  const bindings = endpointBindingsOf(owner);
+  assertEndpointBinding(db, params.model, bindings);
+  const spec = endpointSpec(params.model);
+  bindings[spec.slug] = endpointIdentity(spec);
+  endpointBindings.set(owner, bindings);
+  return spec;
+}
+
 /**
  * The default transport: streamed, so a long turn never trips the HTTP timeout; the text and the thinking said as they come,
  * and each block of the reply as it ends. The client sends nothing again by itself: the loop does, where the wait is
@@ -382,7 +418,21 @@ export const wentSilent = (ms) => new Anthropic.APIConnectionTimeoutError({ mess
  * A reply that has begun and then sends no byte for `idleMs` is dropped and fails as a connection does (`wentSilent`), for
  * the loop to send again; `onAlive` hears every piece that does arrive, the API's keep-alives included.
  */
-export async function sendToApi(params, { onText, onThinking, onBlock, onAlive, signal, retries = 0, idleMs = STREAM_IDLE_MS } = {}) {
+export async function sendToApi(params, { onText, onThinking, onBlock, onAlive, signal, retries = 0, idleMs = STREAM_IDLE_MS, endpoint = null } = {}) {
+  if (laneOf(params.model) === 'openai') {
+    const spec = endpoint ?? endpointSpec(params.model);
+    if (!spec) throw new UsageError(`${params.model} is no longer configured — add it under API endpoints in sumo config`);
+    if (spec.ok === false) throw new UsageError(`${params.model} needs to be checked again in sumo config`);
+    return sendOpenAI(params, spec, { onText, onThinking, onBlock, onAlive, signal, retries, idleMs, timeoutMs: REQUEST_TIMEOUT_MS });
+  }
+  // Endpoint reasoning cannot be replayed on the Messages API; a summary written through an endpoint is ordinary text there.
+  if (params.messages.some((message) => Array.isArray(message.content) && message.content.some((block) => block.openai))) {
+    params = { ...params, messages: params.messages.flatMap((message) => {
+      if (!Array.isArray(message.content) || !message.content.some((block) => block.openai)) return [message];
+      const content = message.content.filter((block) => !(block.type === 'thinking' && block.openai)).map((block) => block.type === 'compaction' && block.openai ? { type: 'text', text: block.content } : block);
+      return content.length > 0 ? [{ ...message, content }] : [];
+    }) };
+  }
   const credential = resolveAnthropicCredential();
   const client = anthropicClient({ timeout: REQUEST_TIMEOUT_MS, maxRetries: retries, fetch: heardFetch }, credential);
   const silence = new AbortController();
@@ -418,6 +468,7 @@ export async function sendToApi(params, { onText, onThinking, onBlock, onAlive, 
  * API sent down an open stream has no status, only a type; a 4xx is the request's own fault, except being told to wait.
  */
 export function retryable(cause) {
+  if (isRetryableOpenAIError(cause)) return true;
   if (!(cause instanceof Anthropic.APIError) || cause instanceof Anthropic.APIUserAbortError) return false;
   if (cause instanceof Anthropic.APIConnectionError) return true;
   if (cause.status === undefined) return ['overloaded_error', 'api_error', 'rate_limit_error'].includes(cause.type ?? cause.error?.error?.type);
@@ -434,7 +485,7 @@ export function retryDelay(cause, attempt, { baseMs, capMs } = RETRY, random = M
 
 /** What went wrong with a request, in one short line: the status and the API's own words, not the JSON they came in. */
 /** The API's refusal of a conversation too big for the model to take whole: a 400 that says so. */
-const overflowed = (cause) => cause?.status === 400 && /prompt is too long/i.test(describeFailure(cause));
+const overflowed = (cause) => cause?.status === 400 && /prompt is too long|context.length|context window|maximum context/i.test(describeFailure(cause));
 
 export function describeFailure(cause) {
   if (cause instanceof Anthropic.APIError && (cause.error?.error?.message || cause.type)) {
@@ -710,8 +761,15 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
   // The ledger names the model that answered: with a fallback that is not always the one asked for.
   const log = (result, note, model = params.model) => logRun(db, { kind: ledger.kind, model, result, note, now: now(), jobId: ledger.jobId ?? null, sessionId: ledger.sessionId ?? null });
   const heard = () => heardFrom(inbox);
-  const interrupted = () => {
-    log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: interrupted`);
+  const failedRequest = (cause) => {
+    const usage = usageOf(params.model, cause?.usage ?? null);
+    totals.inputTokens += usage.inputTokens;
+    totals.outputTokens += usage.outputTokens;
+    totals.costUsd += usage.costUsd;
+    return { ok: false, usage };
+  };
+  const interrupted = (result = { ok: false, usage: usageOf(params.model, null) }) => {
+    if (result) log(result, `turn ${turns}: interrupted`);
     return { turns, stop: 'interrupted', error: null, text, totals, toldLast };
   };
   const watch = roundWatch({ ctx, budget, clock, circling, remind, meter, now });
@@ -754,7 +812,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
   async function shed() {
     compactedAt = turns;
     try {
-      const summary = await send(compactionParams(params, compact.instructions), { signal, retries: QUIET_RETRIES });
+      const summary = await send(compactionParams(params, compact.instructions), { signal, retries: QUIET_RETRIES, endpoint: boundEndpoint(db, params) });
       const block = summary.content.find((b) => b.type === 'compaction' && b.content);
       const by = summary.model ?? params.model;
       const spent = usageOf(by, summary.usage);
@@ -769,8 +827,9 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
       onCompact?.({ turns, before: totals.contextTokens, summary: block.content });
       return true;
     } catch (cause) {
+      const result = failedRequest(cause);
+      log(result, `turn ${turns} compaction: ${signal?.aborted ? 'interrupted' : describeFailure(cause).slice(0, 200)}`);
       if (signal?.aborted) return 'interrupted';
-      log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns} compaction: ${describeFailure(cause).slice(0, 200)}`);
       return false;
     }
   }
@@ -792,42 +851,48 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     let response;
     // The same request, sent again while the API or the connection is the trouble; nothing of a failed try is kept.
     for (let attempt = 0; ; ) {
+      if (overBudget()) return { turns, stop: 'budget', error: null, text, totals, toldLast };
       if (overTime()) return { turns, stop: 'time', error: null, text, totals, toldLast };
       onRequest?.(turns);
       try {
-        response = await send(params, { onText, onThinking, onBlock, onAlive, signal });
+        registerDbCredentials(db);
+        response = await send(params, { onText, onThinking, onBlock, onAlive, signal, endpoint: boundEndpoint(db, params) });
         break;
       } catch (cause) {
         endHosted();
-        if (signal?.aborted) return interrupted();
+        const result = failedRequest(cause);
+        if (signal?.aborted) return interrupted(result);
         const why = describeFailure(cause).slice(0, 200);
+        if (overBudget()) {
+          log(result, `turn ${turns}: ${why} — budget reached`);
+          return { turns, stop: 'budget', error: null, text, totals, toldLast };
+        }
         if (attempt < retry.limit && retryable(cause)) {
           attempt++;
           const delayMs = retryDelay(cause, attempt, retry);
-          log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: try ${attempt} of ${retry.limit} again in ${delayMs} ms — ${why}`);
+          log(result, `turn ${turns}: try ${attempt} of ${retry.limit} again in ${delayMs} ms — ${why}`);
           onRetry?.({ attempt, limit: retry.limit, delayMs, reason: why });
-          if (await pause(delayMs, signal)) return interrupted();
+          if (await pause(delayMs, signal)) return interrupted(null);
           continue;
         }
         // Refused over a picture a call just viewed (cut short, or of a kind it will not read): sent again with that said in its place.
         // Once at most for a round: the pictures are gone from it after this.
         if (cause?.status === 400 && /image/i.test(why) && withoutPictures(params.messages, why)) {
-          log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: ${why} — sent again without the picture`);
+          log(result, `turn ${turns}: ${why} — sent again without the picture`);
           markTail(params.messages);
           continue;
         }
         // A conversation the model no longer takes whole is summarized, once, and sent again from the summary; refused again, the run ends as any error ends it.
         if (compact && overflowed(cause) && !shedForLength) {
           shedForLength = true;
-          log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: ${why} — summarizing to go on`);
+          log(result, `turn ${turns}: ${why} — summarizing to go on`);
           const shedding = await shed();
-          if (shedding === 'interrupted') return interrupted();
+          if (shedding === 'interrupted') return interrupted(null);
           if (shedding) {
             markTail(params.messages);
             continue;
           }
-        }
-        log({ ok: false, usage: usageOf(params.model, null) }, `turn ${turns}: ${why}`);
+        } else log(result, `turn ${turns}: ${why}`);
         return { turns, stop: 'error', error: describeFailure(cause).slice(0, 300), status: cause.status ?? null, text, totals, toldLast };
       }
     }
@@ -888,6 +953,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
 
     totals.toolCalls += calls.length;
     const answer = async (call) => {
+      registerDbCredentials(db);
       if (overTime()) return { type: 'tool_result', tool_use_id: call.id, content: 'not run: the job reached its time limit', is_error: true };
       if (signal?.aborted) return { type: 'tool_result', tool_use_id: call.id, content: 'not run: interrupted by the user', is_error: true };
       // A call that follows `finish` or `ask` in the same reply: the job closed with the call before it, and an edit made now
@@ -948,7 +1014,7 @@ export async function converse(db, params, { send = sendToApi, ctx, ledger, befo
     // Past the band where the work must either stop or shed its past: the conversation so far is summarized server-side, here, at the
     // end of a tool round, and goes on from the summary. A summary that cannot be had costs nothing but its request: the run goes on as it was.
     if (compact && !overBudget() && !overTime() && totals.contextTokens >= compact.at && turns - compactedAt >= COMPACT_GAP) {
-      if ((await shed()) === 'interrupted') return interrupted();
+      if ((await shed()) === 'interrupted') return interrupted(null);
     }
   }
 
@@ -1018,13 +1084,15 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
   // A model a later Discover no longer lists is refused as one switched off is, with the way out.
   const off = job.model && switched(db, modelName(job.model)) ? offLine(db, modelName(job.model), 'abandon it and create it again') : null;
   if (off) throw new UsageError(`j${id} cannot run: ${off}`);
+  if (laneOf(job.model) === 'openai' && !supportsTools(job.model)) throw new UsageError(`j${id} cannot run: ${job.model} does not support tool calls — choose a model that can run jobs`);
+  const bindings = jobEndpointBindings(db, job);
   const project = getProject(db, job.project);
   const tree = treeOf(db, id);
   if (tree && !existsSync(tree.path)) throw new UsageError(`j${id}'s worktree, ${tree.path}, no longer exists — abandon it and create it again`);
   // A start that died before its brief was written left a job with nothing to tell it what to do: it is not run on nothing.
   if (!hasBrief(id)) throw new UsageError(`j${id} has no brief — its start was cut off before one was written, and there is nothing to run it on. Abandon it and delegate the work again (the job tool, action abandon; from a terminal: sumo job abandon ${id})`);
   // Whom this job may ask, by the setting and the switches as they are now: the next model up that is on, or nobody.
-  const advisor = (getMeta(db, 'config.jobs.advisor') ?? CONFIG_DEFAULTS['jobs.advisor']) === 'on' ? advisorOf(job.model, usableModels(db)) : null;
+  const advisor = laneOf(job.model) === 'claude' && (getMeta(db, 'config.jobs.advisor') ?? CONFIG_DEFAULTS['jobs.advisor']) === 'on' ? advisorOf(job.model, usableModels(db)) : null;
   // What this job may spend, by the setting as it is now; shared by both runs, so the second goes on from what the first spent.
   const usd = jobBudget(db);
   const budget = usd === null ? null : { usd, spent: 0, warned: false };
@@ -1129,7 +1197,8 @@ export async function runJob(db, id, { send = sendToApi, cursorSdk = null, now, 
       }
     }
     // Its limits are said before its first request, and where it stands against them as it goes (`METER`): one learned of at 80% is met too late to plan for.
-    const params = jobParams({ job, text: `${brief(db, id)}${LIMITS({ usd, minutes, compacts: !onCursor })}${baselined}`, system: withServers(systemPrompt(weightOf(db, job.model)), registry), mcp: registry?.tools(), advisor });
+    const params = jobParams({ job, text: `${brief(db, id)}${LIMITS({ usd, minutes, compacts: !onCursor })}${baselined}`, system: withServers(systemPrompt(weightOf(db, job.model)), registry, job.model), mcp: registry?.tools(), advisor });
+    restoreEndpointBindings(params, bindings);
     // A job that outgrows the context is summarized and goes on; its brief is on disk for whatever the summary left out, and what code
     // recorded of its work is said after the summary.
     const compact = { at: COMPACT_AT, instructions: COMPACT_INSTRUCTIONS, brief: `Your brief, whole, is printed by: sumo job brief ${id}`, state: () => jobWork(db, id, ctx.cwd) };

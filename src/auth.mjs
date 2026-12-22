@@ -28,8 +28,32 @@ export const effortOnly = (m) => m.role === 'system' && Array.isArray(m.content)
 // Pin the protocol version so authentication does not depend on a local Claude installation.
 const CLAUDE_CODE_VERSION = '2.1.280';
 
-/** The names Sumo's credentials are read from — Anthropic's, and Cursor's for jobs on its models — and the only names a command run for the model goes without. */
+/** The names Sumo's credentials are read from, and the names a command run for the model goes without. */
 export const CREDENTIAL_NAMES = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'CURSOR_API_KEY'];
+const endpointCredentialNames = new Set();
+export const isEndpointCredentialName = (name) => endpointCredentialNames.has(name);
+
+// These names locate the runtime and distinguish commands from the user and the model's shell.
+const RUNTIME_ENV_NAMES = new Set([
+  'SUMO_TOOL', 'SUMO_JOB', 'SUMO_SESSION', 'SUMO_CALL', 'SUMO_CHECKS_WRAP', 'SUMO_JOB_TAB', 'SUMO_ROUTED',
+  'CLAUDECODE', 'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD', 'TMPDIR', 'TMP', 'TEMP',
+  'NODE_OPTIONS', 'NODE_PATH', 'NODE_USE_SYSTEM_CA',
+]);
+
+export function endpointCredentialNameProblem(name) {
+  if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name)) return 'endpoint credential must name an environment variable';
+  if (name.startsWith('SUMO_AGENTS_') || RUNTIME_ENV_NAMES.has(name)) return 'endpoint credential variable name is reserved for the runtime';
+  return null;
+}
+
+/** A configured endpoint names an environment variable. Keep it protected for the lifetime of this process, including after an edit or removal. */
+export function registerCredentialNames(names) {
+  for (const name of names) {
+    if (endpointCredentialNameProblem(name)) continue;
+    endpointCredentialNames.add(name);
+    if (!CREDENTIAL_NAMES.includes(name)) CREDENTIAL_NAMES.push(name);
+  }
+}
 
 /** Resolve one credential without ever copying it into a child process or output. API keys keep their documented precedence. */
 export function resolveAnthropicCredential(env = process.env) {

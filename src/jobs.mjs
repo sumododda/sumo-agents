@@ -3,8 +3,9 @@ import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirS
 import { basename, dirname, join, relative } from 'node:path';
 import { applyOps } from './apply.mjs';
 import { briefFacts, card, ruleLines } from './card.mjs';
-import { usableModels } from './catalog.mjs';
+import { endpointSpec, laneOf, offLine, usableModels } from './catalog.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
+import { endpointIdentity } from './endpoints.mjs';
 import { autoGuides, guideBody, matchGuide, WORKER_GUIDES } from './guides.mjs';
 import { guardCommand, lex } from './guard.mjs';
 import { alive, heldBy, takeLock } from './lock.mjs';
@@ -520,14 +521,26 @@ function besideLines(project, other, tree) {
  * stand then, after the work it waited for. A retry of such a job names them as `waited`: they are done, so it is made
  * started, not queued, and furnished at once — their reports in its brief, their outside reads its own.
  */
+const jobEndpointKey = (id) => `job.endpoint.${id}`;
+
+/** A queued or interrupted job carries the destination it was created for, even after the registry is edited. */
+export function jobEndpointBindings(db, job) {
+  if (laneOf(job.model) !== 'openai') return {};
+  const spec = endpointSpec(job.model, db);
+  const recorded = getMeta(db, jobEndpointKey(job.id));
+  if (!spec || !recorded || recorded !== endpointIdentity(spec)) throw new UsageError(`j${job.id} cannot run: the endpoint address or key reference changed or was not recorded — create a new job`);
+  return { [spec.slug]: recorded };
+}
+
 export async function newJob(db, { project: nameOrAlias, title, agent = 'worker', task, guide: guideName, reviews, testsMayChange = false, retryOf, start, attempts = 1, ownTree = false, route: routed, after = [], waited = [], now = new Date().toISOString() }) {
+  if (routed && laneOf(routed.model) === 'openai' && !endpointSpec(routed.model, db)?.capabilities.tools) throw new UsageError(`${routed.model} does not support tool calls — choose a model that can run jobs`);
   // An option another kind of job has no use for is refused before anything is made: read and dropped, a review asked for in
   // two attempts made two workers and reviewed nothing, and a scout was told nothing of the tests it was let change.
   if (reviews !== undefined && agent !== 'reviewer') throw new UsageError('--reviews goes with --agent reviewer');
   if (testsMayChange && agent !== 'worker') throw new UsageError('--tests-may-change goes with a worker');
   const waits = [...new Set(after)];
   if (waits.length > 0 && attempts !== 1) throw new UsageError('`after` does not go with several attempts: queue one job, or make the attempts once the jobs they wait for are done');
-  if (attempts !== 1) return newAttempts(db, { project: nameOrAlias, title, agent, task, guide: guideName, testsMayChange, attempts, now });
+  if (attempts !== 1) return newAttempts(db, { project: nameOrAlias, title, agent, task, guide: guideName, testsMayChange, attempts, route: routed, now });
   if (!AGENTS.includes(agent)) throw new UsageError(`--agent is one of: ${AGENTS.join(', ')}`);
   if (!title?.trim()) throw new UsageError('a job needs a --title');
   if (!task?.trim()) throw new UsageError('describe the task on stdin — see guides/delegation.md for the five headings');
@@ -559,6 +572,19 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
   // A job's own stand-in session (`job:j3`, see loop.mjs) is no one's conversation: it is never the session a new job belongs to.
   const session = db.prepare(`SELECT id FROM sessions WHERE id NOT LIKE 'job:%' ORDER BY COALESCE(last_turn_at, started_at) DESC LIMIT 1`).get();
   const { job, other } = tx(db, () => {
+    let binding = null;
+    if (laneOf(route.model) === 'openai') {
+      const off = offLine(db, route.model);
+      if (off) throw new UsageError(off);
+      const spec = endpointSpec(route.model);
+      if (!spec?.capabilities.tools) throw new UsageError(`${route.model} does not support tool calls — choose a model that can run jobs`);
+      binding = endpointIdentity(spec);
+      if (route.endpointBinding && route.endpointBinding !== binding) throw new UsageError('the endpoint changed while creating the attempts — create a new job');
+      if (retryOf !== undefined && retryOf !== null) {
+        const old = getJob(db, retryOf);
+        if (laneOf(old.model) === 'openai' && old.model.split('/')[1] === spec.slug && getMeta(db, jobEndpointKey(old.id)) !== binding) throw new UsageError(`j${old.id}'s endpoint changed or was not recorded — create a new job`);
+      }
+    }
     // A database put back from a backup has an older counter than the job folders on disk: the next id must not be one
     // whose folder is still there, or the new job reads another job's notes and report as its own.
     const onDisk = existsSync(paths().jobs) ? Math.max(0, ...readdirSync(paths().jobs).filter((name) => /^\d+$/.test(name)).map(Number)) : 0;
@@ -575,6 +601,7 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
       )
       .run(project.slug, title.trim(), agent, session?.id ?? null, now, now, route.model, route.effort, route.reason, retryOf ?? null, route.risky ? 1 : 0, waits.length > 0 || waited.length > 0 ? JSON.stringify(waits.length > 0 ? waits : waited) : null, waits.length > 0 ? 1 : null);
     const id = Number(lastInsertRowid);
+    if (binding) setMeta(db, jobEndpointKey(id), binding);
     // The sorting that routed it was asked before it was there: now it is the job's, in the ledger.
     sortingOf(db, route, id);
     // Asked where the job is written: of two workers made at once, the second always sees the first. A queued one asks when it starts.
@@ -591,6 +618,7 @@ export async function newJob(db, { project: nameOrAlias, title, agent = 'worker'
     } else tree = furnish(db, job, project, { task, guide, judged, reviews, testsMayChange, start, ownTree, other, now });
   } catch (cause) {
     db.prepare('DELETE FROM jobs WHERE id = ?').run(job.id);
+    db.prepare('DELETE FROM meta WHERE key = ?').run(jobEndpointKey(job.id));
     rmSync(dirOf(job.id), { recursive: true, force: true });
     throw cause;
   }
@@ -657,6 +685,7 @@ export function startQueued(db, id, now = new Date().toISOString()) {
     // Started or closed by another process between the look and the lock: its files are that one's to write, and it is that one's to run.
     const still = getJob(db, id);
     if (!isOpen(still) || (!still.queued && hasBrief(id))) return { elsewhere: true };
+    jobEndpointBindings(db, still);
     const project = getProject(db, job.project);
     // A tree a start that died had made: nothing ran in it, and this start makes its own.
     if (existsSync(join(dirOf(id), 'tree'))) dropTree(project.path, join(dirOf(id), 'tree'));
@@ -693,7 +722,7 @@ async function newAttempts(db, { attempts, title, ...options }) {
   try {
     for (let n = 1; n <= attempts; n++) {
       const first = made[0]?.job;
-      const route = first && { model: first.model, effort: first.effort, reason: first.route_reason, risky: first.risky === 1 };
+      const route = first ? { model: first.model, effort: first.effort, reason: first.route_reason, risky: first.risky === 1, endpointBinding: getMeta(db, jobEndpointKey(first.id)) } : options.route;
       made.push(await newJob(db, { ...options, title: `${title.trim()} (attempt ${n} of ${attempts})`, ownTree: true, route }));
     }
   } catch (cause) {

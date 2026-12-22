@@ -6,7 +6,7 @@ import {
 import { homedir, hostname } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { anthropicClient, authenticatedRequest, FALLBACK_BETA, resolveAnthropicCredential } from './auth.mjs';
-import { allModels, askableModels, assertOn, CHEAPEST, describeApiError, discoverModels, discoverySummary, knownModel, modelLadder, MODELS, modelsChecked, modelStates, NONE_ASKABLE, pickedModel, unaskable } from './catalog.mjs';
+import { allModels, askableModels, assertOn, CHEAPEST, describeApiError, discoverModels, discoverySummary, knownModel, laneOf, modelLadder, MODELS, modelsChecked, modelStates, NONE_ASKABLE, onModels, pickedModel, unaskable } from './catalog.mjs';
 import { getMeta, openDb, SCHEMA_VERSION, schemaVersion, setMeta } from './db.mjs';
 import { savedScorecard } from './scorecard.mjs';
 import { damaged, restoreHint } from './export.mjs';
@@ -132,7 +132,7 @@ const PICKERS = { 'route.model': 'the model that sorts work for routing', 'memor
  * stored is no model that is on and can take the question — the `local` an older Sumo stored, a model since switched off.
  */
 export function settingOf(db, key) {
-  const stored = getMeta(db, `config.${key}`) ?? CONFIG_DEFAULTS[key];
+  const stored = getMeta(db, `config.${key}`) ?? (key === 'jobs.floor' ? modelLadder(db)[0] : null) ?? CONFIG_DEFAULTS[key];
   if (!Object.hasOwn(PICKERS, key) || (key === 'memory.model' && stored === 'off')) return stored;
   return askableModels(db).includes(stored) ? stored : CHEAPEST;
 }
@@ -300,6 +300,7 @@ export async function doctor() {
     const setting = (key) => getMeta(db, `config.${key}`) ?? CONFIG_DEFAULTS[key];
     stored = {
       models: modelStates(db),
+      available: onModels(db),
       checked: modelsChecked(db),
       configured: ['chat.model'].map((key) => [key, setting(key)]),
       // Each setting that picks a model for a question outside a conversation: what is stored, and the model that answers now.
@@ -319,12 +320,14 @@ export async function doctor() {
 
   // The models the chat, the router and the passes may use: none on means nothing can run, and a chat set to one that is off runs nothing either.
   if (stored.models) {
-    const on = MODELS.filter((name) => stored.models[name].on);
-    const off = MODELS.filter((name) => !stored.models[name].on);
+    const custom = Object.keys(stored.models).filter((name) => laneOf(name) === 'openai');
+    const names = custom.length > 0 ? [...MODELS, ...custom] : MODELS;
+    const on = names.filter((name) => stored.models[name]?.on);
+    const off = names.filter((name) => !stored.models[name]?.on);
     check(on.length > 0, `models on: ${on.join(', ') || 'none'}${off.length > 0 ? `; off: ${off.join(', ')}` : ''}`, 'turn one on under API models, on the settings page: sumo config');
     check(stored.checked !== null, `models checked against the API${stored.checked ? ` (${stored.checked.slice(0, 10)})` : ''}`, 'API models › Discover, on the settings page: sumo config', true);
     for (const [key, value] of stored.configured) {
-      if (MODELS.includes(value)) check(stored.models[value].on, `${key} is on (${value})`, `turn ${value} on under API models, or pick another model, on the settings page: sumo config`);
+      if (value !== 'auto' && names.includes(value)) check(stored.models[value].on, `${key} is on (${value})`, `turn ${value} on under API models, or pick another model, on the settings page: sumo config`);
     }
     // Sorting for routing and filing memory are paid calls to one model each: which, and a pick that is not in force said beside it.
     for (const { key, stored: picked, inUse, why } of stored.pickers) {
@@ -406,7 +409,10 @@ export async function doctor() {
 
   // The chat, every job, the router's sorting and the memory pass all go to the API.
   const standInKey = Boolean(process.env.SUMO_AGENTS_MODEL_CMD);
-  check(
+  const customAvailable = stored.available?.some((name) => laneOf(name) === 'openai');
+  if (customAvailable) check(true, 'an API endpoint model is available', '');
+  else if (Object.keys(stored.models ?? {}).some((name) => laneOf(name) === 'openai') && !resolveAnthropicCredential() && !standInKey) check(false, 'an API endpoint model is available', 'check its models and key in sumo config');
+  else check(
     standInKey || Boolean(resolveAnthropicCredential()),
     'an Anthropic credential (every call)',
     'export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN',

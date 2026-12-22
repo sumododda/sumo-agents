@@ -1,5 +1,6 @@
 import { chmodSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { registerCredentialNames } from './auth.mjs';
 import { homeProblem, paths } from './paths.mjs';
 import { DatabaseSync } from './sqlite.mjs';
 
@@ -680,7 +681,18 @@ function opened(file) {
     throw cause;
   }
   migrate(db);
+  registerDbCredentials(db);
   return db;
+}
+
+export function registerDbCredentials(db) {
+  // Credentials must be protected before a command reads memory, starts a shell or connects to MCP, even if it never lists models.
+  try {
+    const endpoints = JSON.parse(getMeta(db, 'models.endpoints') ?? '[]');
+    if (Array.isArray(endpoints)) registerCredentialNames(endpoints.map((endpoint) => endpoint?.keyEnv));
+  } catch {
+    // A malformed listing is diagnosed by the endpoint configuration reader.
+  }
 }
 
 /** How many copies made before a migration are kept: the newest. */

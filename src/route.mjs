@@ -1,4 +1,4 @@
-import { EFFORTS, effortOn, effortsOf, ladderRank, modelId, MODELS, NAMED, NONE_ASKABLE, pickedModel, sameModel, splitRoute, usableJobModels, usableModels } from './catalog.mjs';
+import { EFFORTS, effortOn, effortsOf, endpointSpec, ladderRank, laneOf, listedPrice, modelCredentialAvailable, modelId, modelLadder, modelStates, MODELS, NAMED, NONE_ASKABLE, pickedModel, sameModel, splitRoute, supportsTools, usableJobModels, usableModels } from './catalog.mjs';
 import { getMeta } from './db.mjs';
 import { activeScorecard, costSource, routeScore, savedScorecard, scorecardFault } from './scorecard.mjs';
 import { CONFIG_DEFAULTS } from './setup.mjs';
@@ -58,7 +58,7 @@ const RULE = [['mechanical', 'haiku'], ['routine', 'sonnet'], ['hard', 'opus'], 
  */
 function modelRule(models) {
   const may = MODELS.filter((m) => models.includes(m));
-  if (may.length === 0) return '';
+  if (may.length === 0) return models.length > 0 ? ` Choose among ${models.join(', ')}; they are listed cheapest first. Match the reasoning the work needs.` : '';
   const nearest = (m) => nearestOn(may, m);
   const kinds = new Map();
   for (const [kind, model] of RULE) kinds.set(nearest(model), [...(kinds.get(nearest(model)) ?? []), kind]);
@@ -216,6 +216,9 @@ function routesFrom(card, usable, at, top) {
   return usable.flatMap((model) => efforts(model).map((effort) => ({ model, effort, on: routeScore(card, model, effort, EFFORTS) }))).filter((r) => r.on);
 }
 
+/** A benchmark vendor's task cost does not establish an arbitrary endpoint's price. */
+const benchmarkCostSource = (routes) => costSource(routes.filter((route) => laneOf(route.model) !== 'openai').map((route) => route.on));
+
 /**
  * What a pick would price each route at — `{ model, effort, price }`, `price` null where a route has none — over `usable`, from
  * the `lowest` effort to the `highest`, with the `ledger` or without: the very prices `pickRoute` chooses by, for a look at them
@@ -223,7 +226,7 @@ function routesFrom(card, usable, at, top) {
  */
 export function routePrices({ card, usable, ledger = null, highest = null, lowest = null }) {
   const top = highest ? EFFORTS.indexOf(highest) : EFFORTS.length - 1;
-  const source = costSource(routesFrom(card, usable, 0, top).map((r) => r.on));
+  const source = benchmarkCostSource(routesFrom(card, usable, 0, top));
   return boundedFromAbove(priceRoutes(routesFrom(card, usable, Math.min(lowest ? EFFORTS.indexOf(lowest) : 0, top), top), ledger, card, source)).map(({ model, effort, price }) => ({ model, effort, price: price ?? null }));
 }
 
@@ -253,7 +256,7 @@ export function pickRoute({ card, usable, kind, surface, risky = false, hardens 
   const avoided = new Set(avoid.map((route) => runOf(...splitRoute(route))));
   const routesAt = (at) => routesFrom(card, usable, at, top);
   // One source's costs for the whole pick, whatever the floor: the one that prices the most of the routes this job may take.
-  const source = costSource(routesAt(0).map((r) => r.on));
+  const source = benchmarkCostSource(routesAt(0));
   const pricedAt = (at) => boundedFromAbove(priceRoutes(routesAt(at), ledger, card, source));
   const isAvoided = (r) => avoided.has(runOf(r.model, r.effort));
   const climbs = (r) => above === null || byScore(r.on.score, above.score + RETRY_GAIN) >= 0 || (r.effort === above.effort && byScore(r.on.score, above.score) > 0);
@@ -339,9 +342,14 @@ export function ledgerCost(db, agent) {
   const jobs = db
     .prepare(
       `SELECT j.model AS model, j.effort AS effort, j.status AS status, SUM(r.cost_usd) AS cost, SUM(r.input_tokens) AS input, SUM(COALESCE(r.cache_read_tokens, 0)) AS cached,
-              SUM(COALESCE(r.cache_creation_tokens, 0)) AS written, SUM(r.output_tokens) AS output, COUNT(*) AS requests
+              SUM(COALESCE(r.cache_creation_tokens, 0)) AS written, SUM(r.output_tokens) AS output, COUNT(*) AS requests,
+              SUM(CASE WHEN r.model = j.model THEN COALESCE(r.input_tokens, 0) ELSE 0 END) AS own_input,
+              SUM(CASE WHEN r.model = j.model THEN COALESCE(r.cache_read_tokens, 0) ELSE 0 END) AS own_cached,
+              SUM(CASE WHEN r.model = j.model THEN COALESCE(r.output_tokens, 0) ELSE 0 END) AS own_output,
+              SUM(CASE WHEN r.model = j.model THEN 0 ELSE COALESCE(r.cost_usd, 0) END) AS other_cost
          FROM jobs j JOIN model_runs r ON r.job_id = j.id
-        WHERE j.model IS NOT NULL AND j.status IN ('done', 'failed') AND j.agent = ? GROUP BY j.id HAVING SUM(r.cost_usd) > 0`,
+        WHERE j.model IS NOT NULL AND j.status IN ('done', 'failed') AND j.agent = ? GROUP BY j.id
+        HAVING SUM(r.cost_usd) > 0 OR (j.model LIKE 'openai/%' AND own_input + own_output > 0)`,
     )
     .all(agent);
   const done = jobs.filter((j) => j.status === 'done').length;
@@ -351,10 +359,22 @@ export function ledgerCost(db, agent) {
   for (const j of jobs) {
     const run = runOf(j.model, j.effort);
     const seen = own.get(run) ?? { sum: 0, n: 0 };
-    own.set(run, { sum: seen.sum + j.cost, n: seen.n + (j.status === 'done' ? 1 : 0) });
+    own.set(run, {
+      sum: seen.sum + (j.cost ?? 0), n: seen.n + (j.status === 'done' ? 1 : 0),
+      ...(laneOf(j.model) === 'openai' ? {
+        usage: {
+          input: (seen.usage?.input ?? 0) + j.own_input,
+          cached: (seen.usage?.cached ?? 0) + j.own_cached,
+          output: (seen.usage?.output ?? 0) + j.own_output,
+          otherCost: (seen.usage?.otherCost ?? 0) + j.other_cost,
+        },
+      } : {}),
+    });
   }
   return {
-    own: new Map([...own].filter(([, { n }]) => n > 0).map(([route, { sum, n }]) => [route, { cost: sum / n, jobs: n }])),
+    own: new Map([...own].filter(([, { n }]) => n > 0).map(([route, { sum, n, usage }]) => [route, {
+      cost: sum / n, jobs: n, ...(usage ? { usage: Object.fromEntries(Object.entries(usage).map(([name, value]) => [name, value / n])) } : {}),
+    }])),
     typical: { input: mean('input'), cached: mean('cached'), written: mean('written'), output: mean('output') },
     requests: mean('requests'),
   };
@@ -381,9 +401,11 @@ export function ledgerCost(db, agent) {
  */
 function priceRoutes(routes, ledger, card, source) {
   const priced = (cost, per) => (cost > 0 ? { cost, per } : null);
+  const free = (model) => laneOf(model) === 'openai' && listedPrice(model)?.input === 0 && listedPrice(model)?.output === 0 ? { cost: 0, per: `${ledger ? 'a job' : 'a task'}, at its configured token rates` } : null;
   const benchmark = (on) => on?.costs[source] ?? null;
-  if (!ledger) return routes.map((r) => ({ ...r, price: priced(benchmark(r.on), 'a task on the benchmarks') }));
+  if (!ledger) return routes.map((r) => ({ ...r, price: laneOf(r.model) === 'openai' ? free(r.model) : priced(benchmark(r.on), 'a task on the benchmarks') }));
   const ratios = [...ledger.own]
+    .filter(([route]) => laneOf(splitRoute(route)[0]) !== 'openai')
     .map(([route, mine]) => [mine, benchmark(routeScore(card, ...splitRoute(route), EFFORTS))])
     .filter(([, cost]) => cost > 0)
     .map(([mine, cost]) => mine.cost / cost)
@@ -397,6 +419,17 @@ function priceRoutes(routes, ledger, card, source) {
     const n = ledger.requests > 0 ? ledger.requests : 1;
     return n * costOf(modelId(model), { input_tokens: Math.max(0, t.input - t.cached - t.written) / n, cache_read_input_tokens: t.cached / n, cache_creation_input_tokens: t.written / n, output_tokens: t.output / n });
   };
+  // Price endpoint requests using the rates the user configured, never a benchmark's vendor or the endpoint's old price.
+  // A typical job at an unmeasured endpoint assumes no cache discount; measured runs use their actual cache reads.
+  const endpointPrice = (route) => {
+    const mine = ledger.own.get(runOf(route.model, route.effort));
+    const measured = mine?.usage && mine.usage.input + mine.usage.output > 0;
+    const { input, output } = measured ? mine.usage : ledger.typical;
+    const cached = measured ? mine.usage.cached : 0;
+    const cost = costOf(route.model, { input_tokens: Math.max(0, input - cached), cache_read_input_tokens: cached, output_tokens: output });
+    const other = measured ? mine.usage.otherCost : 0;
+    return priced(cost + other, measured ? `a job, by the tokens of its ${mine.jobs} done at its configured rates` : "a job, the ledger's typical one at its configured rates");
+  };
   const scaled = `a job, from the benchmarks scaled to the ledger's (×${scale?.toPrecision(2)})`;
   // What the source says of the model's other efforts, scaled: the efforts it prices above this one, and the dearest below.
   const others = (r) => {
@@ -405,6 +438,9 @@ function priceRoutes(routes, ledger, card, source) {
     return { above: costs.some(([rank]) => rank > at), below: Math.max(0, ...costs.filter(([rank]) => rank < at).map(([, cost]) => cost * scale)) };
   };
   return routes.map((r) => {
+    const given = free(r.model);
+    if (given) return { ...r, price: given };
+    if (laneOf(r.model) === 'openai') return { ...r, price: endpointPrice(r) };
     if (benchmark(r.on) > 0 && scale !== null) return { ...r, price: priced(benchmark(r.on) * scale, scaled) };
     const beside = scale === null ? { above: false, below: 0 } : others(r);
     // Priced above by the benchmarks: theirs is the bound, in their unit, and nothing of the route's own is set beside it.
@@ -441,6 +477,16 @@ export function routingBy(db, usable, who = 'jobs') {
 /** Why no model can be routed to here, with what to do, or null while one can: none is on, or only Cursor's in a shell without its key. */
 function cannotRun(db) {
   if (usableJobModels(db).length > 0) return null;
+  const blocked = Object.entries(modelStates(db)).filter(([name, state]) => laneOf(name) === 'openai' && state.on);
+  if (blocked.length > 0) {
+    const reasons = blocked.map(([name]) => {
+      if (!modelCredentialAvailable(name)) return `${name} needs ${endpointSpec(name).keyEnv}`;
+      if (!supportsTools(name)) return `${name} has no tool calling`;
+      if (!listedPrice(name)) return `${name} has no configured price`;
+      return `${name} has no token usage counts`;
+    });
+    return `no endpoint model can be routed to: ${reasons.join('; ')} — check the endpoint models in sumo config`;
+  }
   return usableJobModels(db, { CURSOR_API_KEY: 'set' }).length > 0
     ? "Cursor's models are on, and this shell has no CURSOR_API_KEY — export it in the shell sumo starts from, or turn one of Claude's on under API models, on the settings page (sumo config)"
     : 'no model is on — turn one on under API models, on the settings page (sumo config)';
@@ -599,13 +645,19 @@ const CHAT_ROUTER_SYSTEM = (models) =>
  */
 function chatRouterPrompt(db, { project, text }, { classify = false } = {}) {
   const stack = project ? stackOf(db, project.slug) : null;
-  const models = classify ? [] : [`models: ${usableModels(db).join(', ')}`];
+  const models = classify ? [] : [`models: ${ruleModels(db).join(', ')}`];
   const named = new RegExp(`\\b(?:${NAMED.join('|')})\\b`, 'gi');
   return [`project: ${project ? `${project.slug}${stack ? ` (${stack})` : ''}` : 'none'}`, ...models, 'turn:', String(text ?? '').slice(0, TASK_CUT).replace(named, 'a model')].join('\n');
 }
 
-/** The smallest model a job may run on (`jobs.floor`); haiku, the cheapest, holds nothing back. */
-const jobFloor = (db) => getMeta(db, 'config.jobs.floor') ?? CONFIG_DEFAULTS['jobs.floor'];
+/** The smallest model a job may run on (`jobs.floor`); by default the first rung holds nothing back, even when a new cheaper model appears. */
+const jobFloor = (db) => getMeta(db, 'config.jobs.floor') ?? modelLadder(db)[0] ?? CONFIG_DEFAULTS['jobs.floor'];
+
+/** The established Claude rule when available; a standalone endpoint setup can route among its priced, tool-capable models. */
+function ruleModels(db) {
+  const claude = usableModels(db);
+  return claude.length > 0 ? claude : usableJobModels(db).filter((model) => laneOf(model) === 'openai');
+}
 
 /**
  * The models a job may be routed to: the ones that are on, from the floor up — or all of them, when none at or above it is on.
@@ -613,7 +665,7 @@ const jobFloor = (db) => getMeta(db, 'config.jobs.floor') ?? CONFIG_DEFAULTS['jo
  * (`claude`) only Claude's are.
  */
 export function jobModels(db, { claude = false } = {}) {
-  const usable = claude ? usableModels(db) : usableJobModels(db);
+  const usable = claude ? ruleModels(db) : usableJobModels(db);
   const above = usable.filter((m) => ladderRank(m) >= ladderRank(jobFloor(db)));
   return above.length > 0 ? above : usable;
 }
@@ -635,7 +687,7 @@ export const SORT = { ms: 15_000 };
  * marked risky by its caller, so that it is reviewed: nobody looked at what it touches. `why` is said in the route's reason.
  */
 function unsorted(why, rule) {
-  const model = rule ? nearestOn(MODELS.filter((m) => rule.includes(m)), 'sonnet') : undefined;
+  const model = rule ? nearestOn(MODELS.filter((m) => rule.includes(m)), 'sonnet') ?? rule[Math.floor(rule.length / 2)] : undefined;
   return { ok: true, unsorted: true, kind: 'routine', surface: 'a few files', risky: false, model, effort: SURFACE_EFFORT['a few files'], reason: `not sorted — ${why}: taken as routine, in a few files` };
 }
 
@@ -655,7 +707,8 @@ async function askFor(db, system, prompt, models = usableModels(db), { classify 
   // The sorting model (`route.model`, else the cheapest that is on) is asked: a paid call, and a row of the ledger whatever came back.
   const sorter = sortingModel(db);
   // Once, and not for long (`SORT`): what the work waits on is the route, and a sorter that is down is routed round, not waited for.
-  const result = sorter === null ? failure(NONE_ASKABLE) : await callModel(db, { system, prompt, schema: classify ? CLASSIFY_SCHEMA : routerSchema(usable), model: sorter, kind: ROUTE_KIND, timeoutMs: SORT.ms, retries: 0 });
+  const noSorter = usable.some((name) => laneOf(name) === 'openai') ? 'no available model can return a structured answer at a known price — pick a suitable model in sumo config' : NONE_ASKABLE;
+  const result = sorter === null ? failure(noSorter) : await callModel(db, { system, prompt, schema: classify ? CLASSIFY_SCHEMA : routerSchema(usable), model: sorter, kind: ROUTE_KIND, timeoutMs: SORT.ms, retries: 0 });
   let run = null;
   if (sorter !== null) {
     logRun(db, { kind: ROUTE_KIND, model: sorter, result, note: result.ok ? 'ok' : result.error, now: new Date().toISOString(), sessionId });
@@ -778,8 +831,9 @@ export function explainRoute(db, { kind, surface, risky = false }) {
   const pool = jobModels(db);
   const { card, rule } = routingBy(db, pool);
   const auto = routingBy(db, usableJobModels(db), 'auto');
-  const said = (who, by, pick) => `${who}: ${by.card ? (pick ? `${pick.model}/${pick.effort} — ${pick.why}` : 'no route: the scorecard scores none of its models') : `${by.rule} — the router chooses, among Claude's models`}`;
-  if (!card && !auto.card) return [`${rule} — the router chooses, among Claude's models; sumo scorecard write, or /scorecard in a chat, writes one`];
+  const choices = ruleModels(db).some((name) => laneOf(name) === 'openai') ? 'the configured endpoint models' : "Claude's models";
+  const said = (who, by, pick) => `${who}: ${by.card ? (pick ? `${pick.model}/${pick.effort} — ${pick.why}` : 'no route: the scorecard scores none of its models') : `${by.rule} — the router chooses, among ${choices}`}`;
+  if (!card && !auto.card) return [`${rule} — the router chooses, among ${choices}; sumo scorecard write, or /scorecard in a chat, writes one`];
   const ask = { kind, surface, risky };
   const job = card && (pickRoute({ card, usable: startsOf(pool, 'worker'), ...ask, highest: 'high', ledger: ledgerCost(db, 'worker') }) ?? pickRoute({ card, usable: pool, ...ask, highest: 'high', ledger: ledgerCost(db, 'worker') }));
   const turn = auto.card && pickRoute({ card: auto.card, usable: usableJobModels(db), ...ask, ledger: ledgerCost(db, 'worker') });
@@ -846,7 +900,7 @@ export async function chooseRoute(db, { agent, project, task, title, retryOf, re
   // A floor naming a model that is on the ladder no longer cuts nothing (`jobModels`), and is said, not held in silence.
   const floor = jobFloor(db);
   const held = ladderRank(floor) >= 0;
-  const { model, effort, policy } = routePolicy({ agent, routed: chosen, retryOf: prev, reviews: judged, usable: card ? usableJobModels(db) : usableModels(db), floor: held ? floor : null, climbed: Boolean(scored) && above !== null, asStrong: Boolean(scored), by: scored ? 'scorecard' : 'router' });
+  const { model, effort, policy } = routePolicy({ agent, routed: chosen, retryOf: prev, reviews: judged, usable: card ? usableJobModels(db) : ruleModels(db), floor: held ? floor : null, climbed: Boolean(scored) && above !== null, asStrong: Boolean(scored), by: scored ? 'scorecard' : 'router' });
   // Work nobody sorted is reviewed as risky work is: nobody looked at what it touches.
   const said = `${routed.reason}${routed.unsorted ? ', and marked risky so that it is reviewed' : ''}`;
   const route = { model, effort, reason: `router: ${said}${scored ? `; scorecard: ${scored.why}` : `; ${rule}`}${policy ? `; policy: ${policy}` : ''}${held ? '' : `; jobs.floor is ${floor}, which is not on the job ladder now (sumo models): no floor is held`}`, risky: routed.unsorted ? true : routed.risky };
@@ -922,7 +976,7 @@ export async function chooseChatRoute(db, { project, text, current = null, conte
   // The chat runs on Cursor's models too: with a scorecard they are weighed with Claude's; with none, the rule names Claude's alone.
   const { card, rule } = routingBy(db, usableJobModels(db));
   const classify = card !== null;
-  const models = classify ? usableJobModels(db) : usableModels(db);
+  const models = classify ? usableJobModels(db) : ruleModels(db);
   // The route in hand, while its model is still switched on: auto reads the switches each turn.
   const held = current && models.includes(current.model) ? current : null;
   const stays = (kept, lower, why) => ({ model: held.model, effort: held.effort, reason: `${why}; kept on ${held.model}/${held.effort}`, kept, ...(lower > 0 ? { lower } : {}) });
@@ -932,7 +986,7 @@ export async function chooseChatRoute(db, { project, text, current = null, conte
   const followUp = held && isFollowUp(text);
   const followed = () => stays('follow-up', held.lower ?? 0, 'a follow-up: too few words to step down on');
   // Sorting, the router names no model: any that is on will do, Cursor's alone too.
-  const asked = await askFor(db, CHAT_ROUTER_SYSTEM(usableModels(db)), chatRouterPrompt(db, { project, text }, { classify }), models, { classify, sessionId });
+  const asked = await askFor(db, CHAT_ROUTER_SYSTEM(ruleModels(db)), chatRouterPrompt(db, { project, text }, { classify }), models, { classify, sessionId });
   if (!asked.ok && followUp) return followed();
   // A conversation with a route keeps it when the turn could not be sorted — the sorter is an API call, and one that is
   // overloaded or slow is no reason to refuse a turn; with none in hand, the turn is routed unsorted.
