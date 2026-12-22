@@ -128,6 +128,31 @@ test('a truncated or malformed tool call is never handed to the loop for executi
   assert.equal(truncated.content.some((b) => b.type === 'tool_use'), false);
 });
 
+test('validation errors retain the usage the endpoint already reported', async () => {
+  const spec = specFor('https://example.com/v1', { stream: false });
+  const malformed = json({ tool_calls: [{ id: 'bad', function: { name: 'bash', arguments: 'not JSON' } }] }, 'tool_calls');
+  for (const response of [malformed, json({ content: 'ok' }, 'unexpected_reason')]) {
+    await assert.rejects(sendOpenAI(prompt({ tools: [BASH_TOOL] }), spec, { env, fetchImpl: async () => Response.json(response) }), (cause) => {
+      assert.deepEqual(cause.usage, normalized);
+      return true;
+    });
+  }
+  let attempts = 0;
+  await assert.rejects(sendOpenAI(prompt(), spec, {
+    env,
+    retries: 2,
+    fetchImpl: async () => {
+      attempts++;
+      return Response.json(json({ content: 'partial' }, null));
+    },
+  }), (cause) => {
+    assert.deepEqual(cause.usage, normalized);
+    assert.equal(isRetryableOpenAIError(cause), true);
+    return true;
+  });
+  assert.equal(attempts, 1, 'the caller must account for the billed attempt before deciding to repeat it');
+});
+
 test('HTTP errors retain status and the retry-after header, but never the endpoint key', async () => {
   const spec = specFor('https://example.com/v1', { stream: false });
   const fetchImpl = async () => Response.json({ error: { message: 'rejected ' + env.LOCAL_KEY } }, { status: 429, headers: { 'retry-after': '1' } });
@@ -139,6 +164,33 @@ test('HTTP errors retain status and the retry-after header, but never the endpoi
     return true;
   });
   await assert.rejects(sendOpenAI(prompt(), spec, { fetchImpl, env: {} }), /LOCAL_KEY/);
+});
+
+test('a stored endpoint with an invalid or runtime credential variable never makes a request', async () => {
+  for (const keyEnv of ['PATH', 'SUMO_TOOL', 'NOT-A-VARIABLE']) {
+    const spec = { ...specFor('https://example.com/v1'), keyEnv };
+    let called = false;
+    const fetchImpl = async () => {
+      called = true;
+      return Response.json(json({ content: 'ok' }));
+    };
+    await assert.rejects(sendOpenAI(prompt(), spec, { fetchImpl, env: { [keyEnv]: 'test-value' } }), /endpoint credential.*(?:reserved|environment variable)/);
+    assert.equal(called, false);
+  }
+});
+
+test('stored endpoint addresses with empty query or fragment delimiters are rejected', async () => {
+  for (const baseUrl of ['https://example.com/v1?', 'https://example.com/v1#']) {
+    let called = false;
+    await assert.rejects(sendOpenAI(prompt(), specFor(baseUrl), {
+      env,
+      fetchImpl: async () => {
+        called = true;
+        return Response.json(json({ content: 'ok' }));
+      },
+    }), /without credentials, a query or a fragment/);
+    assert.equal(called, false);
+  }
 });
 
 test('long MCP names are reversible and reasoning is replayed only on the model that provided it', async () => {
@@ -172,6 +224,28 @@ test('a paid model that promised usage cannot run tools on an unmetered response
     return Response.json(json({ content: null, tool_calls: [{ id: 'c0', function: { name: 'bash', arguments: '{"command":"ls"}' } }] }, 'tool_calls', null));
   };
   await assert.rejects(sendOpenAI(prompt({ tools: [BASH_TOOL] }), spec, { fetchImpl, env }), /did not report token usage/);
+});
+
+test('a priced endpoint that reports usage in SSE without accepting stream_options keeps its metered stream', async () => {
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.stream_options || body.reasoning_effort) return Response.json({ error: { message: 'unsupported' } }, { status: 400 });
+    if (!body.stream) return Response.json(json({ content: 'ok' }, 'stop', null));
+    const result = body.messages.find((m) => m.role === 'tool');
+    const reply = body.tools && !result
+      ? delta({ tool_calls: [{ index: 0, id: 'test-call', function: { name: 'sumo_probe', arguments: '{"value":"ok"}' } }] }, 'tool_calls')
+      : delta({ content: result?.content ?? (body.response_format ? '{"sumo":"ok"}' : 'ok') }, 'stop');
+    return new Response(sse(reply, { choices: [], usage }, '[DONE]'), { headers: { 'content-type': 'text/event-stream' } });
+  };
+  const endpoint = { slug: 'local', baseUrl: 'https://example.com/v1' };
+  const probed = await probeOpenAIModel(endpoint, 'org/model', { fetchImpl });
+  assert.equal(probed.ok, true);
+  assert.equal(probed.capabilities.stream, true);
+  assert.equal(probed.capabilities.streamUsage, false);
+  const spec = { ...specFor(endpoint.baseUrl, probed.capabilities), price: { input: 1, output: 2 } };
+  const result = await sendOpenAI(prompt(), spec, { fetchImpl, env });
+  assert.equal(result.streamed, true);
+  assert.deepEqual(result.usage, normalized);
 });
 
 test('discovery tests the model capability round trip, with usage and a stream fallback', async () => {
@@ -256,6 +330,13 @@ test('an endpoint cannot echo its key back in model ids or successful text, incl
     env: { LOCAL_KEY: 'a' }, fetchImpl: async () => Response.json(json({ content: 'a here' })),
   });
   assert.equal(short.content[0].text.includes('a'), false, 'even a short key must not be duplicated in the redaction marker');
+});
+
+test('model discovery omits invalid names before showing them or handing them to the registry', async () => {
+  const spec = specFor('https://example.com/v1');
+  const ids = ['model', ' model ', 'another/model', 'bad\u001b[2J', 'bad\u202e', 'x'.repeat(1025), ' ', 'test-secret-123456789'];
+  const fetchImpl = async () => Response.json({ data: ids.map((id) => ({ id })) });
+  assert.deepEqual(await listOpenAIModels(spec, { fetchImpl, env }), ['model', 'another/model']);
 });
 
 test('credential echoes in direct or escaped tool arguments and structured answers are refused', async () => {

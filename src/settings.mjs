@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { Box, render, Text, useApp, useInput, usePaste, useWindowSize } from 'ink';
 import { createElement as h, useReducer } from 'react';
 import { allModels, askableModels, CHEAPEST, cursorSummary, discoverCursor, discoverModels, discoverySummary, endpointSpec, fetchListedPrices, labelOf, laneOf, listedPrice, modelId, modelLadder, MODELS, modelStates, onModels, priceKnown, pricesSummary, recordEndpointDiscovery, setModel, unaskable } from './catalog.mjs';
-import { getMeta, openDb } from './db.mjs';
-import { endpointModelName, listEndpoints, removeEndpoint, removeEndpointModel, saveEndpoint, setEndpointModel } from './endpoints.mjs';
+import { getMeta, openDb, tx } from './db.mjs';
+import { checkedEndpointModelId, endpointModelName, listEndpoints, removeEndpoint, removeEndpointModel, saveEndpoint, setEndpointModel } from './endpoints.mjs';
 import { addServer, allowedBy, CLAUDE_CODE_TOKEN, connect, readConfig, removeServer, setAllow } from './mcp.mjs';
 import { logRun, usageOf } from './model.mjs';
 import { listOpenAIModels, probeOpenAIModel } from './openai.mjs';
@@ -591,7 +591,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     }
     set(r, S.v[r.id] === 'on' ? 'off' : 'on');
   }
-  const modelUser = (m) => [['chat.model', "the chat's model"], ['jobs.floor', "the jobs' smallest model"], ['route.model', 'the model that sorts work for routing'], ['memory.model', 'the model that files memory']].find(([k]) => S.v[k] === m && (k !== 'jobs.floor' || getMeta(db, 'config.jobs.floor') !== null))?.[1] ?? (live.current?.()?.model === m ? 'the current chat model' : null);
+  const modelUser = (m) => [['chat.model', "the chat's model"], ['jobs.floor', "the jobs' smallest model"], ['route.model', 'the model that sorts work for routing'], ['memory.model', 'the model that files memory']].find(([k]) => (getMeta(db, `config.${k}`) ?? (k === 'jobs.floor' ? null : CONFIG_DEFAULTS[k])) === m)?.[1] ?? (live.current?.()?.model === m ? 'the current chat model' : null);
   function flipModel(m) {
     if (S.on[m]) {
       const user = modelUser(m);
@@ -599,7 +599,11 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       const offered = onModels(db);
       if ((MODELS.includes(m) && MODELS.filter((x) => S.on[x]).length === 1 && !offered.some((x) => laneOf(x) === 'openai')) || (offered.includes(m) && offered.length === 1)) return err('one model stays on: chats and jobs need one');
     }
-    setModel(db, m, !S.on[m]);
+    try {
+      setModel(db, m, !S.on[m]);
+    } catch (cause) {
+      return err(cause.message);
+    }
     refreshModels();
     S.msg = { ok: S.on[m] ? `saved · ${m} on` : `saved · ${m} off · no longer offered anywhere` };
   }
@@ -784,7 +788,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     S.msg = { ok: `brought in from Claude Code: ${brought.join(', ')} · each tool asks first` };
   }
   function openEndpoint(endpoint = null) {
-    S.endpoint = { original: endpoint?.slug ?? null, slug: endpoint?.slug ?? '', baseUrl: endpoint?.baseUrl ?? '', keyEnv: endpoint?.keyEnv ?? '', f: 0 };
+    S.endpoint = { original: endpoint?.slug ?? null, address: endpoint ? { baseUrl: endpoint.baseUrl, keyEnv: endpoint.keyEnv } : null, slug: endpoint?.slug ?? '', baseUrl: endpoint?.baseUrl ?? '', keyEnv: endpoint?.keyEnv ?? '', f: 0 };
     S.view = 'endpoint';
     S.scroll.endpoint = 0;
   }
@@ -800,10 +804,8 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
   function saveOpenedEndpoint() {
     const e = S.endpoint;
     const slug = e.slug.trim();
-    if (!e.original && listEndpoints(db).some((other) => other.slug === slug)) return err('that endpoint name is already in use');
-    if (e.original && !endpointNow()) return err('this endpoint was removed; go back and add it again');
     try {
-      const saved = saveEndpoint(db, { slug, baseUrl: e.baseUrl.trim(), keyEnv: e.keyEnv.trim() || null });
+      const saved = saveEndpoint(db, { slug, baseUrl: e.baseUrl.trim(), keyEnv: e.keyEnv.trim() || null }, { expected: e.address });
       refreshModels();
       S.log.push(`${saved.slug} endpoint ${e.original ? 'saved' : 'added'}`);
       const wasNew = !e.original;
@@ -822,10 +824,16 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     if (current.keyEnv && !process.env[current.keyEnv]?.trim()) return err(`${current.keyEnv} is missing from your shell`);
     return current;
   }
+  let endpointJobs = 0;
   function endpointWork(work, done) {
     const controller = new AbortController();
     S.endpointAbort = controller;
-    later(Promise.resolve().then(() => work(controller.signal)), (value, cause) => {
+    endpointJobs++;
+    later(Promise.resolve().then(() => work(controller.signal)).finally(() => {
+      endpointJobs--;
+      // Cancelling stops changes to the settings page, but usage returned by the probe still belongs in the ledger.
+      if (S.closed && endpointJobs === 0) db.close();
+    }), (value, cause) => {
       S.endpointAbort = null;
       if (cause) return err(endpointMessage(cause));
       try {
@@ -862,18 +870,21 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         throw new Error(`${endpointMessage(cause)} — add a model by id if listing is unavailable`);
       }
       const results = [];
-      const unique = [...new Set(ids)];
+      const unique = [...new Set(ids.flatMap((id) => {
+        try { return [checkedEndpointModelId(current, id)]; } catch { return []; }
+      }))];
       for (const id of unique) {
         if (signal.aborted) break;
         S.msg = { info: `testing models on ${current.slug} · ${results.length + 1}/${unique.length}…` };
         onChange();
-        results.push(await checkedModel(current, id, signal));
+        const result = await checkedModel(current, id, signal);
+        recordEndpointUsage(current, result);
+        results.push(result);
       }
       return results;
     }, (results) => {
       recordEndpointDiscovery(db, current.slug, results.map((r) => r.model), { expected: current });
       refreshModels();
-      results.forEach((r) => recordEndpointUsage(current, r));
       const available = results.filter((r) => r.model.ok).length;
       const failed = results.length - available;
       S.log.push(`${current.slug}: ${available} models available`);
@@ -898,13 +909,13 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     const form = S.endpointModel;
     const current = endpointNow();
     if (!current) return err('this endpoint was removed');
-    let price;
+    let price, id;
     try {
       price = endpointPrice(form);
       if (form.original) {
         const model = modelNow();
         if (!model) return err('this model was removed');
-        setEndpointModel(db, current.slug, { id: model.id, price }, { expected: current });
+        setEndpointModel(db, current.slug, { id: model.id, price }, { expected: S.endpoint.address });
         refreshModels();
         S.log.push(`${model.id} price saved`);
         backToEndpoint(model.id);
@@ -912,19 +923,27 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
         return;
       }
       if (!form.id.trim()) return err('enter a model id');
-      if (current.models.some((m) => m.id === form.id.trim())) return err('this model is already listed; choose its row to change its price');
+      id = checkedEndpointModelId(current, form.id);
+      if (current.models.some((m) => m.id === id)) return err('this model is already listed; choose its row to change its price');
     } catch (cause) {
       return err(endpointMessage(cause));
     }
     if (!readyEndpoint()) return;
-    checkOpenedEndpointModel(form.id.trim(), price, current);
+    checkOpenedEndpointModel(id, price, current);
   }
   function checkOpenedEndpointModel(id, price, current) {
     S.msg = { info: `testing ${id} on ${current.slug}…` };
-    endpointWork((signal) => checkedModel(current, id, signal), (result) => {
-      setEndpointModel(db, current.slug, { ...result.model, ...(price === undefined ? {} : { price }) }, { expected: current });
-      refreshModels();
-      recordEndpointUsage(current, result);
+    endpointWork(async (signal) => {
+      const result = await checkedModel(current, id, signal);
+      if (signal.aborted) recordEndpointUsage(current, result);
+      return result;
+    }, (result) => {
+      try {
+        setEndpointModel(db, current.slug, { ...result.model, ...(price === undefined ? {} : { price }) }, { expected: current });
+        refreshModels();
+      } finally {
+        recordEndpointUsage(current, result);
+      }
       S.log.push(`${id} ${result.model.ok ? 'checked' : 'unavailable'}`);
       backToEndpoint(id);
       S.msg = result.model.ok ? { ok: `${id} is available` } : { warn: `${id} saved, but unavailable: ${result.model.note}` };
@@ -945,8 +964,17 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
       keys: 'y remove it · n keep it', back: S.view,
       yes: () => {
         try {
-          if (model) removeEndpointModel(db, endpoint.slug, model.id);
-          else removeEndpoint(db, endpoint.slug);
+          tx(db, () => {
+            const current = listEndpoints(db).find((e) => e.slug === endpoint.slug);
+            if (!current || current.baseUrl !== endpoint.baseUrl || current.keyEnv !== endpoint.keyEnv) throw new Error('the endpoint changed while removal was being confirmed — review it again');
+            for (const m of current.models.filter((entry) => !model || entry.id === model.id)) {
+              const name = endpointModelName(current.slug, m.id);
+              const user = modelUser(name);
+              if (user) throw new Error(`${name} is ${user} — pick another there first`);
+            }
+            if (model) removeEndpointModel(db, endpoint.slug, model.id);
+            else removeEndpoint(db, endpoint.slug);
+          });
         } catch (cause) {
           return err(endpointMessage(cause));
         }
@@ -1172,7 +1200,7 @@ export function settingsPage({ live = {}, cwd = process.cwd(), toolsOf = toolNam
     S.closed = true;
     generation++;
     S.endpointAbort?.abort();
-    db.close();
+    if (endpointJobs === 0) db.close();
   }
 
   return {

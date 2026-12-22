@@ -97,6 +97,21 @@ function matchesSchema(value, schema) {
   return true;
 }
 
+/** The router, filing pass and other background calls persist their failure reason in the ledger and reports.
+ * Classify the endpoint's error locally so its response cannot be written as a diagnostic supplied by the server. */
+function endpointAnswerFailure(model, cause, signal) {
+  let error = 'the endpoint did not complete the structured request';
+  if (signal?.aborted) error = 'cancelled: it did not answer in the time it had';
+  else if (cause?.status === 401 || cause?.status === 403) error = 'the endpoint refused its credential or access to the model';
+  else if (cause?.status === 404) error = 'the endpoint could not find the model or the chat completions route';
+  else if (cause?.status === 429) error = 'the endpoint is rate-limiting the request';
+  else if (cause?.status === 408 || cause?.connection) error = 'the endpoint connection failed or the request timed out';
+  else if (cause?.status === 400 || cause?.status === 422) error = 'the endpoint rejected the structured request';
+  else if (cause?.status >= 500) error = 'the endpoint reported a server error';
+  else if (cause?.usage) error = 'the endpoint returned an invalid structured response';
+  return { ...failure(error), usage: usageOf(model, cause?.usage) };
+}
+
 /** The stand-in's JSON envelope (the shape Claude Code printed, kept so recorded answers still replay), turned into a result. */
 function envelopeToResult(run, command, limit) {
   if (run.error) return failure(`could not run ${command}: ${run.error.message}`);
@@ -169,7 +184,11 @@ export async function callModel(db, { system, prompt, schema, model, kind, effor
       if (!spec?.capabilities.schema) return failure(`${model} is not configured with structured JSON support`);
       // Routing and loop detection have short deadlines. Use the endpoint's lowest demonstrated effort for those small answers.
       if (effort === null && ['route', 'circles'].includes(kind) && spec.capabilities.efforts?.length) params.output_config.effort = spec.capabilities.efforts[0];
-      response = await sendOpenAI(params, spec, { signal, retries, timeoutMs });
+      try {
+        response = await sendOpenAI(params, spec, { signal, retries, timeoutMs });
+      } catch (cause) {
+        return endpointAnswerFailure(model, cause, signal);
+      }
     } else {
       const credential = resolveAnthropicCredential();
       if (!credential) return failure('no Anthropic credential — export ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the shell that runs sumo');

@@ -9,7 +9,7 @@ import { closeTab, openWatchTab, runHerdr } from './herdr.mjs';
 import { abandon as abandonJob, acceptInconclusive, afterOf, answer as answerJob, answeredBefore, appendLive, attemptsSettled, atWork, checkAccept, closeNotStarted, endLive, getJob, newJob, parseJobId, questionOf, queuedBehind, reportForModel, reportOf, retry as retryJob, runFollowed, seeHead, seeOutside, settle as settleJob, shellOpen, stallLine, standingOf, startLive, startQueued, stateOf, statusLines, tell as tellJob, treeOf } from './jobs.mjs';
 import { runJobTool } from './jobtools.mjs';
 import { handleEvent } from './hooks.mjs';
-import { boundEndpoint, COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, networkOn, paramsFor, QUIET_RETRIES, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
+import { assertEndpointBinding, boundEndpoint, COMPACT_INSTRUCTIONS, compactionParams, contextFor, converse, describeFailure, endpointBindingsOf, networkOn, paramsFor, QUIET_RETRIES, restoreEndpointBindings, runJob, runLines, sandboxOn, sendToApi, stopReason, TAMPER_REFUSED, tampersMarker, textOf, thinkingFor, withFallback, withMcp, withServers } from './loop.mjs';
 import { logRun, usageOf } from './model.mjs';
 import { closeMcp, compactInput, gateMcp, isMcpTool, mcpLines, mcpReady, splitMcpName } from './mcp.mjs';
 import { CREDENTIAL_NAMES, EFFORT_MESSAGE_BETA, effortOnly } from './auth.mjs';
@@ -397,6 +397,7 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
   const systemNow = (by = params.model) => withServers(chatSystem(weightOf(db, by)), registry, by);
   let sessionId;
   let params;
+  let savedBindingCount = 0;
   let transcript;
   let lastContext = 0;
   /** What this session has done, for /context: the turns the user typed and the tools the model called, on any model. */
@@ -478,7 +479,23 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
 
   const emit = (text) => out(text);
   /** The conversation as the model in hand can take it: one that takes no operator messages is sent them as text. The history itself is left alone, so a model that does take them still reads it from its cache. */
-  const sendAs = (p, options) => send(SYSTEM_MESSAGES.has(p.model) ? p : { ...p, messages: p.messages.filter((m) => !effortOnly(m)).map((m) => (m.role === 'system' ? asText(m.content) : m)) }, options);
+  const sendAs = (p, options) => {
+    // Save a new destination before sending it any history, even if the process dies before the reply.
+    if (options?.endpoint && Object.keys(endpointBindingsOf(params)).length > savedBindingCount) persist();
+    return send(SYSTEM_MESSAGES.has(p.model) ? p : { ...p, messages: p.messages.filter((m) => !effortOnly(m)).map((m) => (m.role === 'system' ? asText(m.content) : m)) }, options);
+  };
+
+  /** Older sessions recorded a model name but did not pin its endpoint. Keep any such destination blocked until a fresh session. */
+  function savedEndpointBindings(saved) {
+    const bindings = { ...saved.endpointBindings };
+    const used = db.prepare("SELECT DISTINCT model FROM model_runs WHERE session_id = ? AND kind = 'chat' AND model LIKE 'openai/%'").all(saved.id).map(({ model }) => model);
+    if (saved.endpointBindings === undefined) used.push(saved.model, saved.routed?.model);
+    for (const name of used.filter((name) => laneOf(name) === 'openai')) {
+      const slug = name.split('/')[1];
+      if (slug && !Object.hasOwn(bindings, slug)) Object.defineProperty(bindings, slug, { value: null, enumerable: true });
+    }
+    return bindings;
+  }
 
   const busy = (id) => (holder) => `session ${shortId(id)} is open in another terminal (process ${holder})`;
 
@@ -488,7 +505,7 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
    * its whole conversation, the size it had reached, and its route unless the chat was started with one; the memory
    * block it opened with is already its first turn, so the one made now is not sent again.
    */
-  function start(source, saved = null, held = null) {
+  function start(source, saved = null, held = null, bindings = {}) {
     sessionId = saved?.id ?? randomUUID();
     mkdirSync(join(paths().logs, 'sessions'), { recursive: true, mode: 0o700 });
     lock = held ?? takeLock(lockFile(sessionId), busy(sessionId));
@@ -512,6 +529,8 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
       if (!given.effort) effort = saved.effort;
     }
     params = paramsFor({ model: model === 'auto' ? (routed?.model ?? CONFIG_DEFAULTS['chat.model']) : model, effort: model === 'auto' ? routed?.effort : effort, tools: toolsNow(), system: systemNow(model === 'auto' ? (routed?.model ?? CONFIG_DEFAULTS['chat.model']) : model), text: saved ? undefined : block });
+    restoreEndpointBindings(params, bindings);
+    savedBindingCount = Object.keys(bindings).length;
     // What jobs reported that this session had not read comes back with it; a fresh session has read nothing, and is owed nothing.
     reports.splice(0, reports.length, ...(saved?.pending ?? []));
     if (saved) {
@@ -532,9 +551,12 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
     // Its model is checked as the chat's own was: a full API id is that model too, and one turned off since is not chatted on.
     const named = modelName(saved.model);
     if (!given.model && named !== 'auto' && switched(db, named)) assertOn(db, named, '/model <name>');
+    const bindings = savedEndpointBindings(saved);
+    const selected = given.model ? model : saved.model === 'auto' ? saved.routed?.model : saved.model;
+    assertEndpointBinding(db, selected, bindings);
     const held = takeLock(lockFile(found.id), busy(found.id));
     if (sessionId) end();
-    start('resume', saved, held);
+    start('resume', saved, held, bindings);
     return `resumed ${sessionLine(found, now())} — the first reply pays one uncached turn`;
   }
 
@@ -551,7 +573,9 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
   function persist() {
     if (!spoken) return;
     try {
-      saveState({ id: sessionId, messages: params.messages, model, effort, routed, cwd, contextTokens: lastContext, now: now(), pending: reports.filter((report) => !report.stall).map(({ id, quiet, text, asks }) => ({ id, quiet, text, asks })) });
+      const endpointBindings = endpointBindingsOf(params);
+      saveState({ id: sessionId, messages: params.messages, model, effort, routed, cwd, contextTokens: lastContext, now: now(), endpointBindings, pending: reports.filter((report) => !report.stall).map(({ id, quiet, text, asks }) => ({ id, quiet, text, asks })) });
+      savedBindingCount = Object.keys(endpointBindings).length;
     } catch (cause) {
       throw new UsageError(`the session could not be saved: ${cause.message}`);
     }
@@ -1739,10 +1763,10 @@ export function createChat(db, { model, effort, resume: resumeRef = null, cwd = 
     const by = laneOf(params.model) === 'cursor' ? withFallback({ ...params, model: modelId(writer) }, writer) : params;
     let summary;
     try {
-      summary = await sendAs(compactionParams(by, COMPACT_INSTRUCTIONS), { signal: stopper.signal, retries: QUIET_RETRIES, endpoint: boundEndpoint(db, by) });
+      summary = await sendAs(compactionParams(by, COMPACT_INSTRUCTIONS), { signal: stopper.signal, retries: QUIET_RETRIES, endpoint: boundEndpoint(db, by, params) });
     } catch (cause) {
       const why = describeFailure(cause).slice(0, 200);
-      row(by.model, { ok: false, usage: usageOf(by.model, null) }, `hand-off: ${why}`);
+      row(by.model, { ok: false, usage: usageOf(by.model, cause?.usage ?? null) }, `hand-off: ${why}`);
       if (stopper.signal.aborted) throw new UsageError('the hand-off was stopped: this session goes on');
       throw new UsageError(`no hand-off could be written: ${why} — /new starts fresh; the memory brings the thread back`);
     }

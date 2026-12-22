@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { openDb, setMeta } from '../src/db.mjs';
@@ -10,8 +10,10 @@ import { endpointSpec, recordEndpointDiscovery } from '../src/catalog.mjs';
 import { callModel } from '../src/model.mjs';
 import { chooseChatRoute } from '../src/route.mjs';
 import { createChat } from '../src/chat.mjs';
-import { newJob } from '../src/jobs.mjs';
-import { runJob } from '../src/loop.mjs';
+import { abandon, newJob, settle } from '../src/jobs.mjs';
+import { converse, paramsFor, runJob } from '../src/loop.mjs';
+import { stateFile } from '../src/sessions.mjs';
+import Anthropic from '@anthropic-ai/sdk';
 import { addProject } from '../src/projects.mjs';
 import { childEnv, runBash } from '../src/tools.mjs';
 import { redact } from '../src/redact.mjs';
@@ -158,6 +160,128 @@ test('the normal CLI chat entry point works without an Anthropic credential', as
   });
 });
 
+test('saved endpoint bindings prevent a resumed conversation from being redirected to a changed address', async () => {
+  await withEndpoint(() => response({ content: 'Done.' }), async (db, requests) => {
+    const first = createChat(db, { model });
+    first.start();
+    await first.say('private conversation context');
+    const id = first.sessionId;
+    first.end();
+    const saved = JSON.parse(readFileSync(stateFile(id), 'utf8'));
+    assert.match(saved.endpointBindings.local, /^[a-f0-9]{64}$/);
+    const before = endpointSpec(model, db);
+    saveEndpoint(db, { slug: 'local', baseUrl: `${before.baseUrl}/changed`, keyEnv: before.keyEnv });
+    recordEndpointDiscovery(db, 'local', [{ id: before.modelId, ok: true, capabilities: before.capabilities }]);
+    const resumed = createChat(db, { resume: 'last' });
+    assert.throws(() => resumed.resume('last'), /changed during this conversation/);
+    assert.equal(requests.length, 1);
+
+    // An automatic route cannot select that endpoint after a resume which explicitly switches back to auto.
+    const auto = createChat(db, { model: 'auto', route: async () => ({ model, effort: 'low', reason: 'test' }) });
+    auto.resume('last');
+    try {
+      const turn = await auto.say('continue');
+      assert.equal(turn.stop, 'error');
+      assert.match(turn.error, /changed during this conversation/);
+      assert.equal(requests.length, 1);
+    } finally { auto.end(); }
+  });
+});
+
+test('legacy custom sessions cannot silently reuse an endpoint whose identity was not recorded', async () => {
+  await withEndpoint(() => response({ content: 'Done.' }), async (db, requests) => {
+    const first = createChat(db, { model });
+    first.start();
+    await first.say('private context');
+    const id = first.sessionId;
+    first.end();
+    const saved = JSON.parse(readFileSync(stateFile(id), 'utf8'));
+    delete saved.endpointBindings;
+    writeFileSync(stateFile(id), JSON.stringify(saved), { mode: 0o600 });
+    const resumed = createChat(db, { resume: 'last' });
+    assert.throws(() => resumed.resume('last'), /saved conversation did not record the address or key/);
+    assert.equal(requests.length, 1);
+  });
+});
+
+test('an endpoint binding survives switching to another endpoint and returning to a different model on the first', async () => {
+  await withEndpoint(() => response({ content: 'Done.' }), async (db, requests) => {
+    const before = endpointSpec(model, db);
+    saveEndpoint(db, { slug: 'other', baseUrl: before.baseUrl, models: [{ id: 'test', capabilities: before.capabilities }] });
+    const chat = createChat(db, { model });
+    try {
+      chat.start();
+      await chat.say('private context');
+      chat.route('openai/other/test');
+      await chat.say('next endpoint');
+      saveEndpoint(db, { slug: 'local', baseUrl: `${before.baseUrl}/changed`, keyEnv: before.keyEnv });
+      recordEndpointDiscovery(db, 'local', [{ id: 'new-model', ok: true, capabilities: before.capabilities }]);
+      chat.route('openai/local/new-model');
+      const changed = await chat.say('continue');
+      assert.equal(changed.stop, 'error');
+      assert.match(changed.error, /changed during this conversation/);
+      assert.equal(requests.length, 2);
+    } finally { chat.end(); }
+  });
+});
+
+test('a named text-only endpoint is rejected before a job is created', async () => {
+  await withEndpoint(() => response({ content: 'Done.' }), async (db, requests) => {
+    const before = endpointSpec(model, db);
+    recordEndpointDiscovery(db, 'local', [{ id: 'text-only', ok: true, capabilities: { ...before.capabilities, tools: false } }]);
+    const root = mkdtempSync(join(tmpdir(), 'sumo-text-only-job-'));
+    try {
+      addProject(db, root, { slug: 'endpoint-text-job' });
+      await assert.rejects(newJob(db, { project: 'endpoint-text-job', title: 'Scout', task: 'Look at the project.', guide: 'none', agent: 'scout', route: { model: 'openai/local/text-only', effort: 'low', reason: 'named', risky: false } }), /does not support tool calls/);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n, 0);
+      assert.equal(requests.length, 0);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test('several attempts preserve an explicitly named endpoint route', async () => {
+  await withEndpoint(() => response({ content: 'Done.' }), async (db, requests) => {
+    const root = mkdtempSync(join(tmpdir(), 'sumo-endpoint-attempts-'));
+    try {
+      const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+      git('init', '-q');
+      writeFileSync(join(root, 'README.md'), 'test\n');
+      git('add', '.'); git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial');
+      addProject(db, root, { slug: 'endpoint-attempts' });
+      // No configured price would make this endpoint ineligible for auto, but the user named it.
+      recordEndpointDiscovery(db, 'local', [{ id: 'org/model', ok: true, capabilities: endpointSpec(model, db).capabilities, price: null }]);
+      const made = await newJob(db, { project: 'endpoint-attempts', title: 'Change', task: 'Change the readme.', guide: 'none', agent: 'worker', attempts: 2, route: { model, effort: 'low', reason: 'named', risky: false } });
+      assert.deepEqual(made.jobs.map((job) => job.model), [model, model]);
+      assert.equal(requests.length, 0);
+      for (const { id } of made.jobs) abandon(db, id);
+      await settle(db, made.job.id);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test('a failed metered endpoint request counts its usage once, and the budget stops a retry', async () => {
+  await withEndpoint(() => response({ content: 'Done.' }), async (db) => {
+    let attempts = 0;
+    const send = async () => {
+      attempts++;
+      const cause = new Anthropic.APIConnectionError({ message: 'retryable failure after metered response' });
+      cause.usage = { input_tokens: 70, cache_read_input_tokens: 30, output_tokens: 20 };
+      throw cause;
+    };
+    const params = paramsFor({ model, effort: 'low', tools: [], text: 'hello', system: 'rules' });
+    const result = await converse(db, params, { send, ctx: null, ledger: { kind: 'chat' }, retry: { limit: 3, baseMs: 0, capMs: 0 }, budget: { usd: 0.0005, spent: 0, warned: false } });
+    assert.equal(result.stop, 'budget');
+    assert.equal(attempts, 2);
+    assert.equal(result.totals.inputTokens, 200);
+    assert.equal(result.totals.outputTokens, 40);
+    assert.equal(result.totals.costUsd, 0.0005);
+    assert.deepEqual(db.prepare('SELECT ok,input_tokens,output_tokens,cost_usd FROM model_runs').all().map((r) => ({ ...r })), [
+      { ok: 0, input_tokens: 100, output_tokens: 20, cost_usd: 0.00025 },
+      { ok: 0, input_tokens: 100, output_tokens: 20, cost_usd: 0.00025 },
+    ]);
+  });
+});
+
 test('a scout job closes through the ordinary job tool on an endpoint model', async () => {
   const report = '## Summary\nlooked at the project\n## Files changed\nnone\n## Check\nnone\n## Learned\nnone\n';
   await withEndpoint(() => response({ content: null, tool_calls: [{ id: '../provider-call', type: 'function', function: { name: 'finish', arguments: JSON.stringify({ status: 'DONE', report }) } }] }, 'tool_calls'), async (db, requests) => {
@@ -172,6 +296,21 @@ test('a scout job closes through the ordinary job tool on an endpoint model', as
       assert.ok(requests[0].body.tools.some((tool) => tool.function.name === 'finish'));
       const ledger = db.prepare('SELECT model, cost_usd FROM model_runs WHERE job_id = ?').all(job.id);
       assert.deepEqual(ledger.map((row) => ({ ...row })), [{ model, cost_usd: 0.00025 }]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test('a job cannot silently send its saved brief to a changed endpoint', async () => {
+  await withEndpoint(() => response({ content: 'unexpected request' }), async (db, requests) => {
+    const root = mkdtempSync(join(tmpdir(), 'sumo-pinned-endpoint-job-'));
+    try {
+      addProject(db, root, { slug: 'pinned-job' });
+      const { job } = await newJob(db, { project: 'pinned-job', title: 'Scout', task: 'Private task.', guide: 'none', agent: 'scout', route: { model, effort: 'low', reason: 'test', risky: false } });
+      const before = endpointSpec(model, db);
+      saveEndpoint(db, { slug: 'local', baseUrl: `${before.baseUrl}/changed`, keyEnv: before.keyEnv });
+      recordEndpointDiscovery(db, 'local', [{ id: before.modelId, ok: true, capabilities: before.capabilities }]);
+      await assert.rejects(runJob(db, job.id), /endpoint.*changed|address or key.*changed/);
+      assert.equal(requests.length, 0);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

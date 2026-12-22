@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { listEndpoints, saveEndpoint, removeEndpoint, setEndpointModel, endpointCredentialNames, endpointModelName } from '../src/endpoints.mjs';
 import { allModels, askableModels, endpointSpec, effortsOf, laneOf, listedPrice, modelId, modelStates, offLine, onModels, pickedModel, pricesFrom, recordEndpointDiscovery, sameModel, setModel, usableJobModels } from '../src/catalog.mjs';
+import { registerDbCredentials } from '../src/db.mjs';
+import { childEnv } from '../src/tools.mjs';
 
 function database() {
   const db = new DatabaseSync(':memory:');
@@ -19,7 +21,7 @@ test('an endpoint keeps only its validated address, credential variable, and mod
   saveEndpoint(db, { slug: 'gateway', baseUrl: 'https://example.com/compat/v1', keyEnv: 'GATEWAY_API_KEY' });
   assert.deepEqual(endpointCredentialNames(db), ['GATEWAY_API_KEY']);
   assert.doesNotMatch(db.prepare('SELECT value FROM meta').get().value, /never stored/);
-  for (const baseUrl of ['file:///tmp/key', 'https://user:token@example.com/v1', 'https://example.com/v1?key=secret', 'https://example.com/v1#secret']) {
+  for (const baseUrl of ['file:///tmp/key', 'https://user:token@example.com/v1', 'https://example.com/v1?key=secret', 'https://example.com/v1#secret', 'https://example.com/v1?', 'https://example.com/v1#']) {
     assert.throws(() => saveEndpoint(db, { slug: 'bad', baseUrl }), /URL/);
   }
   assert.throws(() => saveEndpoint(db, { slug: '../bad', baseUrl: 'https://example.com/v1' }), /name/i);
@@ -46,6 +48,39 @@ test('a model or URL containing even a short configured credential is refused wi
   } finally {
     if (before === undefined) delete process.env[keyEnv];
     else process.env[keyEnv] = before;
+    db.close();
+  }
+});
+
+test('endpoint credentials cannot hide the runtime markers that protect model shell commands', () => {
+  const db = database();
+  const runtime = { SUMO_TOOL: '1', SUMO_JOB: 'job', SUMO_SESSION: 'session', CLAUDECODE: '1', SUMO_AGENTS_HOME: '/runtime/home', PATH: '/usr/bin', HOME: '/home/test' };
+  try {
+    // A legacy or malformed registry must also leave the trusted markers intact when loaded.
+    db.prepare('INSERT INTO meta VALUES (?, ?)').run('models.endpoints', JSON.stringify(Object.keys(runtime).map((keyEnv, index) => ({ slug: `legacy-${index}`, keyEnv }))));
+    registerDbCredentials(db);
+    assert.deepEqual(childEnv(runtime), runtime);
+    db.prepare('DELETE FROM meta').run();
+    for (const keyEnv of Object.keys(runtime)) {
+      assert.throws(() => saveEndpoint(db, { slug: 'local', baseUrl: 'https://example.com/v1', keyEnv }), /reserved.*runtime|runtime.*reserved/i);
+    }
+    assert.deepEqual(listEndpoints(db), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('creating or editing an endpoint checks the saved address inside the registry transaction', () => {
+  const db = database();
+  try {
+    const initial = saveEndpoint(db, { slug: 'local', baseUrl: 'http://localhost:8000/v1' }, { expected: null });
+    assert.throws(() => saveEndpoint(db, { slug: 'local', baseUrl: 'http://localhost:9000/v1' }, { expected: null }), /already in use/);
+    saveEndpoint(db, { slug: 'local', baseUrl: 'http://localhost:9000/v1' }, { expected: initial });
+    assert.throws(() => saveEndpoint(db, { ...initial, keyEnv: 'NEW_KEY' }, { expected: initial }), /changed.*edited/);
+    const [saved] = listEndpoints(db);
+    assert.equal(saved.baseUrl, 'http://localhost:9000/v1');
+    assert.equal(saved.keyEnv, null);
+  } finally {
     db.close();
   }
 });

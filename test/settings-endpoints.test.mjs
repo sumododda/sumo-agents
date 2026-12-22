@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { modelStates } from '../src/catalog.mjs';
-import { openDb } from '../src/db.mjs';
+import { openDb, setMeta } from '../src/db.mjs';
 import { listEndpoints } from '../src/endpoints.mjs';
 import { settingsPage } from '../src/settings.mjs';
 import { freshHome, withHome } from './fixtures/env-sandbox.mjs';
@@ -119,5 +119,105 @@ test('a manual model works when listing is unavailable; prices, endpoint changes
     assert.deepEqual(saved().endpoints.map((e) => e.slug), ['local']);
     page.key('escape');
     assert.ok(page.summary().some((text) => text === 'other removed'));
+  });
+});
+
+test('a failed model check cannot be toggled on and the settings page remains open', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const page = settingsPage({ listEndpoint: async () => ['bad'], probeEndpoint: async () => ({ ok: false, error: 'unavailable' }) });
+    try {
+      addEndpoint(page, 'local', 'http://localhost:8000/v1');
+      onRow(page, 'Discover models');
+      page.key('enter');
+      await settle();
+      page.key('escape');
+      onRow(page, 'Openai/local/bad');
+      page.key('right');
+      assert.match(shown(page), /failed its model check/);
+      assert.equal(page.closed, false);
+      assert.equal(saved().switches['openai/local/bad'].on, false);
+    } finally {
+      if (!page.closed) page.key('escape');
+    }
+  });
+});
+
+test('saving an older endpoint form cannot overwrite another settings page’s address change', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const first = settingsPage();
+    let second;
+    try {
+      addEndpoint(first, 'local', 'http://localhost:8000/v1');
+      second = settingsPage();
+      onRow(second, 'local');
+      second.key('enter');
+      onRow(first, 'Base URL');
+      first.paste('http://localhost:9000/v1');
+      onRow(first, 'Save endpoint');
+      first.key('enter');
+      onRow(second, 'API key env');
+      second.paste('LOCAL_KEY');
+      onRow(second, 'Save endpoint');
+      second.key('enter');
+      assert.match(shown(second), /changed.*edited/);
+      assert.equal(saved().endpoints[0].baseUrl, 'http://localhost:9000/v1');
+      assert.equal(saved().endpoints[0].keyEnv, null);
+    } finally {
+      for (const page of [first, second]) if (page && !page.closed) press(page, 'escape', 'escape');
+    }
+  });
+});
+
+test('cancelling endpoint discovery still records usage reported by completed and cancelled probes', async () => {
+  await withHome(freshHome(), {}, async () => {
+    let secondStarted;
+    let finishSecond;
+    const started = new Promise((resolve) => { secondStarted = resolve; });
+    const page = settingsPage({
+      listEndpoint: async () => ['first', 'second'],
+      probeEndpoint: async (_endpoint, id) => {
+        if (id === 'first') return { ok: true, capabilities: caps, usage: { input_tokens: 5, output_tokens: 2 } };
+        return new Promise((resolve) => { finishSecond = resolve; secondStarted(); });
+      },
+    });
+    try {
+      addEndpoint(page, 'local', 'http://localhost:8000/v1');
+      onRow(page, 'Discover models');
+      page.key('enter');
+      await started;
+      press(page, 'escape', 'escape');
+      assert.equal(page.closed, true);
+      assert.deepEqual(saved().runs, [{ model: 'openai/local/first', input_tokens: 5, output_tokens: 2 }]);
+      finishSecond({ ok: false, error: 'cancelled', usage: { input_tokens: 3, output_tokens: 1 } });
+      await settle();
+      assert.deepEqual(saved().runs, [
+        { model: 'openai/local/first', input_tokens: 5, output_tokens: 2 },
+        { model: 'openai/local/second', input_tokens: 3, output_tokens: 1 },
+      ]);
+      assert.deepEqual(saved().endpoints[0].models, [], 'cancelled discovery does not update the model catalog');
+    } finally {
+      finishSecond?.({ ok: false });
+      await settle();
+      if (!page.closed) press(page, 'escape', 'escape');
+    }
+  });
+});
+
+test('removing an endpoint checks selections made in another settings page while confirmation was open', async () => {
+  await withHome(freshHome(), {}, async () => {
+    const page = settingsPage({ listEndpoint: async () => ['model-a'], probeEndpoint: async () => ({ ok: true, capabilities: caps }) });
+    try {
+      addEndpoint(page, 'local', 'http://localhost:8000/v1');
+      onRow(page, 'Discover models');
+      page.key('enter');
+      await settle();
+      onRow(page, 'Remove endpoint');
+      page.key('enter');
+      const other = openDb();
+      try { setMeta(other, 'config.chat.model', 'openai/local/model-a'); } finally { other.close(); }
+      page.key('y');
+      assert.match(shown(page), /the chat's model/);
+      assert.equal(saved().endpoints[0].slug, 'local');
+    } finally { if (!page.closed) press(page, 'escape', 'escape'); }
   });
 });

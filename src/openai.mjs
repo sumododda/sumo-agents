@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { endpointCredentialNameProblem } from './auth.mjs';
 import { functionToolSchemas } from './tools.mjs';
 
 const TIMEOUT_MS = 600_000;
@@ -28,7 +29,7 @@ function endpointUrl(endpoint, path) {
   } catch {
     throw new OpenAIError('the endpoint needs a valid base URL');
   }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.includes('?') || url.href.includes('#')) {
     throw new OpenAIError('the endpoint needs an HTTP(S) base URL without credentials, a query or a fragment');
   }
   return url.href.replace(/\/+$/, '') + path;
@@ -36,6 +37,8 @@ function endpointUrl(endpoint, path) {
 
 function endpointKey(endpoint, env) {
   if (!endpoint.keyEnv) return null;
+  const problem = endpointCredentialNameProblem(endpoint.keyEnv);
+  if (problem) throw new OpenAIError(problem);
   const key = env[endpoint.keyEnv]?.trim();
   if (!key) throw new OpenAIError(`export ${endpoint.keyEnv} in the shell Sumo starts from`);
   return key;
@@ -109,7 +112,8 @@ export async function listOpenAIModels(endpoint, options) {
   return request(endpoint, '/models', null, async (response, _heard, key) => {
     const result = await response.json();
     if (!Array.isArray(result?.data)) throw new OpenAIError('the endpoint did not return a model listing');
-    return [...new Set(result.data.map((m) => m?.id).filter((id) => typeof id === 'string' && id.trim() && !hasKey(id, key)))];
+    const ids = result.data.map((m) => typeof m?.id === 'string' ? m.id.trim() : '');
+    return [...new Set(ids.filter((id) => id && id.length <= 1024 && !/[\p{Cc}\p{Cf}]/u.test(id) && !hasKey(id, key)))];
   }, options);
 }
 
@@ -226,7 +230,7 @@ function bodyFor(params, spec) {
       tools.push({ type: 'function', function: { name: alias, description: alias === name ? tool.description : `${name}: ${tool.description}`, parameters: tool.inputSchema } });
     }
   }
-  const stream = cap.stream === true && (!paid(spec) || !cap.usage || cap.streamUsage);
+  const stream = cap.stream === true && (!paid(spec) || !cap.usage || cap.streamReportsUsage || cap.streamUsage);
   const effort = params.messages.findLast((m) => m.output_config?.effort)?.output_config.effort ?? params.output_config?.effort;
   const format = params.output_config?.format;
   if (format && !cap.schema) throw new OpenAIError('the endpoint model has not shown that it supports structured output');
@@ -296,26 +300,32 @@ function assembledCalls(calls, stop, offered, key) {
 }
 
 function completed(state, offered, params, spec, key, { onBlock } = {}, streamed = false) {
-  const stop = stopOf(state.finish, state.refusal);
   const usage = usageOf(state.usage);
-  if (paid(spec) && spec.capabilities.usage && !usage) throw new OpenAIError('the endpoint did not report token usage as discovered');
-  // A JSON escape can spell the key without showing it literally in the text stream. Reject that answer instead of
-  // letting its parsed value reach the memory or routing pass, or silently changing a structured operation.
-  if (key && params.output_config?.format) {
-    let data;
-    try { data = JSON.parse(state.text); } catch { /* The caller reports invalid JSON. */ }
-    if (state.textRedacted || (data !== undefined && valueHasKey(data, key))) throw new OpenAIError('the endpoint echoed its credential in a structured answer');
+  try {
+    const stop = stopOf(state.finish, state.refusal);
+    if (paid(spec) && spec.capabilities.usage && !usage) throw new OpenAIError('the endpoint did not report token usage as discovered');
+    // A JSON escape can spell the key without showing it literally in the text stream. Reject that answer instead of
+    // letting its parsed value reach the memory or routing pass, or silently changing a structured operation.
+    if (key && params.output_config?.format) {
+      let data;
+      try { data = JSON.parse(state.text); } catch { /* The caller reports invalid JSON. */ }
+      if (state.textRedacted || (data !== undefined && valueHasKey(data, key))) throw new OpenAIError('the endpoint echoed its credential in a structured answer');
+    }
+    const content = [];
+    if (params.compaction && stop === 'end_turn' && state.text) content.push({ type: 'compaction', content: state.text, openai: true });
+    else {
+      if (state.reasoning) content.push({ type: 'thinking', thinking: state.reasoning, openai: spec.name });
+      if (state.text) content.push({ type: 'text', text: state.text });
+    }
+    const calls = [...state.calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
+    if (stop !== 'refusal') content.push(...assembledCalls(calls, stop, offered, key));
+    content.forEach((block) => onBlock?.(block));
+    return { model: spec.name, stop_reason: stop, content, usage, streamed };
+  } catch (cause) {
+    // The provider may already have charged for a malformed reply. Preserve known usage with the failure.
+    if (usage && cause instanceof OpenAIError) cause.usage = usage;
+    throw cause;
   }
-  const content = [];
-  if (params.compaction && stop === 'end_turn' && state.text) content.push({ type: 'compaction', content: state.text, openai: true });
-  else {
-    if (state.reasoning) content.push({ type: 'thinking', thinking: state.reasoning, openai: spec.name });
-    if (state.text) content.push({ type: 'text', text: state.text });
-  }
-  const calls = [...state.calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
-  if (stop !== 'refusal') content.push(...assembledCalls(calls, stop, offered, key));
-  content.forEach((block) => onBlock?.(block));
-  return { model: spec.name, stop_reason: stop, content, usage, streamed };
 }
 
 /** Hold only the part at a stream boundary that could be the start of this credential. Redact a complete match before
@@ -438,7 +448,8 @@ export async function sendOpenAI(params, spec, options = {}) {
     try {
       return await request(spec, '/chat/completions', body, (response, heard, key) => readCompletion(response, body, names, params, spec, options, heard, key), options);
     } catch (cause) {
-      if (attempt >= (options.retries ?? 0) || !isRetryableOpenAIError(cause) || options.signal?.aborted) throw cause;
+      // A caller can weigh the cost of an answered but invalid attempt before retrying it.
+      if (cause.usage || attempt >= (options.retries ?? 0) || !isRetryableOpenAIError(cause) || options.signal?.aborted) throw cause;
       const asked = Number(cause.headers?.get('retry-after')) * 1000;
       const wait = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 30_000) : Math.min(1000 * (2 ** attempt), 30_000);
       await delay(wait, undefined, { signal: options.signal });
@@ -452,16 +463,23 @@ const probeParams = (prompt, over = {}) => ({ messages: [{ role: 'user', content
  * A tool probe calls an inert function and feeds its answer back; the optional schema, vision and effort probes establish
  * only the capabilities a model demonstrated. Discover records the usage of the successful requests. */
 export async function probeOpenAIModel(endpoint, modelId, options = {}) {
-  const capabilities = { tools: false, schema: false, stream: false, usage: false, vision: false, efforts: [], streamUsage: false, tokenLimit: 'max_tokens' };
+  const capabilities = { tools: false, schema: false, stream: false, usage: false, vision: false, efforts: [], streamUsage: false, streamReportsUsage: false, tokenLimit: 'max_tokens' };
   const spec = { ...endpoint, modelId, name: `openai/${endpoint.slug}/${modelId}`, capabilities };
   let usage = null;
+  const spent = (row) => {
+    if (!row) return;
+    usage ??= {};
+    for (const [key, count] of Object.entries(row)) usage[key] = (usage[key] ?? 0) + count;
+  };
   const ask = async (params, over = {}) => {
-    const reply = await sendOpenAI(params, { ...spec, capabilities: { ...capabilities, ...over, usage: false } }, { ...options, timeoutMs: options.timeoutMs ?? 30_000 });
-    if (reply.usage) {
-      usage ??= {};
-      for (const [key, count] of Object.entries(reply.usage)) usage[key] = (usage[key] ?? 0) + count;
+    try {
+      const reply = await sendOpenAI(params, { ...spec, capabilities: { ...capabilities, ...over, usage: false } }, { ...options, timeoutMs: options.timeoutMs ?? 30_000 });
+      spent(reply.usage);
+      return reply;
+    } catch (cause) {
+      spent(cause.usage);
+      throw cause;
     }
-    return reply;
   };
   const optional = async (params, over) => {
     if (options.signal?.aborted) return null;
@@ -495,6 +513,8 @@ export async function probeOpenAIModel(endpoint, modelId, options = {}) {
   if (answered(streamed) && streamed.streamed) {
     // A server that reports usage only on non-streamed responses is kept on that path, where bills can be measured.
     capabilities.stream = Boolean(streamed.usage || !capabilities.usage);
+    // Some compatible servers send usage in every stream but reject stream_options.include_usage.
+    capabilities.streamReportsUsage = Boolean(streamed.usage);
     capabilities.streamUsage = Boolean(streamedWithUsage?.streamed && streamedWithUsage.usage);
     capabilities.usage ||= Boolean(streamed.usage);
   }
@@ -523,6 +543,7 @@ export async function probeOpenAIModel(endpoint, modelId, options = {}) {
     capabilities.tools = true;
     capabilities.stream = false;
     capabilities.streamUsage = false;
+    capabilities.streamReportsUsage = false;
     capabilities.usage = Boolean(initial.usage);
   }
   const schema = { type: 'object', properties: { sumo: { type: 'string', enum: ['ok'] } }, required: ['sumo'], additionalProperties: false };

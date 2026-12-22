@@ -1,4 +1,5 @@
-import { registerCredentialNames } from './auth.mjs';
+import { createHash } from 'node:crypto';
+import { endpointCredentialNameProblem, registerCredentialNames } from './auth.mjs';
 import { getMeta, setMeta, tx } from './db.mjs';
 import { UsageError } from './memory.mjs';
 
@@ -8,6 +9,9 @@ export const OPENAI_PREFIX = 'openai/';
 
 /** The endpoint is part of Sumo's model name: two endpoints may serve the same id at different prices. */
 export const endpointModelName = (slug, id) => `${OPENAI_PREFIX}${slug}/${id}`;
+
+/** A stable identity for binding saved work to an address and a credential reference without storing either in the work. */
+export const endpointIdentity = (spec) => createHash('sha256').update(JSON.stringify([spec.baseUrl, spec.keyEnv])).digest('hex');
 
 /** Only references to environment variables are kept, never the credentials themselves. */
 export function listEndpoints(db) {
@@ -38,7 +42,8 @@ function endpointAddress(endpoint) {
   }
   const baseUrl = url.href.replace(/\/+$/, '');
   const keyEnv = String(endpoint.keyEnv ?? '').trim() || null;
-  if (keyEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(keyEnv)) throw new UsageError('endpoint credential must name an environment variable');
+  const keyProblem = keyEnv ? endpointCredentialNameProblem(keyEnv) : null;
+  if (keyProblem) throw new UsageError(keyProblem);
   const key = credential({ keyEnv });
   let decodedPath = url.pathname;
   try { decodedPath = decodeURIComponent(decodedPath); } catch { /* The address is still checked as written. */ }
@@ -55,6 +60,7 @@ function priceOf(price) {
 
 function capabilitiesOf(capabilities = {}) {
   const known = Object.fromEntries(['tools', 'schema', 'stream', 'usage', 'vision', 'streamUsage'].map((name) => [name, capabilities[name] === true]));
+  known.streamReportsUsage = typeof capabilities.streamReportsUsage === 'boolean' ? capabilities.streamReportsUsage : known.streamUsage;
   known.efforts = Array.isArray(capabilities.efforts) ? EFFORTS.filter((effort) => capabilities.efforts.includes(effort)) : [];
   if (['max_tokens', 'max_completion_tokens'].includes(capabilities.tokenLimit)) known.tokenLimit = capabilities.tokenLimit;
   if (Number.isSafeInteger(capabilities.maxOutputTokens) && capabilities.maxOutputTokens > 0) known.maxOutputTokens = capabilities.maxOutputTokens;
@@ -64,10 +70,20 @@ function capabilitiesOf(capabilities = {}) {
 /** Provider labels and errors may be displayed in a terminal; keep only printable words. */
 const display = (value, limit = 300) => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, limit);
 
-function modelEntry(model, before = null, key = null) {
-  const id = String(model.id ?? '').trim();
+function validModelId(value, key = null) {
+  const id = String(value ?? '').trim();
   if (!id || id.length > 1024 || /[\p{Cc}\p{Cf}]/u.test(id)) throw new UsageError('model id must be non-empty text without control characters');
   if (key && id.includes(key)) throw new UsageError('model id contains the endpoint credential');
+  return id;
+}
+
+/** Validate a discovered or manually entered model before making a request or recording its usage. */
+export function checkedEndpointModelId(endpoint, value) {
+  return validModelId(value, credential(endpoint));
+}
+
+function modelEntry(model, before = null, key = null) {
+  const id = validModelId(model.id, key);
   const merged = { ...before, ...model };
   const price = priceOf(merged.price);
   const label = key && String(merged.label ?? '').includes(key) ? id : display(merged.label) || id;
@@ -101,11 +117,15 @@ function changeEndpoints(db, change) {
   });
 }
 
-export function saveEndpoint(db, endpoint) {
+export function saveEndpoint(db, endpoint, { expected } = {}) {
   const address = endpointAddress(endpoint);
   return changeEndpoints(db, (endpoints) => {
     const index = endpoints.findIndex((old) => old.slug === address.slug);
     const before = endpoints[index];
+    if (expected === null && before) throw new UsageError('that endpoint name is already in use');
+    if (expected && (!before || before.baseUrl !== expected.baseUrl || before.keyEnv !== expected.keyEnv)) {
+      throw new UsageError('the endpoint changed while it was being edited — go back and open it again');
+    }
     const provided = endpoint.models === undefined ? before?.models ?? [] : endpoint.models;
     let models = modelEntries(provided, before?.models, credential(address));
     if (before && (before.baseUrl !== address.baseUrl || before.keyEnv !== address.keyEnv)) {

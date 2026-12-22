@@ -943,7 +943,7 @@ export async function runBash({ command, restart }, ctx, { signal = null, timeou
   if (typeof command !== 'string' || !command.trim()) return result('bash needs a command', true);
   const refused = ctx.allowed === command ? null : guardCommand(command, { cwd: ctx.cwd });
   if (refused) return guarded(command, refused, ctx, { signal, timeoutMs, idleMs, onOutput });
-  const env = unprompted(childEnv(ctx.env), ctx.cwd);
+  const env = unprompted(childEnv(ctx.env ?? process.env), ctx.cwd);
   let jail = jailOf(ctx);
   // sumo's own files are read-only to the sandbox: a plain sumo command runs as sumo itself, outside it, where the CLI's own
   // rules decide what the model may change — never the settings, the MCP servers or the models.
@@ -1517,7 +1517,7 @@ const PY_PARSE = 'import ast,sys,traceback\ntry: ast.parse(open(sys.argv[1], "rb
  * their own tools when they are on the PATH.
  */
 function parseError(path, ctx, text) {
-  const env = childEnv(ctx.env);
+  const env = childEnv(ctx.env ?? process.env);
   const ext = extname(path);
   let run;
   // JSON is parsed here, from the text the editor read or wrote: a name looked up again could be anything by now.
